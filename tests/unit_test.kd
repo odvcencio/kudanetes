@@ -115,7 +115,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.7.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.8.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -282,13 +282,34 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.7.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.8.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
     let ro_ok = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{\"argv\":[\"/bin/echo\",\"mcp-oneshot-ok\"]}}}", 2000i64, mcp_resp[0..32768])
     if ro_ok == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_ok], b"mcp-oneshot-ok") || !cluster.BytesHasSub(mcp_resp[0..ro_ok], b"run_id") || !cluster.BytesHasSub(mcp_resp[0..ro_ok], b"\"isError\":false") { return 981 }
     let _ = cluster.DeleteLocalRegistryImage(gc_dir, &mut t, b"gcapp", b"v1")
+
+    // v0.8.0: HasTBS1Magic + RestoreSnapshotLocal round-trip + invalid snapshot rejection.
+    if cluster.HasTBS1Magic(b"nope") { return 982 }
+    if cluster.HasTBS1Magic(b"TBS1") { return 983 }
+    let _ = cluster.UpsertPool(&mut t, b"snap-ut-pool", b"local", 0, 2, b"Ready")
+    var snap_buf: [262144]u8
+    let snap_n = cluster.EncodeSnapshotBytes(snap_buf[0..262144])
+    if snap_n < 14 || !cluster.HasTBS1Magic(snap_buf[0..snap_n]) { return 984 }
+    var t_snap: cluster.Tables
+    if !cluster.Init(&mut t_snap) { return 985 }
+    if cluster.RestoreSnapshotLocal("/tmp/k8d_ut_snap", &mut t_snap, b"BADMAGIC1234567890") { return 986 }
+    if !cluster.RestoreSnapshotLocal("/tmp/k8d_ut_snap", &mut t_snap, snap_buf[0..snap_n]) { return 987 }
+    if cluster.FindRowByKey(t_snap.WorkerPools, b"snap-ut-pool") < 0 { return 988 }
+
+    // v0.8.0: JobSpec image parsing + ResolveTemplateRootfsWithControlPlane guards.
+    let jimg = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"ijob\",\"image\":\"local://worker-demo:v1\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"hi\"]}]}"
+    if !cluster.ParseJobSpecJSON(jimg, &mut cluster.g_job) { return 989 }
+    if str.from_bytes(cluster.g_job.Image[0..cluster.g_job.ImageLen]) != "local://worker-demo:v1" { return 990 }
+    var cp_rf: [512]u8
+    if cluster.ResolveTemplateRootfsWithControlPlane("/tmp/k8d_ut_empty", b"oci://example.com/app:v1", "", b"", cp_rf[0..512]) != 0 { return 991 }
+    if cluster.ResolveTemplateRootfsWithControlPlane("/tmp/k8d_ut_empty", b"local", "127.0.0.1:65535", b"", cp_rf[0..512]) != 0 { return 992 }
     return 0
 }
 

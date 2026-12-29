@@ -8,6 +8,7 @@ import (
     deltadb.storage
     deltadb.vector
     std.crypto
+    std.fs as stdfs
     std.json
     std.text
 )
@@ -22,7 +23,6 @@ var g_scan_rows: [256]u32
 var g_cell_buf: [4096]u8
 var g_cell_buf2: [4096]u8
 var g_path_buf: [512]u8
-var g_tmp_path_buf: [528]u8
 
 struct WatchEvent {
     Rev: u64,
@@ -352,16 +352,31 @@ func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
     return Init(t)
 }
 
+func HasTBS1Magic(data: []u8) -> bool {
+    return data.len >= 14 && data[0] == 84u8 && data[1] == 66u8 && data[2] == 83u8 && data[3] == 49u8
+}
+
+func EncodeSnapshotBytes(mut dst: []mut u8) -> usize {
+    return storage.TblSnapshotEncode(dst)
+}
+
+func RestoreSnapshotLocal(cluster_dir: str, t: &mut Tables, data: []u8) -> bool uses /fs:rw {
+    if !HasTBS1Magic(data) { return false }
+    if storage.TblSnapshotDecode(data) != 0 || !EnsureSchema(t) {
+        let _ = LoadOrInit(cluster_dir, t)
+        return false
+    }
+    if !Save(cluster_dir) { return false }
+    return LoadOrInit(cluster_dir, t)
+}
+
 func Save(cluster_dir: str) -> bool uses /fs:rw {
     let _ = fs.mkdir_all(cluster_dir)
     let n = storage.TblSnapshotEncode(g_cluster_snap[0..SNAP_CAP])
     if n == 0 { return false }
-    let tmp = c_join(cluster_dir, "state.tbs1.tmp", g_tmp_path_buf[0..528])
     let dst = c_join(cluster_dir, "state.tbs1", g_path_buf[0..512])
-    let wrote = fs.write_file(tmp, g_cluster_snap[0..n]) ?? 0usize
-    if wrote != n { return false }
-    let _ = fs.rename(tmp, dst)
-    return true
+    let wr = stdfs.WriteFileAtomic(dst, g_cluster_snap[0..n])
+    return wr.err == 0 && wr.val == n
 }
 
 func FindRowByKey(tid: i32, key: []u8) -> i32 {

@@ -302,9 +302,11 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     var cp = c_copy(claim_id_b[0..96], b"claim-")
     cp = cp + c_copy(claim_id_b[cp..96], run_id_b[0..rp])
 
+    var img: []u8 = b"local"
+    if job.ImageLen > 0 { img = job.Image[0..job.ImageLen] }
     let _ = UpsertGateway(t, gw_id_b[0..gp], allow, b"", job.BudgetMicros, 0)
     let _ = UpsertPool(t, b"pool-default", iso, 1, 16, b"Ready")
-    let _ = UpsertTemplate(t, tmpl_id_b[0..tp], b"local", b"", gw_id_b[0..gp], b"pool-default", 60000, b"", b"local,sh")
+    let _ = UpsertTemplate(t, tmpl_id_b[0..tp], img, b"", gw_id_b[0..gp], b"pool-default", 60000, b"", b"local,sh")
     let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"running", 0)
     let _ = CreateClaim(t, claim_id_b[0..cp], tmpl_id_b[0..tp], b"pool-default", now_ms)
 
@@ -523,10 +525,13 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/tokens/mint" ||
         ps == "/api/v1/jobs/approve" ||
         ps == "/api/v1/jobs/cancel" ||
-        ps == "/api/v1/images/gc"
+        ps == "/api/v1/images/gc" ||
+        ps == "/api/v1/snapshot" ||
+        ps == "/api/v1/snapshot/restore"
 }
 
-func is_worker_allowed_route(ps: str) -> bool {
+func is_worker_allowed_route(ps: str, method: http.Method) -> bool {
+    let is_ro = method == http.Method.Get || method == http.Method.Head
     return ps == "/healthz" ||
         ps == "/metrics" ||
         ps == "/api/v1/status" ||
@@ -534,7 +539,8 @@ func is_worker_allowed_route(ps: str) -> bool {
         ps == "/api/v1/nodes/heartbeat" ||
         ps == "/api/v1/raft/status" ||
         str.starts_with(ps, "/api/v1/artifacts") ||
-        str.starts_with(ps, "/api/v1/egress/")
+        str.starts_with(ps, "/api/v1/egress/") ||
+        (is_ro && (ps == "/v2" || str.starts_with(ps, "/v2/")))
 }
 
 func verify_request_token(req_buf: []u8, hdr_off: usize) -> bool {
@@ -569,8 +575,134 @@ func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /pro
 }
 
 var g_srv_req: [2162688]u8
+var g_pump_req: [16384]u8
+var g_srv_listen_fd: i32 = -1i32
 var g_sse_body: [69632]u8
 var g_art_blob: [2097152]u8
+
+// PumpRegistryOnce serves a single read-only /v2/ manifest or blob GET/HEAD request
+// while the main ServeHTTP loop is waiting on a remote kudlet worker pull-through.
+// Avoids /rand:ro so ExecInActor/InvokeActor/SubmitJob capability sets remain unchanged.
+func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /net:rw, /clock:ro {
+    if g_srv_listen_fd < 0 { return false }
+    let conn = net.accept_timeout(g_srv_listen_fd, 25u32) ?? -1i32
+    if conn < 0 { return false }
+    let req_opt = srv_read_http_request(conn, g_pump_req[0..g_pump_req.len], 2000u32)
+    if req_opt.is_none() {
+        net.close(conn)
+        return true
+    }
+    let req = req_opt.unwrap_or(http.Request.{})
+    let ps = str.from_bytes(http.StripQuery(req.target))
+    let is_ro = req.method == http.Method.Get || req.method == http.Method.Head
+    if !is_ro || !str.starts_with(ps, "/v2/") || ps.len <= 4 {
+        let _ = http.SendJSON(conn, 503, b"Retry-After: 1\r\n", b"{\"error\":\"busy pulling image\"}")
+        net.close(conn)
+        return true
+    }
+    if g_raft.TokenLen > 0 {
+        let now_unix = ((clock.wall_ns() / 1000000u64) as i64) / 1000i64
+        var role_b: [32]u8
+        var role_n = 0usize
+        if !verify_request_token_role(g_pump_req[0..g_pump_req.len], req.headersOff, now_unix, role_b[0..32], &mut role_n) {
+            reg_send_error(conn, 401, b"UNAUTHORIZED", b"authentication required")
+            net.close(conn)
+            return true
+        }
+    }
+    let api_hdr = b"Docker-Distribution-Api-Version: registry/2.0\r\n"
+    let tail = str.slice(ps, 4, ps.len).as_bytes()
+    let bl_idx = reg_find_sub(tail, b"/blobs/")
+    if bl_idx > 0 {
+        let repo = tail[0..bl_idx as usize]
+        let dig = tail[(bl_idx as usize) + 7..tail.len]
+        if !IsValidRegistryRepo(repo) || !IsValidRegistryDigest(dig) {
+            reg_send_error(conn, 400, b"DIGEST_INVALID", b"invalid repo or digest")
+            net.close(conn)
+            return true
+        }
+        let bpath = reg_blob_path(cluster_dir, dig[7..71], g_reg_p2[0..512])
+        if !fs.exists(bpath) {
+            reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found")
+            net.close(conn)
+            return true
+        }
+        var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+        hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+        hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
+        hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+        if req.method == http.Method.Head {
+            let fd = fs.open_ro(bpath) ?? -1i32
+            if fd < 0 { reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found") }
+            else {
+                let sz = fs.fsize(fd) ?? 0u64
+                fs.close(fd)
+                let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sz)
+            }
+        } else {
+            let _ = http.SendFileStream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
+        }
+        net.close(conn)
+        return true
+    }
+    let mf_idx = reg_find_sub(tail, b"/manifests/")
+    if mf_idx > 0 {
+        let repo = tail[0..mf_idx as usize]
+        let ref_b = tail[(mf_idx as usize) + 11..tail.len]
+        if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(ref_b) {
+            reg_send_error(conn, 400, b"MANIFEST_INVALID", b"invalid repo or manifest ref")
+            net.close(conn)
+            return true
+        }
+        var dig_b: [72]u8
+        var dig_n = 0usize
+        var ct_b: [128]u8
+        var ct_n = c_copy(ct_b[0..128], b"application/vnd.oci.image.manifest.v1+json")
+        if IsValidRegistryDigest(ref_b) {
+            dig_n = c_copy(dig_b[0..72], ref_b)
+        } else {
+            var rk: [260]u8
+            let rkn = reg_ref_key(repo, ref_b, rk[0..260])
+            let row = FindRowByKey(t.RegistryManifests, rk[0..rkn])
+            if row >= 0 {
+                dig_n = storage.TblGetCell(row, 3, dig_b[0..72])
+                let mn = storage.TblGetCell(row, 4, ct_b[0..128])
+                if mn > 0 { ct_n = mn }
+            }
+        }
+        if dig_n != 71 || !IsValidRegistryDigest(dig_b[0..71]) {
+            reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest not found")
+            net.close(conn)
+            return true
+        }
+        let bpath = reg_blob_path(cluster_dir, dig_b[7..71], g_reg_p2[0..512])
+        if !fs.exists(bpath) {
+            reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing")
+            net.close(conn)
+            return true
+        }
+        var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+        hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+        hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
+        hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+        if req.method == http.Method.Head {
+            let fd = fs.open_ro(bpath) ?? -1i32
+            if fd < 0 { reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing") }
+            else {
+                let sz = fs.fsize(fd) ?? 0u64
+                fs.close(fd)
+                let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sz)
+            }
+        } else {
+            let _ = http.SendFileStream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
+        }
+        net.close(conn)
+        return true
+    }
+    reg_send_error(conn, 404, b"UNSUPPORTED", b"unsupported registry route")
+    net.close(conn)
+    return true
+}
 
 func srv_read_http_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw {
     var have = 0usize
@@ -594,6 +726,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         return 1
     }
     let listener = ln.val
+    g_srv_listen_fd = listener.fd
     var t: Tables
     if !LoadOrInit(cluster_dir, &mut t) {
         eprintln("kudanetes server: failed to load cluster state from {}", cluster_dir)
@@ -623,7 +756,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.7.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.8.0\"}")
             net.close(conn)
             continue
         }
@@ -670,14 +803,16 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         var req_role_b: [32]u8
         var req_role_n = 0usize
         let has_tok = extract_request_token(g_srv_req[0..g_srv_req.len], req.headersOff).len > 0
-        let needs_auth = req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")
+        let needs_auth = (req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")) ||
+            ps == "/api/v1/snapshot" ||
+            ps == "/api/v1/snapshot/restore"
         if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
             if !verify_request_token_role(g_srv_req[0..g_srv_req.len], req.headersOff, now_unix, req_role_b[0..32], &mut req_role_n) {
                 let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
                 net.close(conn)
                 continue
             }
-            if c_eq(req_role_b[0..req_role_n], b"worker") && (is_admin_route(ps) || !is_worker_allowed_route(ps)) {
+            if c_eq(req_role_b[0..req_role_n], b"worker") && (is_admin_route(ps) || !is_worker_allowed_route(ps, req.method)) {
                 let _ = http.SendJSON(conn, 403, b"", b"{\"error\":\"forbidden: worker token cannot call admin endpoint\"}")
                 net.close(conn)
                 continue
@@ -706,6 +841,39 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 net.close(conn)
                 continue
             }
+        }
+
+        if ps == "/api/v1/snapshot" && req.method == http.Method.Get {
+            let _ = Save(cluster_dir)
+            let sn = EncodeSnapshotBytes(g_cluster_snap[0..SNAP_CAP])
+            if sn == 0 {
+                let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"snapshot encode failed\"}")
+            } else {
+                let _ = http.SendBytes(conn, 200, b"application/octet-stream", b"", g_cluster_snap[0..sn])
+            }
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/snapshot/restore" && req.method == http.Method.Post {
+            if RestoreSnapshotLocal(cluster_dir, &mut t, req.body) {
+                g_raft.LastHeartbeatMs = now_ms
+                let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
+                var w = json.JsonInit(256)
+                json.ObjBegin(&mut w, g_http_resp[0..256])
+                json.Key(&mut w, g_http_resp[0..256], b"restored")
+                json.BoolVal(&mut w, g_http_resp[0..256], true)
+                json.Key(&mut w, g_http_resp[0..256], b"bytes")
+                json.U64Val(&mut w, g_http_resp[0..256], req.body.len as u64)
+                json.Key(&mut w, g_http_resp[0..256], b"revision")
+                json.U64Val(&mut w, g_http_resp[0..256], t.Revision)
+                json.ObjEnd(&mut w, g_http_resp[0..256])
+                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            } else {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid TBS1 snapshot\"}")
+            }
+            net.close(conn)
+            continue
         }
 
         if ps == "/api/v1/images/gc" && req.method == http.Method.Post {
@@ -876,9 +1044,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let an = HandleRaftAppend(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len], &mut ast)
             let _ = http.SendJSON(conn, ast, b"", g_http_resp[0..an])
         } else if ps == "/api/v1/raft/replicate" && req.method == http.Method.Post {
-            if storage.TblSnapshotDecode(req.body) == 0 && EnsureSchema(&mut t) {
-                let _ = Save(cluster_dir)
-                let _ = LoadOrInit(cluster_dir, &mut t)
+            if RestoreSnapshotLocal(cluster_dir, &mut t, req.body) {
                 g_raft.LastHeartbeatMs = now_ms
                 var w = json.JsonInit(g_http_resp.len)
                 json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])

@@ -41,6 +41,8 @@ struct JobSpec {
     PlanHashLen: usize,
     Isolation: [32]u8,
     IsolationLen: usize,
+    Image: [256]u8,
+    ImageLen: usize,
     Allowlist: [256]u8,
     AllowlistLen: usize,
     BudgetMicros: i64,
@@ -84,6 +86,7 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     job.NameLen = 0
     job.PlanHashLen = 0
     job.IsolationLen = 0
+    job.ImageLen = 0
     job.AllowlistLen = 0
     job.BudgetMicros = 0
     job.HasRace = false
@@ -101,6 +104,10 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     let iso = j_str(raw, b"isolation")
     if iso.len > 0 { job.IsolationLen = json_unescape_copy(iso, job.Isolation[0..32]) }
     else { job.IsolationLen = c_copy(job.Isolation[0..32], b"local") }
+
+    let img = j_str(raw, b"image")
+    if img.len > 0 { job.ImageLen = json_unescape_copy(img, job.Image[0..256]) }
+    else { job.ImageLen = 0 }
 
     let allow = j_str(raw, b"allowlist")
     if allow.len > 0 { job.AllowlistLen = json_unescape_copy(allow, job.Allowlist[0..256]) }

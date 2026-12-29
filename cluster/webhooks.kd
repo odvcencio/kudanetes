@@ -11,53 +11,13 @@ import (
 var g_wh_target: [65536]u8
 var g_wh_job_out: [16384]u8
 
-// HmacSha256 computes RFC 2104 HMAC-SHA256 into out32.
+// HmacSha256 computes RFC 2104 HMAC-SHA256 into out32 using std.crypto.
 func HmacSha256(key: []u8, msg: []u8, mut out32: []mut u8) {
-    var kpad: [64]u8
-    for i in 0usize..64 { kpad[i] = 0u8 }
-    if key.len > 64 {
-        var kd: crypto.Sha256Digest
-        crypto.Sha256Oneshot(key, &mut kd)
-        for i in 0usize..32 { kpad[i] = kd.bytes[i] }
-    } else {
-        for i in 0usize..key.len { kpad[i] = key[i] }
-    }
-    var ipad: [64]u8
-    var opad: [64]u8
-    for i in 0usize..64 {
-        ipad[i] = kpad[i] ^ 0x36u8
-        opad[i] = kpad[i] ^ 0x5cu8
-    }
-    var st_in: crypto.Sha256State
-    crypto.Sha256Init(&mut st_in)
-    crypto.Sha256Update(&mut st_in, ipad[0..64])
-    crypto.Sha256Update(&mut st_in, msg)
-    var dig_in: crypto.Sha256Digest
-    crypto.Sha256Final(&mut st_in, &mut dig_in)
-
-    var st_out: crypto.Sha256State
-    crypto.Sha256Init(&mut st_out)
-    crypto.Sha256Update(&mut st_out, opad[0..64])
-    crypto.Sha256Update(&mut st_out, dig_in.bytes[0..32])
-    var dig_out: crypto.Sha256Digest
-    crypto.Sha256Final(&mut st_out, &mut dig_out)
-
-    var n = 32usize
-    if out32.len < n { n = out32.len }
-    for i in 0usize..n { out32[i] = dig_out.bytes[i] }
+    let _ = crypto.HmacSha256Into(key, msg, out32)
 }
 
 func HmacSha256Hex(key: []u8, msg: []u8, mut out64: []mut u8) -> usize {
-    if out64.len < 64 { return 0 }
-    var dig: [32]u8
-    HmacSha256(key, msg, dig[0..32])
-    let hex = b"0123456789abcdef"
-    for i in 0usize..32 {
-        let b = dig[i]
-        out64[i * 2] = hex[(b >> 4) as usize]
-        out64[i * 2 + 1] = hex[(b & 15u8) as usize]
-    }
-    return 64
+    return crypto.HmacSha256Hex(key, msg, out64) ?? 0usize
 }
 
 func VerifyWebhookSignature(secret: []u8, sig_header: []u8, body: []u8) -> bool {

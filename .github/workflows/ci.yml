@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build, Unit, E2E, Release & Manifests (Pure Kuda)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bootstrap Kuda compiler
+        run: |
+          mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.18.0/kuda-selfhost-linux-amd64.tar.gz \
+            | tar -xz -C /tmp/kuda-seed
+          SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
+          test -n "$SEED"
+          git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
+          (cd /tmp/kuda-src && KUDA_BIN="$SEED" "$SEED" run build.kd -- build)
+          install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Kuda dependencies
+        run: |
+          kuda get github.com/odvcencio/deltadb@v0.6.0 --git
+          kuda get github.com/odvcencio/shimu@v0.6.1 --git
+
+      - name: Build, test, e2e, release, and verify zero Go/sh/py
+        run: |
+          kuda run build.kd -- all
+          test -z "$(find . -not -path '*/.git/*' \( -name '*.go' -o -name '*.sh' -o -name '*.py' \))"
+
+      - name: Lint Helm chart and render Kustomize manifests
+        run: |
+          if ! command -v helm >/dev/null 2>&1; then
+            curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          fi
+          helm lint deploy/helm/kudanetes
+          kubectl kustomize deploy/kubernetes > /dev/null

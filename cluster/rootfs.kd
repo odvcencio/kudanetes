@@ -8,7 +8,9 @@
 pkg cluster
 
 import (
+    std.base64
     std.flate
+    std.fs as stdfs
     std.https
     std.json
     std.tar
@@ -313,29 +315,9 @@ func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> boo
     return true
 }
 
-// Base64Encode encodes src using standard RFC 4648 Base64 alphabet with '=' padding.
+// Base64Encode encodes src using std.base64 RFC 4648 Base64 alphabet with '=' padding.
 func Base64Encode(src: []u8, mut dst: []mut u8) -> usize {
-    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    var i = 0usize
-    var op = 0usize
-    while i < src.len && op + 4 <= dst.len {
-        let b0 = src[i] as u32
-        var b1 = 0u32
-        var b2 = 0u32
-        let rem = src.len - i
-        if rem > 1 { b1 = src[i + 1] as u32 }
-        if rem > 2 { b2 = src[i + 2] as u32 }
-        let triple = (b0 << 16) | (b1 << 8) | b2
-        dst[op] = alpha[((triple >> 18) & 63u32) as usize]
-        dst[op + 1] = alpha[((triple >> 12) & 63u32) as usize]
-        if rem > 1 { dst[op + 2] = alpha[((triple >> 6) & 63u32) as usize] }
-        else { dst[op + 2] = 61u8 }
-        if rem > 2 { dst[op + 3] = alpha[(triple & 63u32) as usize] }
-        else { dst[op + 3] = 61u8 }
-        op = op + 4
-        i = i + 3
-    }
-    return op
+    return base64.Encode(src, dst) ?? 0usize
 }
 
 func rf_url_encode(src: []u8, mut dst: []mut u8) -> usize {
@@ -914,19 +896,246 @@ func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut 
     return 0
 }
 
-func resolve_local_registry_image(cluster_dir: str, image: []u8, rf: str, rdy: str) -> bool uses /fs:rw {
-    var has_scheme = false
-    if image.len > 8 && c_eq(image[0..8], b"local://") { has_scheme = false }
-    else if image.len > 11 && c_eq(image[0..11], b"registry://") { has_scheme = false }
-    else if image.len >= 3 {
+func rf_has_nonlocal_scheme(image: []u8) -> bool {
+    if image.len > 8 && c_eq(image[0..8], b"local://") { return false }
+    if image.len > 11 && c_eq(image[0..11], b"registry://") { return false }
+    if image.len >= 3 {
         for i in 0usize..image.len - 2 {
             if image[i] == 58u8 && image[i + 1] == 47u8 && image[i + 2] == 47u8 {
-                has_scheme = true
-                break
+                return true
             }
         }
     }
-    if has_scheme { return false }
+    return false
+}
+
+func rf_strip_http_scheme(addr: str) -> str {
+    let ab = addr.as_bytes()
+    if ab.len > 7 && c_eq(ab[0..7], b"http://") {
+        return str.from_bytes(ab[7..ab.len])
+    }
+    return addr
+}
+
+func rf_http_get_stream_to_file(
+    addr: str,
+    path: []u8,
+    token: []u8,
+    out_path: str,
+) -> i32 uses /net:rw, /fs:rw, /clock:ro {
+    var req_b: [1024]u8
+    var rp = c_copy(req_b[0..1024], b"GET ")
+    rp = rp + c_copy(req_b[rp..1024], path)
+    rp = rp + c_copy(req_b[rp..1024], b" HTTP/1.1\r\nHost: ")
+    rp = rp + c_copy(req_b[rp..1024], addr.as_bytes())
+    rp = rp + c_copy(req_b[rp..1024], b"\r\nConnection: close\r\n")
+    if token.len > 0 {
+        rp = rp + c_copy(req_b[rp..1024], b"X-Kudanetes-Token: ")
+        rp = rp + c_copy(req_b[rp..1024], token)
+        rp = rp + c_copy(req_b[rp..1024], b"\r\n")
+    }
+    rp = rp + c_copy(req_b[rp..1024], b"\r\n")
+
+    let conn = net.dial_timeout(addr, 3000u32) ?? -1i32
+    if conn < 0 { return 0 }
+    var sent = 0usize
+    while sent < rp {
+        let wn = net.write_timeout(conn, req_b[sent..rp], 5000u32) ?? 0usize
+        if wn == 0 {
+            net.close(conn)
+            return 0
+        }
+        sent = sent + wn
+    }
+
+    var tmp_b: [528]u8
+    var tp = c_copy(tmp_b[0..528], out_path.as_bytes())
+    tp = tp + c_copy(tmp_b[tp..528], b".tmp")
+    let tmp_path = str.from_bytes(tmp_b[0..tp])
+    fs.unlink(tmp_path)
+
+    var hdr_b: [4096]u8
+    var hdr_len = 0usize
+    var hdr_done = false
+    var status = 0i32
+    var fd = -1i32
+    var off = 0u64
+    var ok = true
+
+    while ok {
+        let rr = net.read_timeout(conn, g_rf_chunk[0..g_rf_chunk.len], 10000u32)
+        if rr.err != 0 {
+            ok = false
+            break
+        }
+        if rr.val == 0 { break }
+        if !hdr_done {
+            var k = 0usize
+            while k < rr.val && !hdr_done {
+                if hdr_len < 4096 {
+                    hdr_b[hdr_len] = g_rf_chunk[k]
+                    hdr_len = hdr_len + 1
+                }
+                k = k + 1
+                if hdr_len >= 4 && hdr_b[hdr_len - 4] == 13u8 && hdr_b[hdr_len - 3] == 10u8 && hdr_b[hdr_len - 2] == 13u8 && hdr_b[hdr_len - 1] == 10u8 {
+                    hdr_done = true
+                    status = parse_http_status(hdr_b[0..hdr_len])
+                    if status != 200 {
+                        net.close(conn)
+                        return status
+                    }
+                    fd = fs.open_rw(tmp_path) ?? -1i32
+                    if fd < 0 {
+                        net.close(conn)
+                        return 0
+                    }
+                    let _ = fs.truncate(fd, 0u64)
+                    if k < rr.val {
+                        let rem = rr.val - k
+                        let wr = fs.pwrite(fd, off, g_rf_chunk[k..rr.val]) ?? 0usize
+                        if wr != rem { ok = false; break }
+                        off = off + (rem as u64)
+                    }
+                }
+            }
+        } else {
+            if off + (rr.val as u64) > MAX_UNPACKED_BYTES { ok = false; break }
+            let wr = fs.pwrite(fd, off, g_rf_chunk[0..rr.val]) ?? 0usize
+            if wr != rr.val { ok = false; break }
+            off = off + (rr.val as u64)
+        }
+    }
+    net.close(conn)
+    if fd >= 0 { fs.close(fd) }
+    if !hdr_done || !ok || status != 200 {
+        fs.unlink(tmp_path)
+        if status != 200 { return status }
+        return 0
+    }
+    let mv = fs.rename(tmp_path, out_path)
+    if mv.err != 0 {
+        fs.unlink(tmp_path)
+        return 0
+    }
+    return 200
+}
+
+func pull_from_control_plane_registry(
+    cluster_dir: str,
+    repo: []u8,
+    tag: []u8,
+    cp_addr: str,
+    cp_token: []u8,
+    rf: str,
+    rdy: str,
+    image: []u8,
+) -> bool uses /fs:rw, /net:rw, /clock:ro {
+    let eff_addr = rf_strip_http_scheme(cp_addr)
+    if eff_addr.len == 0 { return false }
+
+    var murl_b: [512]u8
+    var mp = c_copy(murl_b[0..512], b"/v2/")
+    mp = mp + c_copy(murl_b[mp..512], repo)
+    mp = mp + c_copy(murl_b[mp..512], b"/manifests/")
+    mp = mp + c_copy(murl_b[mp..512], tag)
+
+    var mst = 0i32
+    let mn = HttpCall(eff_addr, b"GET", murl_b[0..mp], cp_token, b"", b"", g_rf_manifest[0..g_rf_manifest.len], &mut mst)
+    if mst != 200 || mn == 0 { return false }
+
+    var mdig_b: [80]u8
+    var mdig_n = HttpLastHeader(b"Docker-Content-Digest", mdig_b[0..80])
+    if mdig_n < 71 || !IsValidRegistryDigest(mdig_b[0..71]) {
+        var mhex: [64]u8
+        if sha256_hex(g_rf_manifest[0..mn], mhex[0..64]) != 64 { return false }
+        let _ = c_copy(mdig_b[0..7], b"sha256:")
+        let _ = c_copy(mdig_b[7..71], mhex[0..64])
+        mdig_n = 71
+    }
+
+    var bdir_b: [512]u8
+    let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, bdir_b[0..512]))
+    var mpath_b: [512]u8
+    let mpath = reg_blob_path(cluster_dir, mdig_b[7..71], mpath_b[0..512])
+    let mwr = stdfs.WriteFileAtomic(mpath, g_rf_manifest[0..mn])
+    if mwr.err != 0 || mwr.val != mn { return false }
+
+    let mdoc = g_rf_manifest[0..mn]
+    let lf = json.Field(mdoc, b"layers")
+    if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
+
+    let _ = fs.mkdir_all(rf)
+    var pos = json.SkipWs(mdoc, lf.val.start + 1)
+    var unpacked = 0usize
+    while pos < lf.val.end && mdoc[pos] != 93u8 {
+        if mdoc[pos] == 44u8 { pos = json.SkipWs(mdoc, pos + 1); continue }
+        let rv = json.ReadValue(mdoc, pos)
+        if rv.err != 0 { break }
+        let lobj = mdoc[rv.val.start..rv.val.end]
+        let ldig = j_str(lobj, b"digest")
+        if ldig.len == 71 && IsValidRegistryDigest(ldig) {
+            var lp_b: [512]u8
+            let lpath = reg_blob_path(cluster_dir, ldig[7..71], lp_b[0..512])
+            if !fs.exists(lpath) {
+                var burl_b: [512]u8
+                var bp = c_copy(burl_b[0..512], b"/v2/")
+                bp = bp + c_copy(burl_b[bp..512], repo)
+                bp = bp + c_copy(burl_b[bp..512], b"/blobs/")
+                bp = bp + c_copy(burl_b[bp..512], ldig)
+                let bst = rf_http_get_stream_to_file(eff_addr, burl_b[0..bp], cp_token, lpath)
+                if bst != 200 { return false }
+            }
+            if !extract_archive_to_dir(lpath, rf) { return false }
+            unpacked = unpacked + 1
+        }
+        pos = json.SkipWs(mdoc, rv.val.end)
+    }
+    if unpacked == 0 { return false }
+    reg_write_ref_ptr(cluster_dir, repo, tag, mdig_b[0..71])
+    let _ = stdfs.WriteFileAtomic(rdy, image)
+    return true
+}
+
+func ResolveTemplateRootfsWithControlPlane(
+    cluster_dir: str,
+    image: []u8,
+    cp_addr: str,
+    cp_token: []u8,
+    mut rootfs_out: []mut u8,
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro {
+    let local_n = ResolveTemplateRootfs(cluster_dir, image, rootfs_out)
+    if local_n > 0 { return local_n }
+    if cp_addr.len == 0 || image.len == 0 || c_eq(image, b"local") || c_eq(image, b"host") {
+        return 0
+    }
+    if image[0] == 47u8 ||
+        (image.len > 4 && c_eq(image[0..4], b"dir:")) ||
+        (image.len > 4 && c_eq(image[0..4], b"tar:")) ||
+        (image.len > 5 && c_eq(image[0..5], b"cell:")) ||
+        rf_has_nonlocal_scheme(image) {
+        return 0
+    }
+    var repo_b: [128]u8
+    var repo_n = 0usize
+    var tag_b: [128]u8
+    var tag_n = 0usize
+    if !ParseImageRepoTag(image, repo_b[0..128], &mut repo_n, tag_b[0..128], &mut tag_n) {
+        return 0
+    }
+    var dig: [64]u8
+    if sha256_hex(image, dig[0..64]) != 64 { return 0 }
+    var rf_p: [512]u8
+    let rf = image_rootfs_dir(cluster_dir, dig[0..64], rf_p[0..512])
+    var rdy_p: [512]u8
+    let rdy = c_join(rf, ".ready", rdy_p[0..512])
+    if pull_from_control_plane_registry(cluster_dir, repo_b[0..repo_n], tag_b[0..tag_n], cp_addr, cp_token, rf, rdy, image) {
+        return c_copy(rootfs_out, rf.as_bytes())
+    }
+    return 0
+}
+
+func resolve_local_registry_image(cluster_dir: str, image: []u8, rf: str, rdy: str) -> bool uses /fs:rw {
+    if rf_has_nonlocal_scheme(image) { return false }
     var repo_b: [128]u8
     var repo_n = 0usize
     var tag_b: [128]u8

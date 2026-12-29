@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.7.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.8.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.7.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.8.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.7.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.8.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -1604,6 +1604,247 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let zn4 = read_file_all(z_out4, zbuf[0..16384])
     if zrc4 != 0 || zn4 <= 0 || !b_has(zbuf[0..zn4 as usize], b"auto-ok") {
         kill_all_bg(); eprintln("FAIL: k8d logs --follow rc={} out={}", zrc4, str.from_bytes(zbuf[0..zn4 as usize])); return 203
+    }
+
+    kill_all_bg()
+
+    // 20. v0.8.0: k8d up --detach -> zero-flag k8d ps/run -> RBAC snapshot -> k8d backup/restore -> k8d down
+    var dmn_dir_b: [512]u8
+    let dmn_dir = join_p(tmp, "daemon_up", dmn_dir_b[0..512])
+    var p_dmn = base_port + 23
+    var a_dmn_b: [64]u8
+    let a_dmn = fmt_addr(p_dmn, a_dmn_b[0..64])
+    var dmn_up_a: [7]str
+    dmn_up_a[0] = "up"; dmn_up_a[1] = "--detach"; dmn_up_a[2] = "--dir"; dmn_up_a[3] = dmn_dir; dmn_up_a[4] = "--listen"; dmn_up_a[5] = a_dmn; dmn_up_a[6] = "--isolation=local"
+    if run_bin(k8d, dmn_up_a[0..7], 15000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"Running Detached") {
+        eprintln("FAIL: k8d up --detach: {}", str.from_bytes(g_e2e_out[0..out_n]))
+        return 210
+    }
+    var dmn_pid_p_b: [512]u8
+    var dmn_ep_p_b: [512]u8
+    var dmn_tok_p_b: [512]u8
+    var dmn_log_p_b: [512]u8
+    let dmn_pid_p = join_p(dmn_dir, ".k8d/server.pid", dmn_pid_p_b[0..512])
+    let dmn_ep_p = join_p(dmn_dir, ".k8d/endpoint", dmn_ep_p_b[0..512])
+    let dmn_tok_p = join_p(dmn_dir, ".k8d/token", dmn_tok_p_b[0..512])
+    let dmn_log_p = join_p(dmn_dir, ".k8d/server.log", dmn_log_p_b[0..512])
+    if !fs.exists(dmn_pid_p) || !fs.exists(dmn_ep_p) || !fs.exists(dmn_tok_p) || !fs.exists(dmn_log_p) {
+        eprintln("FAIL: k8d up --detach missing .k8d files")
+        return 211
+    }
+    var dmn_tok_b: [128]u8
+    var dmn_tok_n = read_file_all(dmn_tok_p, dmn_tok_b[0..128])
+    if dmn_tok_n <= 0 {
+        eprintln("FAIL: k8d up --detach empty token")
+        return 212
+    }
+    var dmn_tl = dmn_tok_n as usize
+    while dmn_tl > 0 && (dmn_tok_b[dmn_tl - 1] == 10u8 || dmn_tok_b[dmn_tl - 1] == 13u8 || dmn_tok_b[dmn_tl - 1] == 32u8) { dmn_tl = dmn_tl - 1 }
+    let dmn_tok = dmn_tok_b[0..dmn_tl]
+
+    // Zero-flag `k8d ps` and `k8d run` against detached daemon
+    let dmn_ps_out = join_p(tmp, "dmn_ps.out", z_out_b[0..512])
+    let dp1 = proc.start(abs_k8d, z_ps_a[0..1], empty_envs[0..0], dmn_dir, "", dmn_ps_out, dmn_ps_out)
+    var drc1 = 1i32
+    if dp1.err == 0 { wait_pid(dp1.val, &mut drc1) }
+    let dn1 = read_file_all(dmn_ps_out, zbuf[0..16384])
+    if drc1 != 0 || dn1 <= 0 || !b_has(zbuf[0..dn1 as usize], b"Nodes") {
+        eprintln("FAIL: detached zero-flag k8d ps rc={}", drc1)
+        return 213
+    }
+    var d_run_a: [4]str
+    d_run_a[0] = "run"; d_run_a[1] = "--"; d_run_a[2] = "/bin/echo"; d_run_a[3] = "daemon-ok"
+    let dmn_run_out = join_p(tmp, "dmn_run.out", z_out_b[0..512])
+    let dp2 = proc.start(abs_k8d, d_run_a[0..4], empty_envs[0..0], dmn_dir, "", dmn_run_out, dmn_run_out)
+    var drc2 = 1i32
+    if dp2.err == 0 { wait_pid(dp2.val, &mut drc2) }
+    let dn2 = read_file_all(dmn_run_out, zbuf[0..16384])
+    if drc2 != 0 || dn2 <= 0 || !b_has(zbuf[0..dn2 as usize], b"daemon-ok") {
+        eprintln("FAIL: detached zero-flag k8d run rc={} out={}", drc2, str.from_bytes(zbuf[0..dn2 as usize]))
+        return 214
+    }
+
+    // RBAC on /api/v1/snapshot: unauth -> 401, worker -> 403
+    if http_get_st(a_dmn, b"/api/v1/snapshot", &mut out_n) != 401 {
+        eprintln("FAIL: unauth GET /api/v1/snapshot expected 401")
+        return 215
+    }
+    var d_wtok_b: [256]u8
+    let d_wtok_n = cluster.MintScopedToken(dmn_tok, b"worker", b"w-snap", 0i64, d_wtok_b[0..256])
+    var d_wst = 0i32
+    let _ = cluster.HttpCall(a_dmn, b"GET", b"/api/v1/snapshot", d_wtok_b[0..d_wtok_n], b"", b"", g_e2e_body[0..g_e2e_body.len], &mut d_wst)
+    if d_wst != 403 {
+        eprintln("FAIL: worker GET /api/v1/snapshot expected 403 got {}", d_wst)
+        return 216
+    }
+
+    // Apply pre-backup marker, run k8d backup, apply post-backup marker, verify bad-magic fails, run k8d restore
+    if http_post(a_dmn, b"/api/v1/apply", dmn_tok, b"", b"{\"kind\":\"WorkerPool\",\"name\":\"pre-backup-pool\",\"isolation\":\"local\",\"warm_target\":0,\"max_capacity\":2}", &mut out_n) != 200 {
+        eprintln("FAIL: apply pre-backup-pool")
+        return 217
+    }
+    var bak_p_b: [512]u8
+    let bak_p = join_p(tmp, "cluster_bak.tbs1", bak_p_b[0..512])
+    var bak_a: [2]str
+    bak_a[0] = "backup"; bak_a[1] = bak_p
+    let dmn_bak_out = join_p(tmp, "dmn_bak.out", z_out_b[0..512])
+    let bp1 = proc.start(abs_k8d, bak_a[0..2], empty_envs[0..0], dmn_dir, "", dmn_bak_out, dmn_bak_out)
+    var brc1 = 1i32
+    if bp1.err == 0 { wait_pid(bp1.val, &mut brc1) }
+    var bak_hdr: [8]u8
+    if brc1 != 0 || read_file_all(bak_p, bak_hdr[0..8]) < 4 || !b_eq(bak_hdr[0..4], b"TBS1") {
+        // Read full file header check if bigger than 8 bytes
+        var bak_fd = fs.open_ro(bak_p) ?? -1i32
+        var h4: [4]u8
+        var hn = 0usize
+        if bak_fd >= 0 {
+            hn = fs.pread(bak_fd, 0u64, h4[0..4]) ?? 0usize
+            fs.close(bak_fd)
+        }
+        if brc1 != 0 || hn != 4 || !b_eq(h4[0..4], b"TBS1") {
+            eprintln("FAIL: k8d backup rc={} hn={}", brc1, hn)
+            return 218
+        }
+    }
+    if http_post(a_dmn, b"/api/v1/apply", dmn_tok, b"", b"{\"kind\":\"WorkerPool\",\"name\":\"post-backup-pool\",\"isolation\":\"local\",\"warm_target\":0,\"max_capacity\":2}", &mut out_n) != 200 {
+        eprintln("FAIL: apply post-backup-pool")
+        return 219
+    }
+    if http_get_st(a_dmn, b"/api/v1/pools", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"post-backup-pool") {
+        eprintln("FAIL: post-backup-pool missing before restore")
+        return 220
+    }
+    var bad_bak_b: [512]u8
+    let bad_bak = join_p(tmp, "bad.tbs1", bad_bak_b[0..512])
+    let _ = fs.write_file(bad_bak, b"NOT_A_TBS1_SNAPSHOT_FILE")
+    var res_a: [2]str
+    res_a[0] = "restore"; res_a[1] = bad_bak
+    let rp_bad = proc.start(abs_k8d, res_a[0..2], empty_envs[0..0], dmn_dir, "", dmn_bak_out, dmn_bak_out)
+    var rrc_bad = 0i32
+    if rp_bad.err == 0 { wait_pid(rp_bad.val, &mut rrc_bad) }
+    if rrc_bad == 0 {
+        eprintln("FAIL: k8d restore bad magic unexpectedly succeeded")
+        return 221
+    }
+    res_a[1] = bak_p
+    let rp_ok = proc.start(abs_k8d, res_a[0..2], empty_envs[0..0], dmn_dir, "", dmn_bak_out, dmn_bak_out)
+    var rrc_ok = 1i32
+    if rp_ok.err == 0 { wait_pid(rp_ok.val, &mut rrc_ok) }
+    if rrc_ok != 0 {
+        eprintln("FAIL: k8d restore valid snapshot rc={}", rrc_ok)
+        return 222
+    }
+    if http_get_st(a_dmn, b"/api/v1/pools", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"pre-backup-pool") || b_has(g_e2e_body[0..out_n], b"post-backup-pool") {
+        eprintln("FAIL: restore did not roll back live pools: {}", str.from_bytes(g_e2e_body[0..out_n]))
+        return 223
+    }
+
+    // Stop detached daemon with k8d down
+    var dmn_down_a: [3]str
+    dmn_down_a[0] = "down"; dmn_down_a[1] = "--dir"; dmn_down_a[2] = dmn_dir
+    if run_bin(k8d, dmn_down_a[0..3], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"stopped k8d server") {
+        eprintln("FAIL: k8d down: {}", str.from_bytes(g_e2e_out[0..out_n]))
+        return 224
+    }
+    var dmn_state_b: [512]u8
+    let dmn_state = join_p(dmn_dir, ".eusocia/cluster/state.tbs1", dmn_state_b[0..512])
+    if fs.exists(dmn_pid_p) || fs.exists(dmn_ep_p) || !fs.exists(dmn_state) || !fs.exists(dmn_tok_p) {
+        eprintln("FAIL: k8d down file cleanup check")
+        return 225
+    }
+    if http_get_st(a_dmn, b"/healthz", &mut out_n) == 200 {
+        eprintln("FAIL: detached daemon still responding after k8d down")
+        return 226
+    }
+
+    // 21. v0.8.0: Live multi-node built-in registry pull-through
+    let p_cp = base_port + 24
+    let p_wb = base_port + 25
+    var a_cp_b: [64]u8
+    var a_wb_b: [64]u8
+    let a_cp = fmt_addr(p_cp, a_cp_b[0..64])
+    let a_wb = fmt_addr(p_wb, a_wb_b[0..64])
+    var d_cp_b: [512]u8
+    var d_wb_b: [512]u8
+    let d_cp = join_p(tmp, "mn_cp", d_cp_b[0..512])
+    let d_wb = join_p(tmp, "mn_wb", d_wb_b[0..512])
+    var mn_pf_b: [512]u8
+    let mn_pf = join_p(tmp, "mn_pull.pid", mn_pf_b[0..512])
+    let mn_tok = b"mn-pull-tok"
+
+    var cp_args: [10]str
+    cp_args[0] = k8d; cp_args[1] = "server"; cp_args[2] = "--dir"; cp_args[3] = d_cp
+    cp_args[4] = "--listen"; cp_args[5] = a_cp; cp_args[6] = "--token"; cp_args[7] = "mn-pull-tok"
+    cp_args[8] = "--node-num"; cp_args[9] = "1"
+    let _ = spawn_bg(mn_pf, cp_args[0..10])
+    if !wait_http(a_cp, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: pull-through control plane A did not start"); return 230
+    }
+
+    // Pack & push worker-demo:v1 to control plane A
+    var wp_src_b: [512]u8
+    let wp_src = join_p(tmp, "wp_img_src", wp_src_b[0..512])
+    let _ = fs.mkdir_all(wp_src)
+    var wp_mk_b: [512]u8
+    let _ = fs.write_file(join_p(wp_src, "worker-marker.txt", wp_mk_b[0..512]), b"pulled-from-cp-ok")
+    var wp_push_a: [8]str
+    wp_push_a[0] = "image"; wp_push_a[1] = "push"; wp_push_a[2] = "worker-demo:v1"; wp_push_a[3] = wp_src
+    wp_push_a[4] = "--server"; wp_push_a[5] = a_cp; wp_push_a[6] = "--token"; wp_push_a[7] = "mn-pull-tok"
+    if run_bin(k8d, wp_push_a[0..8], 20000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"pushed worker-demo:v1") {
+        kill_all_bg(); eprintln("FAIL: push worker-demo:v1: {}", str.from_bytes(g_e2e_out[0..out_n])); return 231
+    }
+
+    // Worker token RBAC on /v2/: GET allowed (200), PUT denied (403)
+    var wp_wtok_b: [256]u8
+    let wp_wtok_n = cluster.MintScopedToken(mn_tok, b"worker", b"worker-pull-1", 0i64, wp_wtok_b[0..256])
+    var wp_st = 0i32
+    let _ = cluster.HttpCall(a_cp, b"GET", b"/v2/worker-demo/manifests/v1", wp_wtok_b[0..wp_wtok_n], b"", b"", g_e2e_body[0..g_e2e_body.len], &mut wp_st)
+    if wp_st != 200 {
+        kill_all_bg(); eprintln("FAIL: worker token GET /v2 manifest expected 200 got {}", wp_st); return 232
+    }
+    let _ = cluster.HttpCall(a_cp, b"PUT", b"/v2/worker-demo/manifests/v2", wp_wtok_b[0..wp_wtok_n], b"application/vnd.oci.image.manifest.v1+json", b"{}", g_e2e_body[0..g_e2e_body.len], &mut wp_st)
+    if wp_st != 403 {
+        kill_all_bg(); eprintln("FAIL: worker token PUT /v2 manifest expected 403 got {}", wp_st); return 233
+    }
+
+    // Start remote worker agent B with empty --dir pointing to control plane A
+    var wb_args: [16]str
+    wb_args[0] = k8d; wb_args[1] = "agent"; wb_args[2] = "--dir"; wb_args[3] = d_wb
+    wb_args[4] = "--server"; wb_args[5] = a_cp; wb_args[6] = "--listen"; wb_args[7] = a_wb
+    wb_args[8] = "--node-id"; wb_args[9] = "worker-pull-1"; wb_args[10] = "--isolation"; wb_args[11] = "local"
+    wb_args[12] = "--capacity"; wb_args[13] = "4"; wb_args[14] = "--token"; wb_args[15] = "mn-pull-tok"
+    let _ = spawn_bg(mn_pf, wb_args[0..16])
+    var wb_reg = false
+    for _t in 0usize..50 {
+        if http_get_st(a_cp, b"/api/v1/nodes", &mut out_n) == 200 && b_has(g_e2e_body[0..out_n], b"worker-pull-1") {
+            wb_reg = true
+            break
+        }
+        cluster.WaitPollMs(100u32)
+    }
+    if !wb_reg {
+        kill_all_bg(); eprintln("FAIL: worker-pull-1 did not register with control plane A"); return 234
+    }
+
+    // Submit job referencing local://worker-demo:v1 to control plane A -> dispatches to worker B
+    let pull_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"pull-job\",\"isolation\":\"local\",\"image\":\"local://worker-demo:v1\",\"steps\":[{\"id\":\"run\",\"argv\":[\"/bin/echo\",\"worker-job-ok\"]}]}"
+    let pull_st = http_post(a_cp, b"/api/v1/jobs/submit", mn_tok, b"", pull_job, &mut out_n)
+    if pull_st != 200 || !b_has(g_e2e_body[0..out_n], b"worker-job-ok") {
+        kill_all_bg(); eprintln("FAIL: pull-through job submit st={} n={} body={}", pull_st, out_n, str.from_bytes(g_e2e_body[0..out_n])); return 235
+    }
+
+    // Assert worker B pulled & cached manifest + layer + unpacked rootfs marker from A!
+    var wb_dig: [64]u8
+    let _ = sha256_bytes(b"local://worker-demo:v1", wb_dig[0..64])
+    var wb_mk_b: [512]u8
+    var wmp = b_copy(wb_mk_b[0..512], d_wb.as_bytes())
+    wmp = wmp + b_copy(wb_mk_b[wmp..512], b"/.eusocia/cluster/images/")
+    wmp = wmp + b_copy(wb_mk_b[wmp..512], wb_dig[0..64])
+    wmp = wmp + b_copy(wb_mk_b[wmp..512], b"/rootfs/worker-marker.txt")
+    var wb_mk_data: [64]u8
+    let wmn = read_file_all(str.from_bytes(wb_mk_b[0..wmp]), wb_mk_data[0..64])
+    if wmn <= 0 || !b_has(wb_mk_data[0..wmn as usize], b"pulled-from-cp-ok") {
+        kill_all_bg(); eprintln("FAIL: worker B missing pulled-through rootfs marker at {}", str.from_bytes(wb_mk_b[0..wmp])); return 236
     }
 
     kill_all_bg()

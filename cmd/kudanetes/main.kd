@@ -4,11 +4,12 @@ pkg main
 
 import (
     kudanetes.cluster
+    std.fs as stdfs
     std.json
     std.text
 )
 
-const K8D_VERSION: str = "0.7.0"
+const K8D_VERSION: str = "0.8.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -25,6 +26,7 @@ var g_log_step_lens: [32]usize
 var g_log_step_seen: [32]usize
 var g_log_step_cnt: usize = 0
 var g_log_unesc: [65536]u8
+var g_det_env: [8][512]u8
 
 func b_copy(mut dst: []mut u8, src: []u8) -> usize {
     var n = src.len
@@ -252,19 +254,9 @@ func join_dir(dir: str, suf: []u8, mut buf: []mut u8) -> str {
 }
 
 func read_all(path: str, mut dst: []mut u8) -> i64 uses /fs:ro {
-    let fd = fs.open_ro(path) ?? -1i32
-    if fd < 0 { return -1 }
-    let sz = fs.fsize(fd) ?? (dst.len as u64 + 1u64)
-    if sz > (dst.len as u64) { fs.close(fd); return -2 }
-    let n = sz as usize
-    var off = 0usize
-    while off < n {
-        let got = fs.pread(fd, off as u64, dst[off..n]) ?? 0usize
-        if got == 0 { fs.close(fd); return -1 }
-        off = off + got
-    }
-    fs.close(fd)
-    return n as i64
+    let r = stdfs.ReadFileAll(path, dst)
+    if r.err != 0 { return -1 }
+    return r.val as i64
 }
 
 func eq_bytes(a: []u8, b: []u8) -> bool {
@@ -418,7 +410,323 @@ func is_autodiscover_cmd(sub: str) -> bool {
     return sub == "ps" || sub == "run" || sub == "image" || sub == "status" ||
         sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
-        sub == "cordon" || sub == "uncordon" || sub == "drain"
+        sub == "cordon" || sub == "uncordon" || sub == "drain" ||
+        sub == "backup" || sub == "restore"
+}
+
+func absolutize_path(path: str, mut dst: []mut u8) -> str {
+    if path.len > 0 && path.as_bytes()[0] == 47u8 {
+        return path
+    }
+    var cwd_b: [512]u8
+    let cwd_s = proc.cell_here(cwd_b[0..512])
+    if cwd_s.len == 0 { return path }
+    if path.len == 0 || path == "." {
+        let cn = b_copy(dst, cwd_s.as_bytes())
+        return str.from_bytes(dst[0..cn])
+    }
+    var clean = path
+    if clean.len > 2 && clean.as_bytes()[0] == 46u8 && clean.as_bytes()[1] == 47u8 {
+        clean = str.slice(clean, 2, clean.len)
+    }
+    return join_dir(cwd_s, clean.as_bytes(), dst)
+}
+
+func resolve_self_exe(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let se = os.self_exe(dst)
+    if se.len > 0 && fs.exists(se) { return se }
+    let a0 = os.argv(0)
+    if a0.len == 0 { return "" }
+    let ab = a0.as_bytes()
+    var has_slash = false
+    for i in 0usize..ab.len {
+        if ab[i] == 47u8 { has_slash = true; break }
+    }
+    if has_slash {
+        return absolutize_path(a0, dst)
+    }
+    let path_env = os.env("PATH") ?? ""
+    let pb = path_env.as_bytes()
+    var s = 0usize
+    while s <= pb.len {
+        var e = s
+        while e < pb.len && pb[e] != 58u8 { e = e + 1 }
+        if e > s {
+            let cand = join_dir(str.from_bytes(pb[s..e]), ab, dst)
+            if fs.exists(cand) { return cand }
+        }
+        s = e + 1
+    }
+    return a0
+}
+
+func tail_file(path: str, max_bytes: usize, mut dst: []mut u8) -> usize uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return 0 }
+    let sz = fs.fsize(fd) ?? 0u64
+    var want = max_bytes
+    if want > dst.len { want = dst.len }
+    if sz < (want as u64) { want = sz as usize }
+    if want == 0 { fs.close(fd); return 0 }
+    let off = sz - (want as u64)
+    let got = fs.pread(fd, off, dst[0..want]) ?? 0usize
+    fs.close(fd)
+    return got
+}
+
+func write_pid_file(dir: str, pid: i32) uses /fs:rw {
+    var kdir_b: [512]u8
+    let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
+    let _ = fs.mkdir_all(kdir)
+    var ppath_b: [512]u8
+    let ppath = join_dir(kdir, b"server.pid", ppath_b[0..512])
+    var nb: [32]u8
+    let pb = text.FormatI64(pid as i64, nb[0..32]) ?? b"0"
+    let _ = stdfs.WriteFileAtomic(ppath, pb)
+}
+
+func read_pid_file(dir: str) -> i32 uses /fs:ro {
+    var ppath_b: [512]u8
+    let ppath = join_dir(dir, b".k8d/server.pid", ppath_b[0..512])
+    if !fs.exists(ppath) { return 0 }
+    var nb: [64]u8
+    let n = read_all(ppath, nb[0..64])
+    if n <= 0 { return 0 }
+    let trimmed = trim_end_ws(nb[0..n as usize])
+    if trimmed == 0 { return 0 }
+    return (text.ParseInt(nb[0..trimmed]) ?? 0i64) as i32
+}
+
+func pid_alive(pid: i32) -> bool uses /proc:exec {
+    if pid <= 0 { return false }
+    let r = proc.kill(pid, 0i32)
+    return r.err == 0
+}
+
+func append_parent_env(key: str, mut slot: &mut usize, mut envs: []mut str) uses /env:ro {
+    let val = os.env(key) ?? ""
+    if val.len == 0 || *slot >= envs.len || *slot >= 8 { return }
+    let idx = *slot
+    var p = b_copy(g_det_env[idx][0..512], key.as_bytes())
+    if p < 512 { g_det_env[idx][p] = 61u8; p = p + 1 }
+    p = p + b_copy(g_det_env[idx][p..512], val.as_bytes())
+    envs[idx] = str.from_bytes(g_det_env[idx][0..p])
+    *slot = idx + 1
+}
+
+func run_up_detached(
+    dir: str,
+    eff_listen: str,
+    eff_iso: str,
+    eff_tok: str,
+    tok_path_disp: str,
+    node_num: u64,
+    peers: []str,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var abs_dir_b: [512]u8
+    let abs_dir = absolutize_path(dir, abs_dir_b[0..512])
+    var kdir_b: [512]u8
+    let kdir = join_dir(abs_dir, b".k8d", kdir_b[0..512])
+    let _ = fs.mkdir_all(kdir)
+    var log_b: [512]u8
+    let log_path = join_dir(kdir, b"server.log", log_b[0..512])
+    var pid_path_b: [512]u8
+    let pid_path = join_dir(kdir, b"server.pid", pid_path_b[0..512])
+    var ep_path_b: [512]u8
+    let ep_path = join_dir(kdir, b"endpoint", ep_path_b[0..512])
+
+    var exe_b: [512]u8
+    let self_bin = resolve_self_exe(exe_b[0..512])
+    if self_bin.len == 0 {
+        eprintln("k8d up --detach: failed to resolve k8d executable path")
+        return 1
+    }
+
+    var nb: [32]u8
+    let nn_s = str.from_bytes(text.FormatI64(node_num as i64, nb[0..32]) ?? b"1")
+    var cargs: [24]str
+    var ac = 0usize
+    cargs[ac] = "server"; ac = ac + 1
+    cargs[ac] = "--dir"; ac = ac + 1
+    cargs[ac] = abs_dir; ac = ac + 1
+    cargs[ac] = "--listen"; ac = ac + 1
+    cargs[ac] = eff_listen; ac = ac + 1
+    cargs[ac] = "--node-num"; ac = ac + 1
+    cargs[ac] = nn_s; ac = ac + 1
+    for pi in 0usize..peers.len {
+        if ac + 2 <= 24 {
+            cargs[ac] = "--peer"; ac = ac + 1
+            cargs[ac] = peers[pi]; ac = ac + 1
+        }
+    }
+
+    var envs: [8]str
+    var ec = 0usize
+    append_parent_env("PATH", &mut ec, envs[0..8])
+    append_parent_env("HOME", &mut ec, envs[0..8])
+    append_parent_env("XDG_RUNTIME_DIR", &mut ec, envs[0..8])
+    append_parent_env("USER", &mut ec, envs[0..8])
+    append_parent_env("TERM", &mut ec, envs[0..8])
+    if eff_tok.len > 0 && ec < 8 {
+        var tp = b_copy(g_det_env[ec][0..512], b"KUDANETES_TOKEN=")
+        tp = tp + b_copy(g_det_env[ec][tp..512], eff_tok.as_bytes())
+        envs[ec] = str.from_bytes(g_det_env[ec][0..tp])
+        ec = ec + 1
+    }
+
+    let pr = proc.start(self_bin, cargs[0..ac], envs[0..ec], abs_dir, "", log_path, log_path)
+    if pr.err != 0 || pr.val <= 0 {
+        eprintln("k8d up --detach: failed to spawn {} server (err={})", self_bin, pr.err)
+        return 1
+    }
+    let child_pid = pr.val
+    write_pid_file(abs_dir, child_pid)
+
+    var ep_b: [128]u8
+    let ep_n = normalize_local_endpoint(eff_listen, ep_b[0..128])
+    let probe_ep = str.from_bytes(ep_b[0..ep_n])
+
+    var ready = false
+    var child_rc = 0i32
+    for _ in 0usize..50 {
+        if probe_healthz_fast(probe_ep) {
+            ready = true
+            break
+        }
+        let wr = proc.wait_nb(child_pid, &mut child_rc)
+        if wr.err == 0 && wr.val {
+            var tb: [4096]u8
+            let tn = tail_file(log_path, 4096, tb[0..4096])
+            eprintln("k8d up --detach: server exited early (pid={}, rc={})", child_pid, child_rc)
+            if tn > 0 {
+                eprintln("{}", str.from_bytes(tb[0..tn]))
+            }
+            fs.unlink(pid_path)
+            fs.unlink(ep_path)
+            return 1
+        }
+        clock.sleep_ms(100u32)
+    }
+    if !ready {
+        var tb: [4096]u8
+        let tn = tail_file(log_path, 4096, tb[0..4096])
+        eprintln("k8d up --detach: server did not become healthy on http://{}/healthz within 5s (pid={})", probe_ep, child_pid)
+        if tn > 0 {
+            eprintln("{}", str.from_bytes(tb[0..tn]))
+        }
+        return 1
+    }
+    println("============================================================")
+    println("  k8d v{} — Running Detached", K8D_VERSION)
+    println("  Isolation      : {}", eff_iso)
+    println("  Endpoint       : http://{}", probe_ep)
+    println("  Control Center : http://{}/ui", probe_ep)
+    println("  OCI Registry   : http://{}/v2/", probe_ep)
+    println("  MCP Endpoint   : http://{}/mcp", probe_ep)
+    println("  PID            : {} ({})", child_pid, pid_path)
+    println("  Log File       : {}", log_path)
+    println("  Cluster Token  : {}", tok_path_disp)
+    println("  Stop           : k8d down --dir {}", dir)
+    println("============================================================")
+    return 0
+}
+
+func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var pid_path_b: [512]u8
+    let pid_path = join_dir(dir, b".k8d/server.pid", pid_path_b[0..512])
+    var ep_path_b: [512]u8
+    let ep_path = join_dir(dir, b".k8d/endpoint", ep_path_b[0..512])
+    let pid = read_pid_file(dir)
+    if pid <= 0 {
+        fs.unlink(pid_path)
+        fs.unlink(ep_path)
+        println("k8d down: no running server found in {}", dir)
+        return 0
+    }
+    if pid_alive(pid) {
+        let _ = proc.kill(pid, 15i32)
+        var stopped = false
+        for _ in 0usize..40 {
+            if !pid_alive(pid) {
+                stopped = true
+                break
+            }
+            clock.sleep_ms(50u32)
+        }
+        if !stopped {
+            let _ = proc.kill(pid, 9i32)
+            for _ in 0usize..10 {
+                if !pid_alive(pid) { break }
+                clock.sleep_ms(50u32)
+            }
+        }
+    }
+    fs.unlink(pid_path)
+    fs.unlink(ep_path)
+    println("stopped k8d server (pid={})", pid)
+    return 0
+}
+
+func run_backup_cmd(cdir: str, server_addr: str, token: str, out_path: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var n = 0usize
+    if server_addr.len > 0 {
+        var st = 0i32
+        n = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/snapshot", token.as_bytes(), b"", b"", g_doc[0..MAX_DOC], &mut st)
+        if st != 200 || n == 0 {
+            eprintln("k8d backup: server snapshot failed (status={})", st)
+            return 1
+        }
+    } else {
+        var spath_b: [512]u8
+        let spath = join_dir(cdir, b"state.tbs1", spath_b[0..512])
+        let rn = read_all(spath, g_doc[0..MAX_DOC])
+        if rn < 0 {
+            eprintln("k8d backup: cannot read {}", spath)
+            return 1
+        }
+        n = rn as usize
+    }
+    if !cluster.HasTBS1Magic(g_doc[0..n]) {
+        eprintln("k8d backup: invalid TBS1 snapshot magic")
+        return 1
+    }
+    let wr = stdfs.WriteFileAtomic(out_path, g_doc[0..n])
+    if wr.err != 0 || wr.val != n {
+        eprintln("k8d backup: failed to write {} (err={})", out_path, wr.err)
+        return 1
+    }
+    println("backed up {} bytes -> {}", n, out_path)
+    return 0
+}
+
+func run_restore_cmd(cdir: str, server_addr: str, token: str, in_path: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let rn = read_all(in_path, g_doc[0..MAX_DOC])
+    if rn < 0 {
+        eprintln("k8d restore: cannot read {}", in_path)
+        return 1
+    }
+    let n = rn as usize
+    if !cluster.HasTBS1Magic(g_doc[0..n]) {
+        eprintln("k8d restore: invalid TBS1 snapshot magic in {}", in_path)
+        return 1
+    }
+    if server_addr.len > 0 {
+        var st = 0i32
+        let on = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/snapshot/restore", token.as_bytes(), b"application/octet-stream", g_doc[0..n], g_out[0..g_out.len], &mut st)
+        if st != 200 {
+            eprintln("k8d restore: server restore failed (status={}): {}", st, str.from_bytes(g_out[0..on]))
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..on]))
+        return 0
+    }
+    var t_res: cluster.Tables
+    if !cluster.RestoreSnapshotLocal(cdir, &mut t_res, g_doc[0..n]) {
+        eprintln("k8d restore: failed to decode/install TBS1 snapshot into {}", cdir)
+        return 1
+    }
+    println("restored {} bytes <- {} (revision={})", n, in_path, t_res.Revision)
+    return 0
 }
 
 func unescape_json_slice(raw: []u8, mut dst: []mut u8) -> usize {
@@ -869,7 +1177,7 @@ func run_quick_job(
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|init|ps|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -933,6 +1241,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var force_local = false
     var follow_logs = false
     var dry_run = false
+    var detach_mode = false
     var image_arg = ""
     var allowlist_arg = ""
     var budget_arg = 0i64
@@ -957,6 +1266,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         }
         if flags && (arg == "--follow" || (sub == "logs" && arg == "-f")) {
             follow_logs = true
+            i = i + 1
+            continue
+        }
+        if flags && (arg == "--detach" || (sub == "up" && arg == "-d")) {
+            detach_mode = true
             i = i + 1
             continue
         }
@@ -1205,6 +1519,26 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var cdbuf: [512]u8
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
 
+    if sub == "down" {
+        return run_down_cmd(dir)
+    }
+
+    if sub == "backup" {
+        if pos_cnt == 0 {
+            eprintln("usage: k8d backup <out.tbs1> [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        return run_backup_cmd(cdir, server_addr, token, pos_args[0])
+    }
+
+    if sub == "restore" {
+        if pos_cnt == 0 {
+            eprintln("usage: k8d restore <in.tbs1> [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        return run_restore_cmd(cdir, server_addr, token, pos_args[0])
+    }
+
     if sub == "up" {
         var eff_iso = isolation
         if !iso_set || eff_iso == "auto" { eff_iso = auto_probe_isolation() }
@@ -1233,8 +1567,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             let _ = cluster.Save(cdir)
         }
         write_endpoint_file(dir, eff_listen)
+        if detach_mode {
+            return run_up_detached(dir, eff_listen, eff_iso, eff_tok, tok_path_disp, node_num, peers[0..peer_cnt])
+        }
         println("============================================================")
-        println("  k8d v{} — The Anti-K8s Orchestrator", K8D_VERSION)
+        println("  k8d v{} — Zero-Ceremony Agent Orchestrator", K8D_VERSION)
         println("  Isolation      : {}", eff_iso)
         println("  Control Center : http://{}/ui", eff_listen)
         println("  OCI Registry   : http://{}/v2/", eff_listen)

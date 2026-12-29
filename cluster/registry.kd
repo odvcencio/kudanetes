@@ -180,17 +180,8 @@ func reg_put_blob_bytes(cluster_dir: str, data: []u8, mut hex_out: []mut u8) -> 
     if sha256_hex(data, hex_out) != 64 { return false }
     let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
     let dst = reg_blob_path(cluster_dir, hex_out[0..64], g_reg_p2[0..512])
-    var tmp_b: [528]u8
-    var tp = c_copy(tmp_b[0..528], dst.as_bytes())
-    tp = tp + c_copy(tmp_b[tp..528], b".tmp")
-    let tmp = str.from_bytes(tmp_b[0..tp])
-    let wrote = fs.write_file(tmp, data) ?? 0usize
-    if wrote != data.len {
-        fs.unlink(tmp)
-        return false
-    }
-    let _ = fs.rename(tmp, dst)
-    return true
+    let wr = stdfs.WriteFileAtomic(dst, data)
+    return wr.err == 0 && wr.val == data.len
 }
 
 func reg_put_blob_file(cluster_dir: str, src_path: str, mut hex_out: []mut u8, mut size_out: &mut u64) -> bool uses /fs:rw {
@@ -248,34 +239,6 @@ func reg_send_raw_head(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, c
     n = n + c_copy(head[n..1536], b"\r\nConnection: close\r\n\r\n")
     let wr = net.write_timeout(conn, head[0..n], 5000u32)
     return wr.err == 0 && wr.val == n
-}
-
-func reg_stream_file_http(conn: i32, path: str, mime: []u8, extra_hdrs: []u8) -> bool uses /fs:ro, /net:rw {
-    let fd = fs.open_ro(path) ?? -1i32
-    if fd < 0 { return false }
-    let sz = fs.fsize(fd) ?? 0u64
-    if !reg_send_raw_head(conn, 200, mime, extra_hdrs, sz) {
-        fs.close(fd)
-        return false
-    }
-    var off = 0u64
-    var ok = true
-    while off < sz {
-        var want = g_reg_io.len
-        if sz - off < (want as u64) { want = (sz - off) as usize }
-        let got = fs.pread(fd, off, g_reg_io[0..want]) ?? 0usize
-        if got == 0 { ok = false; break }
-        var sent = 0usize
-        while sent < got {
-            let wr = net.write_timeout(conn, g_reg_io[sent..got], 10000u32)
-            if wr.err != 0 || wr.val == 0 { ok = false; break }
-            sent = sent + wr.val
-        }
-        if !ok { break }
-        off = off + (got as u64)
-    }
-    fs.close(fd)
-    return ok
 }
 
 func reg_send_error(conn: i32, status: usize, code: []u8, msg: []u8) uses /net:rw {
@@ -617,7 +580,7 @@ func HandleRegistryHTTP(
             return true
         }
         if req.method == http.Method.Get {
-            let _ = reg_stream_file_http(conn, bpath, b"application/octet-stream", g_reg_hdr[0..hp])
+            let _ = http.SendFileStream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
             return true
         }
     }
@@ -711,7 +674,7 @@ func HandleRegistryHTTP(
                 let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sz)
                 return true
             }
-            let _ = reg_stream_file_http(conn, bpath, ct_b[0..ct_n], g_reg_hdr[0..hp])
+            let _ = http.SendFileStream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
             return true
         }
     }
