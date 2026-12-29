@@ -1,9 +1,10 @@
 // Shimu-powered SSR + partial-navigation Web UI for standalone Kudanetes (k8d).
 // Supports full HTML documents and `X-Shimu-Nav: 1` partial fragments across
-// /ui, /ui/actors, /ui/jobs, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via x.web.
+// /ui, /ui/actors, /ui/jobs, /ui/registry, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via x.web.
 pkg cluster
 
 import (
+    deltadb.storage
     shimu.web.nav
     shimu.web.style
     x.web
@@ -11,6 +12,7 @@ import (
 
 var g_k8d_ui_css: [16384]u8
 var g_k8d_ui_json: [32768]u8
+var g_k8d_ui_rows: [256]u32
 
 func k8d_put(mut out: []mut u8, pos: usize, s: []u8) -> usize {
     if pos >= out.len { return out.len }
@@ -39,6 +41,7 @@ func RenderClusterShimuPage(
     var title = b"Kudanetes (k8d) Cluster"
     if route_path == "/ui/actors" { title = b"Kudanetes Actors & Services" }
     else if route_path == "/ui/jobs" { title = b"Kudanetes Jobs & Raft" }
+    else if route_path == "/ui/registry" { title = b"Kudanetes Registry" }
     else if route_path == "/ui/gateways" { title = b"Kudanetes Gateways & Checkpoints" }
     else if route_path == "/ui/mcp" { title = b"Kudanetes MCP Server" }
     else if route_path == "/ui/events" { title = b"Kudanetes Watch Events" }
@@ -55,11 +58,12 @@ func RenderClusterShimuPage(
         n = k8d_put(out, n, b"</title><style>")
         n = k8d_put(out, n, g_k8d_ui_css[0..css_n])
         n = k8d_put(out, n, b"</style></head><body><header><a href='/ui' data-shimu-link class='brand'>Kudanetes</a><nav aria-label='Primary'>")
-        n = nav.Link(out, n, b"/ui", b"Cluster", route_path == "/ui" || route_path == "/", true)
-        n = nav.Link(out, n, b"/ui/actors", b"Actors", route_path == "/ui/actors", true)
+        n = nav.Link(out, n, b"/ui", b"Overview", route_path == "/ui" || route_path == "/", true)
         n = nav.Link(out, n, b"/ui/jobs", b"Jobs", route_path == "/ui/jobs", true)
-        n = nav.Link(out, n, b"/ui/gateways", b"Gateways", route_path == "/ui/gateways", true)
+        n = nav.Link(out, n, b"/ui/registry", b"Registry", route_path == "/ui/registry", true)
         n = nav.Link(out, n, b"/ui/mcp", b"MCP", route_path == "/ui/mcp", true)
+        n = nav.Link(out, n, b"/ui/actors", b"Actors", route_path == "/ui/actors", true)
+        n = nav.Link(out, n, b"/ui/gateways", b"Gateways", route_path == "/ui/gateways", true)
         n = nav.Link(out, n, b"/ui/events", b"Events", route_path == "/ui/events", false)
         n = k8d_put(out, n, b"</nav></header><main id='main' tabindex='-1'>")
     }
@@ -91,9 +95,37 @@ func RenderClusterShimuPage(
         let crn = WriteResourceJSON(t, "crons", g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..crn])
         n = k8d_put(out, n, b"</pre></div>")
+    } else if route_path == "/ui/registry" {
+        n = k8d_put(out, n, b"<div class='eyebrow'>Built-In OCI Distribution Spec v2</div><h1>Container Registry (/v2/)</h1>")
+        let rcnt = storage.TblScan(t.RegistryManifests, g_k8d_ui_rows[0..256])
+        if rcnt == 0 {
+            n = k8d_put(out, n, b"<div class='k8d-card'><strong>No images pushed yet.</strong><pre class='k8d-pre'>k8d image push demo:v1 ./rootfs</pre></div>")
+        } else {
+            for ri in 0usize..rcnt {
+                let row = g_k8d_ui_rows[ri] as i32
+                var ref_b: [260]u8
+                let ref_n = storage.TblGetCell(row, 0, ref_b[0..260])
+                var dig_b: [80]u8
+                let dig_n = storage.TblGetCell(row, 3, dig_b[0..80])
+                var short_n = dig_n
+                if short_n > 19 { short_n = 19 }
+                let sz = GetCellInt(row, 5)
+                var sz_b: [32]u8
+                let sz_s = fmt_i64(sz, sz_b[0..32])
+                n = k8d_put(out, n, b"<div class='k8d-card'><strong>")
+                n = web.Escaped(out, n, ref_b[0..ref_n])
+                n = k8d_put(out, n, b"</strong> &middot; <code>")
+                n = web.Escaped(out, n, dig_b[0..short_n])
+                n = k8d_put(out, n, b"</code> &middot; ")
+                n = web.Escaped(out, n, sz_s)
+                n = k8d_put(out, n, b" bytes<pre class='k8d-pre'>k8d run --image ")
+                n = web.Escaped(out, n, ref_b[0..ref_n])
+                n = k8d_put(out, n, b" -- /bin/sh</pre></div>")
+            }
+        }
     } else if route_path == "/ui/mcp" {
         n = k8d_put(out, n, b"<div class='eyebrow'>Built-In JSON-RPC 2.0 Agent Control</div><h1>MCP Server (POST /mcp)</h1>")
-        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (15 tools)</strong><pre class='k8d-pre'>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (16 tools)</strong><pre class='k8d-pre'>")
         let mn = WriteMCPToolsJSON(g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..mn])
         n = k8d_put(out, n, b"</pre></div>")

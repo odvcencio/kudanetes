@@ -357,7 +357,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.6.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.7.0\"}")
             net.close(conn)
             continue
         }

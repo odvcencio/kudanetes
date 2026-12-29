@@ -361,22 +361,6 @@ func rf_url_encode(src: []u8, mut dst: []mut u8) -> usize {
     return op
 }
 
-// ParseWWWAuthHeader parses raw HTTP response headers for a named header line.
-func rf_find_header_in_raw(hdr_bytes: []u8, name: []u8, mut dst: []mut u8) -> usize {
-    var pos = 0usize
-    while pos < hdr_bytes.len {
-        var lend = pos
-        while lend < hdr_bytes.len && hdr_bytes[lend] != 10u8 { lend = lend + 1 }
-        var line = hdr_bytes[pos..lend]
-        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
-        if lend < hdr_bytes.len { pos = lend + 1 } else { pos = hdr_bytes.len }
-        if line.len > name.len + 1 && line[name.len] == 58u8 && ascii_eq_fold(line[0..name.len], name) {
-            return c_copy(dst, trim_ws_slice(line[name.len + 1..line.len]))
-        }
-    }
-    return 0
-}
-
 // ParseWWWAuthBearer parses `Bearer realm="...",service="...",scope="..."`.
 func ParseWWWAuthBearer(
     hdr: []u8,
@@ -500,15 +484,9 @@ func rf_fetch_https_ex(url: []u8, extra_hdr: []u8, mut dst: []mut u8, mut status
     }
     *status_out = dres.val
     if dres.val == 401u16 {
-        // Inspect raw HTTP response head inside std.https.Client buffer.
-        var hlim = g_rf_https.at
-        if hlim == 0 || hlim > g_rf_https.buf.len { hlim = g_rf_https.end }
-        if hlim > g_rf_https.buf.len { hlim = g_rf_https.buf.len }
-        let hend = find_hdr_end(g_rf_https.buf[0..hlim])
-        if hend > 0 {
-            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hend as usize], b"WWW-Authenticate", www_auth_out)
-        } else if hlim > 0 {
-            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hlim], b"WWW-Authenticate", www_auth_out)
+        let wa = https.ResponseHeader(&g_rf_https, b"WWW-Authenticate")
+        if wa.len > 0 {
+            *www_auth_len = c_copy(www_auth_out, wa)
         }
         https.Close(&mut g_rf_https)
         return 0
@@ -549,14 +527,9 @@ func rf_fetch_https_to_file_auth(url: []u8, extra_hdr: []u8, out_path: str, mut 
     }
     *status_out = dres.val
     if dres.val == 401u16 {
-        var hlim = g_rf_https.at
-        if hlim == 0 || hlim > g_rf_https.buf.len { hlim = g_rf_https.end }
-        if hlim > g_rf_https.buf.len { hlim = g_rf_https.buf.len }
-        let hend = find_hdr_end(g_rf_https.buf[0..hlim])
-        if hend > 0 {
-            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hend as usize], b"WWW-Authenticate", www_auth_out)
-        } else if hlim > 0 {
-            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hlim], b"WWW-Authenticate", www_auth_out)
+        let wa = https.ResponseHeader(&g_rf_https, b"WWW-Authenticate")
+        if wa.len > 0 {
+            *www_auth_len = c_copy(www_auth_out, wa)
         }
         https.Close(&mut g_rf_https)
         return false

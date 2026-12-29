@@ -8,7 +8,7 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.6.0"
+const K8D_VERSION: str = "0.7.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -18,6 +18,13 @@ var g_req_buf: [262144]u8
 var g_ss_peer_bufs: [8][128]u8
 var g_ss_peer_lens: [8]usize
 var g_listen_buf: [128]u8
+var g_auto_ep: [128]u8
+var g_auto_tok: [256]u8
+var g_log_step_ids: [32][64]u8
+var g_log_step_lens: [32]usize
+var g_log_step_seen: [32]usize
+var g_log_step_cnt: usize = 0
+var g_log_unesc: [65536]u8
 
 func b_copy(mut dst: []mut u8, src: []u8) -> usize {
     var n = src.len
@@ -334,6 +341,238 @@ func load_or_create_token(dir: str, mut dst: []mut u8) -> usize uses /fs:rw, /ra
     return p
 }
 
+func trim_end_ws(buf: []u8) -> usize {
+    var n = buf.len
+    while n > 0 && (buf[n - 1] == 10u8 || buf[n - 1] == 13u8 || buf[n - 1] == 32u8 || buf[n - 1] == 9u8) {
+        n = n - 1
+    }
+    return n
+}
+
+func normalize_local_endpoint(listen_addr: str, mut dst: []mut u8) -> usize {
+    let lb = listen_addr.as_bytes()
+    if lb.len > 8 && eq_bytes(lb[0..8], b"0.0.0.0:") {
+        var p = b_copy(dst, b"127.0.0.1:")
+        p = p + b_copy(dst[p..dst.len], lb[8..lb.len])
+        return p
+    }
+    return b_copy(dst, lb)
+}
+
+func write_endpoint_file(dir: str, listen_addr: str) uses /fs:rw {
+    var kdir_b: [512]u8
+    let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
+    let _ = fs.mkdir_all(kdir)
+    var epath_b: [512]u8
+    let epath = join_dir(kdir, b"endpoint", epath_b[0..512])
+    var ep_b: [128]u8
+    let en = normalize_local_endpoint(listen_addr, ep_b[0..128])
+    if en > 0 {
+        let _ = fs.write_file(epath, ep_b[0..en])
+    }
+}
+
+func try_load_local_token(dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    var tpath_b: [512]u8
+    let tpath = join_dir(dir, b".k8d/token", tpath_b[0..512])
+    if !fs.exists(tpath) { return 0 }
+    let n = read_all(tpath, dst)
+    if n <= 0 { return 0 }
+    return trim_end_ws(dst[0..n as usize])
+}
+
+func probe_healthz_fast(addr: str) -> bool uses /net:rw, /clock:ro {
+    let fd = net.dial_timeout(addr, 150u32) ?? -1i32
+    if fd < 0 { return false }
+    var req_b: [256]u8
+    var p = b_copy(req_b[0..256], b"GET /healthz HTTP/1.1\r\nHost: ")
+    p = p + b_copy(req_b[p..256], addr.as_bytes())
+    p = p + b_copy(req_b[p..256], b"\r\nConnection: close\r\n\r\n")
+    let wn = net.write_timeout(fd, req_b[0..p], 150u32) ?? 0usize
+    if wn != p {
+        net.close(fd)
+        return false
+    }
+    var resp_b: [512]u8
+    let rn = net.read_timeout(fd, resp_b[0..512], 150u32) ?? 0usize
+    net.close(fd)
+    if rn < 12 { return false }
+    return eq_bytes(resp_b[9..12], b"200")
+}
+
+func try_discover_local_endpoint(dir: str, mut dst: []mut u8) -> usize uses /fs:ro, /net:rw, /clock:ro {
+    var epath_b: [512]u8
+    let epath = join_dir(dir, b".k8d/endpoint", epath_b[0..512])
+    if !fs.exists(epath) { return 0 }
+    let n = read_all(epath, dst)
+    if n <= 0 { return 0 }
+    let trimmed = trim_end_ws(dst[0..n as usize])
+    if trimmed == 0 { return 0 }
+    if probe_healthz_fast(str.from_bytes(dst[0..trimmed])) {
+        return trimmed
+    }
+    return 0
+}
+
+func is_autodiscover_cmd(sub: str) -> bool {
+    return sub == "ps" || sub == "run" || sub == "image" || sub == "status" ||
+        sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
+        sub == "events" || sub == "metrics" || sub == "reconcile" ||
+        sub == "cordon" || sub == "uncordon" || sub == "drain"
+}
+
+func unescape_json_slice(raw: []u8, mut dst: []mut u8) -> usize {
+    var op = 0usize
+    var k = 0usize
+    while k < raw.len && op < dst.len {
+        if raw[k] == 92u8 && k + 1 < raw.len {
+            let nx = raw[k + 1]
+            if nx == 110u8 { dst[op] = 10u8 }
+            else if nx == 114u8 { dst[op] = 13u8 }
+            else if nx == 116u8 { dst[op] = 9u8 }
+            else { dst[op] = nx }
+            op = op + 1
+            k = k + 2
+        } else {
+            dst[op] = raw[k]
+            op = op + 1
+            k = k + 1
+        }
+    }
+    return op
+}
+
+func is_terminal_log_status(st_s: []u8) -> bool {
+    return eq_bytes(st_s, b"ok") || eq_bytes(st_s, b"failed") ||
+        eq_bytes(st_s, b"cancelled") || eq_bytes(st_s, b"domain_failed") ||
+        eq_bytes(st_s, b"timed_out") || eq_bytes(st_s, b"error")
+}
+
+func log_step_slot(sid: []u8) -> usize {
+    for i in 0usize..g_log_step_cnt {
+        if eq_bytes(g_log_step_ids[i][0..g_log_step_lens[i]], sid) {
+            return i
+        }
+    }
+    if g_log_step_cnt < 32 {
+        let idx = g_log_step_cnt
+        g_log_step_lens[idx] = b_copy(g_log_step_ids[idx][0..64], sid)
+        g_log_step_seen[idx] = 0usize
+        g_log_step_cnt = g_log_step_cnt + 1
+        return idx
+    }
+    return 0usize
+}
+
+func flush_logs_poll(resp: []u8) -> bool uses /io/stdout:wo {
+    var run_term = false
+    let rstf = json.Field(resp, b"status")
+    if rstf.err == 0 && rstf.val.end - rstf.val.start >= 2 {
+        run_term = is_terminal_log_status(resp[rstf.val.start + 1..rstf.val.end - 1])
+    }
+    let sf = json.Field(resp, b"steps")
+    if sf.err != 0 || resp[sf.val.start] != 91u8 {
+        return run_term
+    }
+    var step_cnt = 0usize
+    var all_term = true
+    var pos = json.SkipWs(resp, sf.val.start + 1)
+    while pos < sf.val.end && resp[pos] != 93u8 {
+        if resp[pos] == 44u8 { pos = json.SkipWs(resp, pos + 1); continue }
+        let rv = json.ReadValue(resp, pos)
+        if rv.err != 0 { break }
+        let obj = resp[rv.val.start..rv.val.end]
+        step_cnt = step_cnt + 1
+        var sid: []u8 = b"step"
+        let idf = json.Field(obj, b"step_id")
+        if idf.err == 0 && idf.val.end - idf.val.start >= 2 {
+            sid = obj[idf.val.start + 1..idf.val.end - 1]
+        }
+        let stf = json.Field(obj, b"status")
+        if stf.err == 0 && stf.val.end - stf.val.start >= 2 {
+            if !is_terminal_log_status(obj[stf.val.start + 1..stf.val.end - 1]) {
+                all_term = false
+            }
+        } else {
+            all_term = false
+        }
+        let outf = json.Field(obj, b"stdout")
+        if outf.err == 0 && outf.val.end - outf.val.start >= 2 {
+            let raw_so = obj[outf.val.start + 1..outf.val.end - 1]
+            let un = unescape_json_slice(raw_so, g_log_unesc[0..g_log_unesc.len])
+            let slot = log_step_slot(sid)
+            if un > g_log_step_seen[slot] {
+                print("{}", str.from_bytes(g_log_unesc[g_log_step_seen[slot]..un]))
+                g_log_step_seen[slot] = un
+            }
+        }
+        pos = json.SkipWs(resp, rv.val.end)
+    }
+    if run_term { return true }
+    return step_cnt > 0 && all_term
+}
+
+func run_logs_follow(cdir: str, server_addr: str, token: str, run_id: str, step_arg: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo {
+    g_log_step_cnt = 0
+    for _ in 0usize..300 {
+        var rn = 0usize
+        if server_addr.len > 0 {
+            var pb: [256]u8
+            var pp = b_copy(pb[0..256], b"/api/v1/jobs/logs?run_id=")
+            pp = pp + b_copy(pb[pp..256], run_id.as_bytes())
+            if step_arg.len > 0 {
+                pp = pp + b_copy(pb[pp..256], b"&step=")
+                pp = pp + b_copy(pb[pp..256], step_arg.as_bytes())
+            }
+            var st = 0i32
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", pb[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                return 1
+            }
+        } else {
+            var t_logs: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_logs) { return 1 }
+            rn = cluster.WriteJobLogsJSON(&t_logs, run_id.as_bytes(), step_arg.as_bytes(), g_out[0..g_out.len])
+        }
+        if flush_logs_poll(g_out[0..rn]) {
+            return 0
+        }
+        clock.sleep_ms(100u32)
+    }
+    return 0
+}
+
+func run_init_cmd(target_dir: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+    var rf_b: [512]u8
+    let rf_dir = join_dir(target_dir, b"rootfs", rf_b[0..512])
+    let r_mk = fs.mkdir_all(rf_dir)
+    if r_mk.err != 0 && !fs.exists(rf_dir) {
+        eprintln("k8d init: failed to create {}", rf_dir)
+        return 1
+    }
+    var hello_b: [512]u8
+    let hello_p = join_dir(rf_dir, b"hello.txt", hello_b[0..512])
+    var job_b: [512]u8
+    let job_p = join_dir(target_dir, b"job.json", job_b[0..512])
+    var rm_b: [512]u8
+    let rm_p = join_dir(target_dir, b"README.md", rm_b[0..512])
+
+    let _ = fs.write_file(hello_p, b"hello from k8d\n")
+    let job_tpl = b"{\n  \"apiVersion\": \"kudanetes.io/v1alpha1\",\n  \"kind\": \"Job\",\n  \"name\": \"starter-job\",\n  \"isolation\": \"local\",\n  \"allowlist\": \"*\",\n  \"steps\": [\n    {\n      \"id\": \"hello\",\n      \"argv\": [\"/bin/echo\", \"hello-from-k8d\"]\n    }\n  ]\n}\n"
+    let _ = fs.write_file(job_p, job_tpl)
+    let rm_tpl = b"# Kudanetes Starter Project\n\nQuickstart:\n\n```sh\nk8d up --dir .\nk8d image push demo:v1 ./rootfs\nk8d run -- /bin/echo hello-from-k8d\nk8d submit -f job.json\nk8d ps\n```\n"
+    let _ = fs.write_file(rm_p, rm_tpl)
+    println("initialized k8d starter project in {}", target_dir)
+    println("  created {}", job_p)
+    println("  created {}", hello_p)
+    println("  created {}", rm_p)
+    println("next:")
+    println("  k8d up --dir {}", target_dir)
+    println("  k8d image push demo:v1 {}", rf_dir)
+    println("  k8d run -- /bin/echo hello-from-k8d")
+    return 0
+}
+
 func seed_local_defaults(t: &mut cluster.Tables, iso: str, allowlist: str, budget_micros: i64, now_ms: i64) -> bool {
     var seeded = false
     if cluster.FindRowByKey(t.Nodes, b"local-node") < 0 {
@@ -519,7 +758,7 @@ func run_image_cmd(
         println("removed {}:{}", str.from_bytes(repo_b[0..repo_n]), str.from_bytes(tag_b[0..tag_n]))
         return 0
     }
-    eprintln("usage: k8d image <pack|push|ls|rm> [args...]")
+    eprintln("usage: k8d image <pack|push|ls|rm|gc> [args...]")
     return 2
 }
 
@@ -630,7 +869,7 @@ func run_quick_job(
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|ps|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|init|ps|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -691,6 +930,9 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var subject_arg = "worker"
     var ttl_sec_arg = 3600i64
     var no_auth = false
+    var force_local = false
+    var follow_logs = false
+    var dry_run = false
     var image_arg = ""
     var allowlist_arg = ""
     var budget_arg = 0i64
@@ -705,6 +947,21 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         let arg = os.argv(i)
         if flags && arg == "--no-auth" {
             no_auth = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--local" {
+            force_local = true
+            i = i + 1
+            continue
+        }
+        if flags && (arg == "--follow" || (sub == "logs" && arg == "-f")) {
+            follow_logs = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--dry-run" {
+            dry_run = true
             i = i + 1
             continue
         }
@@ -873,6 +1130,12 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         i = i + 1
     }
 
+    if sub == "init" {
+        var init_dir = dir
+        if pos_cnt > 0 { init_dir = pos_args[0] }
+        return run_init_cmd(init_dir)
+    }
+
     if server_addr.len == 0 && sub != "server" && sub != "serve" && sub != "agent" {
         let env_srv = os.env("KUDANETES_SERVER") ?? ""
         if env_srv.len > 0 { server_addr = env_srv }
@@ -883,6 +1146,16 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         else {
             let env_tok2 = os.env("K8D_CLUSTER_TOKEN") ?? ""
             if env_tok2.len > 0 { token = env_tok2 }
+        }
+    }
+    if is_autodiscover_cmd(sub) {
+        if token.len == 0 {
+            let tlen = try_load_local_token(dir, g_auto_tok[0..256])
+            if tlen > 0 { token = str.from_bytes(g_auto_tok[0..tlen]) }
+        }
+        if server_addr.len == 0 && !force_local {
+            let elen = try_discover_local_endpoint(dir, g_auto_ep[0..128])
+            if elen > 0 { server_addr = str.from_bytes(g_auto_ep[0..elen]) }
         }
     }
     if pod_name.len == 0 {
@@ -959,12 +1232,14 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         if seed_local_defaults(&mut t_up, eff_iso, allowlist_arg, budget_arg, up_ms) {
             let _ = cluster.Save(cdir)
         }
+        write_endpoint_file(dir, eff_listen)
         println("============================================================")
         println("  k8d v{} — The Anti-K8s Orchestrator", K8D_VERSION)
         println("  Isolation      : {}", eff_iso)
         println("  Control Center : http://{}/ui", eff_listen)
         println("  OCI Registry   : http://{}/v2/", eff_listen)
         println("  MCP Endpoint   : http://{}/mcp", eff_listen)
+        println("  Endpoint File  : <dir>/.k8d/endpoint")
         println("  Cluster Token  : {}", tok_path_disp)
         println("  Quickstart     : k8d image push demo:v1 ./dir")
         println("                   k8d run -- /bin/echo hello-anti-k8s")
@@ -972,6 +1247,48 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         println("============================================================")
         cluster.InitRaftWithAddr(node_num, eff_listen, eff_tok, peers[0..peer_cnt])
         return cluster.ServeHTTP(cdir, eff_listen)
+    }
+
+    if sub == "image" && pos_cnt > 0 && pos_args[0] == "gc" {
+        var gn = 0usize
+        if server_addr.len > 0 {
+            var gpath = b"/api/v1/images/gc?dry_run=0"
+            if dry_run { gpath = b"/api/v1/images/gc?dry_run=1" }
+            var gst = 0i32
+            gn = cluster.HttpCallFollowRedirect(server_addr, b"POST", gpath, token.as_bytes(), b"application/json", b"{}", g_out[0..g_out.len], &mut gst)
+            if gst < 200 || gst >= 300 {
+                eprintln("k8d image gc: request failed status={}", gst)
+                return 1
+            }
+        } else {
+            var t_gc: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_gc) {
+                eprintln("k8d image gc: failed to open state in {}", cdir)
+                return 1
+            }
+            gn = cluster.GarbageCollectRegistry(cdir, &t_gc, dry_run, g_out[0..g_out.len])
+        }
+        if format == "json" {
+            println("{}", str.from_bytes(g_out[0..gn]))
+        } else {
+            let gj = g_out[0..gn]
+            let kf = json.Field(gj, b"kept")
+            let df = json.Field(gj, b"deleted")
+            let rf = json.Field(gj, b"reclaimed_bytes")
+            var kept_s = b"0"
+            var del_s = b"0"
+            var rec_s = b"0"
+            if kf.err == 0 { kept_s = gj[kf.val.start..kf.val.end] }
+            if df.err == 0 { del_s = gj[df.val.start..df.val.end] }
+            if rf.err == 0 { rec_s = gj[rf.val.start..rf.val.end] }
+            println("gc kept={} deleted={} reclaimed_bytes={} dry_run={}",
+                str.from_bytes(kept_s), str.from_bytes(del_s), str.from_bytes(rec_s), dry_run)
+        }
+        return 0
+    }
+
+    if sub == "logs" && follow_logs && pos_cnt > 0 {
+        return run_logs_follow(cdir, server_addr, token, pos_args[0], step_arg)
     }
 
     if sub == "ps" {
