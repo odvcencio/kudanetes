@@ -7,9 +7,10 @@ import (
     std.fs as stdfs
     std.json
     std.text
+    std.url
 )
 
-const K8D_VERSION: str = "0.10.0"
+const K8D_VERSION: str = "0.11.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -121,9 +122,9 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdo
     let f_tmp = join_dir(edir, b"req.tmp", p_tmp[0..512])
     let f_req = join_dir(edir, b"req.json", p_req[0..512])
 
-    fs.unlink(f_body)
-    fs.unlink(f_st)
-    fs.unlink(f_done)
+    let _ = stdfs.RemoveIfExists(f_body)
+    let _ = stdfs.RemoveIfExists(f_st)
+    let _ = stdfs.RemoveIfExists(f_done)
     let wrote = fs.write_file(f_tmp, g_req_buf[0..w.pos]) ?? 0usize
     if wrote != w.pos {
         eprintln("{\"error\":\"failed to write egress request\"}")
@@ -144,9 +145,9 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdo
             if sn > 0 {
                 st = text.ParseInt(sb[0..sn as usize]) ?? 500i64
             }
-            fs.unlink(f_body)
-            fs.unlink(f_st)
-            fs.unlink(f_done)
+            let _ = stdfs.RemoveIfExists(f_body)
+            let _ = stdfs.RemoveIfExists(f_st)
+            let _ = stdfs.RemoveIfExists(f_done)
             if st >= 200 && st < 300 { return 0 }
             if st == 403 { return 43 }
             if st == 402 { return 42 }
@@ -304,7 +305,7 @@ func auto_probe_isolation() -> str uses /fs:ro, /proc:exec {
 func load_or_create_token(dir: str, mut dst: []mut u8) -> usize uses /fs:rw, /rand:ro {
     var kdir_b: [512]u8
     let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
-    let _ = fs.mkdir_all(kdir)
+    let _ = stdfs.EnsureDir(kdir)
     var tpath_b: [512]u8
     let tpath = join_dir(kdir, b"token", tpath_b[0..512])
     if fs.exists(tpath) {
@@ -354,7 +355,7 @@ func normalize_local_endpoint(listen_addr: str, mut dst: []mut u8) -> usize {
 func write_endpoint_file(dir: str, listen_addr: str) uses /fs:rw {
     var kdir_b: [512]u8
     let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
-    let _ = fs.mkdir_all(kdir)
+    let _ = stdfs.EnsureDir(kdir)
     var epath_b: [512]u8
     let epath = join_dir(kdir, b"endpoint", epath_b[0..512])
     var ep_b: [128]u8
@@ -411,7 +412,8 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
-        sub == "backup" || sub == "restore" || sub == "exec"
+        sub == "backup" || sub == "restore" || sub == "exec" ||
+        sub == "cron" || sub == "artifacts"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -477,7 +479,7 @@ func tail_file(path: str, max_bytes: usize, mut dst: []mut u8) -> usize uses /fs
 func write_pid_file(dir: str, pid: i32) uses /fs:rw {
     var kdir_b: [512]u8
     let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
-    let _ = fs.mkdir_all(kdir)
+    let _ = stdfs.EnsureDir(kdir)
     var ppath_b: [512]u8
     let ppath = join_dir(kdir, b"server.pid", ppath_b[0..512])
     var nb: [32]u8
@@ -527,7 +529,7 @@ func run_up_detached(
     let abs_dir = absolutize_path(dir, abs_dir_b[0..512])
     var kdir_b: [512]u8
     let kdir = join_dir(abs_dir, b".k8d", kdir_b[0..512])
-    let _ = fs.mkdir_all(kdir)
+    let _ = stdfs.EnsureDir(kdir)
     var log_b: [512]u8
     let log_path = join_dir(kdir, b"server.log", log_b[0..512])
     var pid_path_b: [512]u8
@@ -601,8 +603,8 @@ func run_up_detached(
             if tn > 0 {
                 eprintln("{}", str.from_bytes(tb[0..tn]))
             }
-            fs.unlink(pid_path)
-            fs.unlink(ep_path)
+            let _ = stdfs.RemoveIfExists(pid_path)
+            let _ = stdfs.RemoveIfExists(ep_path)
             return 1
         }
         clock.sleep_ms(100u32)
@@ -638,8 +640,8 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     let ep_path = join_dir(dir, b".k8d/endpoint", ep_path_b[0..512])
     let pid = read_pid_file(dir)
     if pid <= 0 {
-        fs.unlink(pid_path)
-        fs.unlink(ep_path)
+        let _ = stdfs.RemoveIfExists(pid_path)
+        let _ = stdfs.RemoveIfExists(ep_path)
         println("k8d down: no running server found in {}", dir)
         return 0
     }
@@ -661,8 +663,8 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
             }
         }
     }
-    fs.unlink(pid_path)
-    fs.unlink(ep_path)
+    let _ = stdfs.RemoveIfExists(pid_path)
+    let _ = stdfs.RemoveIfExists(ep_path)
     println("stopped k8d server (pid={})", pid)
     return 0
 }
@@ -856,7 +858,7 @@ func run_logs_follow(cdir: str, server_addr: str, token: str, run_id: str, step_
 func run_init_cmd(target_dir: str) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
     var rf_b: [512]u8
     let rf_dir = join_dir(target_dir, b"rootfs", rf_b[0..512])
-    let r_mk = fs.mkdir_all(rf_dir)
+    let r_mk = stdfs.EnsureDir(rf_dir)
     if r_mk.err != 0 && !fs.exists(rf_dir) {
         eprintln("k8d init: failed to create {}", rf_dir)
         return 1
@@ -1175,7 +1177,7 @@ func run_image_cmd(
         var tmp_tar_b: [512]u8
         var cleanup_tmp = false
         if is_dir {
-            let _ = fs.mkdir_all(cdir)
+            let _ = stdfs.EnsureDir(cdir)
             tar_path = join_dir(cdir, b".k8d-pack.tmp.tar", tmp_tar_b[0..512])
             if !cluster.PackDirToTar(src, tar_path) {
                 eprintln("k8d image push: failed to pack directory {}", src)
@@ -1191,7 +1193,7 @@ func run_image_cmd(
             ok = cluster.PushTarToLocalRegistry(cdir, t, repo_b[0..repo_n], tag_b[0..tag_n], tar_path, now_ms, dig[0..72])
             if ok { let _ = cluster.Save(cdir) }
         }
-        if cleanup_tmp { fs.unlink(tar_path) }
+        if cleanup_tmp { let _ = stdfs.RemoveIfExists(tar_path) }
         if !ok {
             eprintln("k8d image push: failed for {}", pos_args[1])
             return 1
@@ -1520,10 +1522,478 @@ func run_remote_exec_cmd(
     return exit_code
 }
 
+func print_cron_table(doc: []u8) {
+    println("NAME\tEVERY_S\tENABLED\tRUNS\tISOLATION\tLAST_RUN_ID")
+    if doc.len < 2 || doc[0] != 91u8 { return }
+    var pos = json.SkipWs(doc, 1)
+    while pos < doc.len && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        var nm: [128]u8
+        var iso: [64]u8
+        var en: [32]u8
+        var lrid: [96]u8
+        var iv_ms = 0i64
+        var runs = 0i64
+        let nf = json.Field(obj, b"name")
+        var nn = 0usize
+        if nf.err == 0 && nf.val.end - nf.val.start >= 2 { nn = unescape_json_slice(obj[nf.val.start + 1..nf.val.end - 1], nm[0..128]) }
+        let ivf = json.Field(obj, b"interval_ms")
+        if ivf.err == 0 { iv_ms = text.ParseInt(obj[ivf.val.start..ivf.val.end]) ?? 0i64 }
+        let enf = json.Field(obj, b"enabled")
+        var enn = 0usize
+        if enf.err == 0 && enf.val.end - enf.val.start >= 2 { enn = unescape_json_slice(obj[enf.val.start + 1..enf.val.end - 1], en[0..32]) }
+        let rf = json.Field(obj, b"runs_count")
+        if rf.err == 0 { runs = text.ParseInt(obj[rf.val.start..rf.val.end]) ?? 0i64 }
+        let isf = json.Field(obj, b"isolation")
+        var isn = 0usize
+        if isf.err == 0 && isf.val.end - isf.val.start >= 2 { isn = unescape_json_slice(obj[isf.val.start + 1..isf.val.end - 1], iso[0..64]) }
+        let lrf = json.Field(obj, b"last_run_id")
+        var lrn = 0usize
+        if lrf.err == 0 && lrf.val.end - lrf.val.start >= 2 { lrn = unescape_json_slice(obj[lrf.val.start + 1..lrf.val.end - 1], lrid[0..96]) }
+        println("{}\t{}\t{}\t{}\t{}\t{}",
+            str.from_bytes(nm[0..nn]),
+            iv_ms / 1000i64,
+            str.from_bytes(en[0..enn]),
+            runs,
+            str.from_bytes(iso[0..isn]),
+            str.from_bytes(lrid[0..lrn]))
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+}
+
+func run_cron_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    every_sec: i64,
+    image_arg: str,
+    iso_arg: str,
+    as_json: bool,
+    pos_args: []str,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var action = "list"
+    if pos_args.len > 0 { action = pos_args[0] }
+    if action == "list" || action == "ls" {
+        var rn = 0usize
+        if server_addr.len > 0 {
+            var st = 0i32
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/cron", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d cron list: request failed status={}", st)
+                return 1
+            }
+        } else {
+            var t_c: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_c) {
+                eprintln("k8d cron list: failed to open state in {}", cdir)
+                return 1
+            }
+            rn = cluster.WriteResourceJSON(&t_c, "crons", g_out[0..g_out.len])
+        }
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            print_cron_table(g_out[0..rn])
+        }
+        return 0
+    }
+    if action == "add" {
+        if pos_args.len < 3 || every_sec <= 0i64 {
+            eprintln("usage: k8d cron add <name> --every <seconds> [--image <img_ref>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local] -- <cmd...>")
+            return 2
+        }
+        let cname = pos_args[1]
+        var eff_iso = iso_arg
+        if eff_iso.len == 0 { eff_iso = "local" }
+        var w = json.JsonInit(g_req_buf.len)
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"name")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], cname.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"every_seconds")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], every_sec)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"interval_ms")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], every_sec * 1000i64)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"isolation")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_iso.as_bytes())
+        if image_arg.len > 0 {
+            json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"image")
+            json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], image_arg.as_bytes())
+        }
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"argv")
+        json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        for k in 2usize..pos_args.len {
+            json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], pos_args[k].as_bytes())
+        }
+        json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        if w.overflow {
+            eprintln("k8d cron add: request too large")
+            return 1
+        }
+        if server_addr.len > 0 {
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/cron", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d cron add: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if as_json {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                println("added cron {} (every {}s)", cname, every_sec)
+            }
+            return 0
+        }
+        var t_c: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_c) {
+            eprintln("k8d cron add: failed to open state in {}", cdir)
+            return 1
+        }
+        var nm_b: [128]u8
+        var nm_n = 0usize
+        var iv_ms = 0i64
+        if !cluster.CreateCronJobFromJSON(&mut t_c, g_req_buf[0..w.pos], nm_b[0..128], &mut nm_n, &mut iv_ms) {
+            eprintln("k8d cron add: invalid cron job spec")
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        if as_json {
+            println("{\"ok\":true,\"name\":\"{}\",\"interval_ms\":{},\"every_seconds\":{}}",
+                str.from_bytes(nm_b[0..nm_n]), iv_ms, iv_ms / 1000i64)
+        } else {
+            println("added cron {} (every {}s)", str.from_bytes(nm_b[0..nm_n]), iv_ms / 1000i64)
+        }
+        return 0
+    }
+    if action == "delete" || action == "rm" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d cron delete <name> [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        let cname = pos_args[1]
+        if server_addr.len > 0 {
+            var enc_b: [256]u8
+            let er = url.PercentEncode(cname.as_bytes(), enc_b[0..256])
+            if er.err != 0 {
+                eprintln("k8d cron delete: invalid name")
+                return 1
+            }
+            var path_b: [320]u8
+            var pp = b_copy(path_b[0..320], b"/api/v1/cron/")
+            pp = pp + b_copy(path_b[pp..320], enc_b[0..er.val])
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"DELETE", path_b[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st != 204 && (st < 200 || st >= 300) {
+                eprintln("k8d cron delete: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if as_json {
+                println("{\"deleted\":true,\"name\":\"{}\"}", cname)
+            } else {
+                println("deleted cron {}", cname)
+            }
+            return 0
+        }
+        var t_c: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_c) {
+            eprintln("k8d cron delete: failed to open state in {}", cdir)
+            return 1
+        }
+        if !cluster.DeleteCronJob(&mut t_c, cname.as_bytes()) {
+            eprintln("k8d cron delete: not found {}", cname)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        if as_json {
+            println("{\"deleted\":true,\"name\":\"{}\"}", cname)
+        } else {
+            println("deleted cron {}", cname)
+        }
+        return 0
+    }
+    eprintln("usage: k8d cron <list|add|delete> [args...]")
+    return 2
+}
+
+func print_artifacts_table(doc: []u8) {
+    println("KEY\tRUN_ID\tBYTES\tCONTENT_TYPE\tDIGEST")
+    if doc.len < 2 || doc[0] != 91u8 { return }
+    var pos = json.SkipWs(doc, 1)
+    while pos < doc.len && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        var kb: [256]u8
+        var rb: [128]u8
+        var ctb: [128]u8
+        var db: [80]u8
+        var sz = 0i64
+        var kn = 0usize
+        var rn = 0usize
+        var ctn = 0usize
+        var dn = 0usize
+        let kf = json.Field(obj, b"key")
+        if kf.err == 0 && kf.val.end - kf.val.start >= 2 { kn = unescape_json_slice(obj[kf.val.start + 1..kf.val.end - 1], kb[0..256]) }
+        let rf = json.Field(obj, b"run_id")
+        if rf.err == 0 && rf.val.end - rf.val.start >= 2 { rn = unescape_json_slice(obj[rf.val.start + 1..rf.val.end - 1], rb[0..128]) }
+        let sf = json.Field(obj, b"size_bytes")
+        if sf.err == 0 { sz = text.ParseInt(obj[sf.val.start..sf.val.end]) ?? 0i64 }
+        let cf = json.Field(obj, b"content_type")
+        if cf.err == 0 && cf.val.end - cf.val.start >= 2 { ctn = unescape_json_slice(obj[cf.val.start + 1..cf.val.end - 1], ctb[0..128]) }
+        let df = json.Field(obj, b"digest")
+        if df.err == 0 && df.val.end - df.val.start >= 2 { dn = unescape_json_slice(obj[df.val.start + 1..df.val.end - 1], db[0..80]) }
+        println("{}\t{}\t{}\t{}\t{}",
+            str.from_bytes(kb[0..kn]),
+            str.from_bytes(rb[0..rn]),
+            sz,
+            str.from_bytes(ctb[0..ctn]),
+            str.from_bytes(db[0..dn]))
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+}
+
+func find_artifact_match_json(doc: []u8, run_id: []u8, name: []u8, mut key_out: []mut u8, mut key_len: &mut usize, mut dig_out: []mut u8, mut dig_len: &mut usize) -> bool {
+    *key_len = 0
+    *dig_len = 0
+    if doc.len < 2 || doc[0] != 91u8 { return false }
+    var alt1: [256]u8
+    var p1 = b_copy(alt1[0..256], run_id)
+    if p1 < 256 { alt1[p1] = 47u8; p1 = p1 + 1 }
+    p1 = p1 + b_copy(alt1[p1..256], name)
+    var alt2: [256]u8
+    var p2 = b_copy(alt2[0..256], run_id)
+    if p2 < 256 { alt2[p2] = 58u8; p2 = p2 + 1 }
+    p2 = p2 + b_copy(alt2[p2..256], name)
+
+    var pos = json.SkipWs(doc, 1)
+    while pos < doc.len && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        var kb: [256]u8
+        var kn = 0usize
+        let kf = json.Field(obj, b"key")
+        if kf.err == 0 && kf.val.end - kf.val.start >= 2 { kn = unescape_json_slice(obj[kf.val.start + 1..kf.val.end - 1], kb[0..256]) }
+        let k = kb[0..kn]
+        if eq_bytes(k, name) || (run_id.len > 0 && (eq_bytes(k, alt1[0..p1]) || eq_bytes(k, alt2[0..p2]))) {
+            *key_len = b_copy(key_out, k)
+            let df = json.Field(obj, b"digest")
+            if df.err == 0 && df.val.end - df.val.start >= 2 {
+                *dig_len = unescape_json_slice(obj[df.val.start + 1..df.val.end - 1], dig_out)
+            }
+            return true
+        }
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    return false
+}
+
+func run_artifacts_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    run_id_arg: str,
+    ct_arg: str,
+    out_path: str,
+    as_json: bool,
+    pos_args: []str,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var action = "list"
+    if pos_args.len > 0 { action = pos_args[0] }
+    if action == "list" || action == "ls" {
+        var eff_rid = run_id_arg
+        if pos_args.len >= 2 { eff_rid = pos_args[1] }
+        var rn = 0usize
+        if server_addr.len > 0 {
+            var path_b: [384]u8
+            var pp = b_copy(path_b[0..384], b"/api/v1/artifacts")
+            if eff_rid.len > 0 {
+                var enc_b: [256]u8
+                let er = url.PercentEncode(eff_rid.as_bytes(), enc_b[0..256])
+                if er.err != 0 { eprintln("k8d artifacts list: invalid run_id"); return 1 }
+                pp = pp + b_copy(path_b[pp..384], b"?run_id=")
+                pp = pp + b_copy(path_b[pp..384], enc_b[0..er.val])
+            }
+            var st = 0i32
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", path_b[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d artifacts list: request failed status={}", st)
+                return 1
+            }
+        } else {
+            var t_a: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_a) {
+                eprintln("k8d artifacts list: failed to open state in {}", cdir)
+                return 1
+            }
+            rn = cluster.WriteArtifactsJSON(&t_a, eff_rid.as_bytes(), g_out[0..g_out.len])
+        }
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            print_artifacts_table(g_out[0..rn])
+        }
+        return 0
+    }
+    if action == "put" {
+        if pos_args.len < 3 {
+            eprintln("usage: k8d artifacts put <key> <file> [--run-id ID] [--content-type CT] [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        let n = read_all(pos_args[2], g_doc[0..MAX_DOC])
+        if n < 0 { eprintln("k8d artifacts put: cannot read {}", pos_args[2]); return 1 }
+        if server_addr.len > 0 {
+            var ek_b: [256]u8
+            let ekr = url.PercentEncode(pos_args[1].as_bytes(), ek_b[0..256])
+            if ekr.err != 0 { return 1 }
+            var path_b: [768]u8
+            var pp = b_copy(path_b[0..768], b"/api/v1/artifacts?key=")
+            pp = pp + b_copy(path_b[pp..768], ek_b[0..ekr.val])
+            if run_id_arg.len > 0 {
+                var er_b: [256]u8
+                let err_r = url.PercentEncode(run_id_arg.as_bytes(), er_b[0..256])
+                if err_r.err == 0 {
+                    pp = pp + b_copy(path_b[pp..768], b"&run_id=")
+                    pp = pp + b_copy(path_b[pp..768], er_b[0..err_r.val])
+                }
+            }
+            if ct_arg.len > 0 {
+                var ec_b: [256]u8
+                let ecr = url.PercentEncode(ct_arg.as_bytes(), ec_b[0..256])
+                if ecr.err == 0 {
+                    pp = pp + b_copy(path_b[pp..768], b"&content_type=")
+                    pp = pp + b_copy(path_b[pp..768], ec_b[0..ecr.val])
+                }
+            }
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", path_b[0..pp], token.as_bytes(), b"application/octet-stream", g_doc[0..n as usize], g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d artifacts put: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            println("{}", str.from_bytes(g_out[0..rn]))
+            return 0
+        }
+        var t_a: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_a) { return 1 }
+        var dig: [64]u8
+        if !cluster.PutArtifact(cdir, &mut t_a, pos_args[1].as_bytes(), run_id_arg.as_bytes(), ct_arg.as_bytes(), g_doc[0..n as usize], now_ms, dig[0..64]) {
+            eprintln("k8d artifacts put: failed")
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        println("{}", str.from_bytes(dig[0..64]))
+        return 0
+    }
+    if action == "get" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d artifacts get <run_id> <name> [-o <out_path>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        let has_run_and_name = pos_args.len >= 3
+        var q_run = b""
+        var q_name = pos_args[1].as_bytes()
+        if has_run_and_name {
+            q_run = pos_args[1].as_bytes()
+            q_name = pos_args[2].as_bytes()
+        }
+        var data_len = 0usize
+        if server_addr.len > 0 {
+            var key_b: [256]u8
+            var key_n = 0usize
+            var dig_b: [80]u8
+            var dig_n = 0usize
+            if has_run_and_name {
+                var er_b: [256]u8
+                let err_r = url.PercentEncode(q_run, er_b[0..256])
+                if err_r.err != 0 { return 1 }
+                var lpath: [384]u8
+                var lp = b_copy(lpath[0..384], b"/api/v1/artifacts?run_id=")
+                lp = lp + b_copy(lpath[lp..384], er_b[0..err_r.val])
+                var lst = 0i32
+                let ln = cluster.HttpCallFollowRedirect(server_addr, b"GET", lpath[0..lp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut lst)
+                if lst < 200 || lst >= 300 {
+                    eprintln("k8d artifacts get: list failed status={}", lst)
+                    return 1
+                }
+                if !find_artifact_match_json(g_out[0..ln], q_run, q_name, key_b[0..256], &mut key_n, dig_b[0..80], &mut dig_n) {
+                    eprintln("k8d artifacts get: not found {} {}", pos_args[1], pos_args[2])
+                    return 1
+                }
+            } else {
+                key_n = b_copy(key_b[0..256], q_name)
+            }
+            var bpath: [512]u8
+            var bp = b_copy(bpath[0..512], b"/api/v1/artifacts/blob?")
+            if key_n > 0 {
+                var ek_b: [384]u8
+                let ekr = url.PercentEncode(key_b[0..key_n], ek_b[0..384])
+                if ekr.err != 0 { return 1 }
+                bp = bp + b_copy(bpath[bp..512], b"key=")
+                bp = bp + b_copy(bpath[bp..512], ek_b[0..ekr.val])
+            } else if dig_n > 0 {
+                bp = bp + b_copy(bpath[bp..512], b"digest=")
+                bp = bp + b_copy(bpath[bp..512], dig_b[0..dig_n])
+            } else {
+                return 1
+            }
+            var bst = 0i32
+            data_len = cluster.HttpCallFollowRedirect(server_addr, b"GET", bpath[0..bp], token.as_bytes(), b"", b"", g_doc[0..MAX_DOC], &mut bst)
+            if bst < 200 || bst >= 300 {
+                eprintln("k8d artifacts get: blob fetch failed status={}", bst)
+                return 1
+            }
+        } else {
+            var t_a: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_a) { return 1 }
+            var key_b: [256]u8
+            var key_n = 0usize
+            if has_run_and_name {
+                key_n = cluster.FindArtifactKeyByRunAndName(&t_a, q_run, q_name, key_b[0..256])
+                if key_n == 0 {
+                    eprintln("k8d artifacts get: not found {} {}", pos_args[1], pos_args[2])
+                    return 1
+                }
+            } else {
+                key_n = b_copy(key_b[0..256], q_name)
+            }
+            var ct_b: [128]u8
+            var ct_n = 0usize
+            var dig_b: [64]u8
+            var dig_n = 0usize
+            let bn = cluster.GetArtifactBlob(cdir, &t_a, key_b[0..key_n], ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_doc[0..MAX_DOC])
+            if bn < 0 {
+                eprintln("k8d artifacts get: not found {}", str.from_bytes(key_b[0..key_n]))
+                return 1
+            }
+            data_len = bn as usize
+        }
+        if out_path.len > 0 {
+            let wr = stdfs.WriteFileAtomic(out_path, g_doc[0..data_len])
+            if wr.err != 0 || wr.val != data_len {
+                eprintln("k8d artifacts get: failed to write {}", out_path)
+                return 1
+            }
+            println("saved {} bytes -> {}", data_len, out_path)
+        } else {
+            print("{}", str.from_bytes(g_doc[0..data_len]))
+        }
+        return 0
+    }
+    eprintln("usage: k8d artifacts <list|put|get> [args...]")
+    return 2
+}
+
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cron|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -1592,6 +2062,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var image_arg = ""
     var allowlist_arg = ""
     var budget_arg = 0i64
+    var every_sec = 0i64
+    var out_path = ""
     var saw_dashdash = false
     var iso_set = false
     var pos_args: [32]str
@@ -1653,6 +2125,20 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             i = i + 1
             continue
         }
+        if flags && arg == "--every" {
+            i = i + 1
+            if i >= argc { return 2 }
+            every_sec = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--output" {
+            i = i + 1
+            if i >= argc { return 2 }
+            out_path = os.argv(i)
+            i = i + 1
+            continue
+        }
         if flags && arg == "--budget" {
             i = i + 1
             if i >= argc { return 2 }
@@ -1690,7 +2176,12 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         else if flags && (arg == "--format" || arg == "-o") {
             i = i + 1
             if i >= argc { return 2 }
-            format = os.argv(i) }
+            if sub == "artifacts" && arg == "-o" {
+                out_path = os.argv(i)
+            } else {
+                format = os.argv(i)
+            }
+        }
         else if flags && str.starts_with(arg, "--format=") { format = str.slice(arg, 9, arg.len) }
         else if flags && arg == "--listen" {
             i = i + 1
@@ -2007,6 +2498,17 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         return run_logs_follow(cdir, server_addr, token, pos_args[0], step_arg)
     }
 
+    if sub == "cron" {
+        var c_iso = ""
+        if iso_set { c_iso = isolation }
+        return run_cron_cmd(cdir, server_addr, token, every_sec, image_arg, c_iso, format == "json", pos_args[0..pos_cnt])
+    }
+
+    if sub == "artifacts" {
+        let art_ms = (clock.wall_ns() / 1000000u64) as i64
+        return run_artifacts_cmd(cdir, server_addr, token, run_id_arg, ct_arg, out_path, format == "json", pos_args[0..pos_cnt], art_ms)
+    }
+
     if sub == "top" {
         return run_top_cmd(cdir, server_addr, token, format == "json")
     }
@@ -2207,39 +2709,6 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         let _ = cluster.Save(cdir)
         println("drained {} actors from {}", drained, pos_args[0])
         return 0
-    }
-    if sub == "artifacts" {
-        if pos_cnt == 0 || pos_args[0] == "list" {
-            let n = cluster.WriteArtifactsJSON(&t, run_id_arg.as_bytes(), g_out[0..g_out.len])
-            println("{}", str.from_bytes(g_out[0..n]))
-            return 0
-        }
-        if pos_args[0] == "put" {
-            if pos_cnt < 3 { eprintln("usage: kudanetes artifacts put <key> <file> [--run-id ID] [--content-type CT]"); return 2 }
-            let n = read_all(pos_args[2], g_doc[0..MAX_DOC])
-            if n < 0 { eprintln("kudanetes artifacts put: cannot read {}", pos_args[2]); return 1 }
-            var dig: [64]u8
-            if !cluster.PutArtifact(cdir, &mut t, pos_args[1].as_bytes(), run_id_arg.as_bytes(), ct_arg.as_bytes(), g_doc[0..n as usize], now_ms, dig[0..64]) {
-                eprintln("kudanetes artifacts put: failed")
-                return 1
-            }
-            let _ = cluster.Save(cdir)
-            println("{}", str.from_bytes(dig[0..64]))
-            return 0
-        }
-        if pos_args[0] == "get" {
-            if pos_cnt < 2 { eprintln("usage: kudanetes artifacts get <key>"); return 2 }
-            var ct_b: [128]u8
-            var ct_n = 0usize
-            var dig_b: [64]u8
-            var dig_n = 0usize
-            let bn = cluster.GetArtifactBlob(cdir, &t, pos_args[1].as_bytes(), ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_doc[0..MAX_DOC])
-            if bn < 0 { eprintln("kudanetes artifacts get: not found {}", pos_args[1]); return 1 }
-            print("{}", str.from_bytes(g_doc[0..bn as usize]))
-            return 0
-        }
-        eprintln("usage: kudanetes artifacts <list|put|get> [args...]")
-        return 2
     }
     if sub == "events" {
         let n = cluster.WriteEventsJSON(since_rev, g_out[0..g_out.len])

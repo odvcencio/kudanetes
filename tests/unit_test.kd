@@ -116,7 +116,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.10.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.11.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -218,6 +218,8 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if cluster.IsValidRegistryRef(b"../bad") { return 956 }
     if !cluster.IsValidRegistryUUID(b"01234567-89ab-cdef-0123-456789abcdef") { return 957 }
     if cluster.IsValidRegistryUUID(b"../bad") { return 958 }
+    if cluster.IsValidRegistryUUID(b"01234567-89ab-cdef-0123") { return 1026 }
+    if cluster.IsValidRegistryUUID(b"zzzzzzzz-89ab-cdef-0123-456789abcdef") { return 1027 }
     if !cluster.IsValidRegistryDigest(b"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") { return 959 }
     if cluster.IsValidRegistryDigest(b"sha256:BAD") { return 960 }
 
@@ -279,11 +281,11 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (18 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") { return 977 }
 
-    // v0.7.0/v0.10.0: 18-tool MCP schema + run_oneshot_job + version 0.10.0.
+    // v0.7.0/v0.11.0: 18-tool MCP schema + run_oneshot_job + version 0.11.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.10.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.11.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -402,6 +404,30 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let first_hdr_wire = b"GET /api/v1/status HTTP/1.1\r\nX-Kudanetes-Token: secret-first\r\nHost: x\r\n\r\n"
     let first_hdr_val = http.RequestHeader(first_hdr_wire, first_hdr_wire.len, b"X-Kudanetes-Token") ?? b""
     if first_hdr_val.len != 12 || !cluster.BytesHasSub(first_hdr_val, b"secret-first") { return 1025 }
+
+    // v0.11.0: CreateCronJobFromJSON / DeleteCronJob helpers + FindArtifactKeyByRunAndName.
+    var cname_b: [128]u8
+    var cname_n = 0usize
+    var civ_ms = 0i64
+    let cron_req = b"{\"name\":\"ut-cron\",\"every_seconds\":60,\"image\":\"local://demo:v1\",\"argv\":[\"/bin/echo\",\"tick\"]}"
+    if !cluster.CreateCronJobFromJSON(&mut t, cron_req, cname_b[0..128], &mut cname_n, &mut civ_ms) { return 1030 }
+    if str.from_bytes(cname_b[0..cname_n]) != "ut-cron" || civ_ms != 60000i64 { return 1031 }
+    if cluster.FindRowByKey(t.CronJobs, b"ut-cron") < 0 { return 1032 }
+    var cjson: [4096]u8
+    let cjn = cluster.WriteResourceJSON(&t, "crons", cjson[0..4096])
+    if cjn == 0 || !cluster.BytesHasSub(cjson[0..cjn], b"ut-cron") || !cluster.BytesHasSub(cjson[0..cjn], b"local://demo:v1") { return 1033 }
+    if !cluster.DeleteCronJob(&mut t, b"ut-cron") { return 1034 }
+    if cluster.FindRowByKey(t.CronJobs, b"ut-cron") >= 0 { return 1035 }
+    if cluster.DeleteCronJob(&mut t, b"ut-cron") { return 1036 }
+
+    var adig: [64]u8
+    if !cluster.PutArtifact("/tmp/k8d_ut_art", &mut t, b"run-a/report.txt", b"run-a", b"text/plain", b"hello-art-v11", 3000i64, adig[0..64]) { return 1037 }
+    var ak_b: [128]u8
+    let ak_n = cluster.FindArtifactKeyByRunAndName(&t, b"run-a", b"report.txt", ak_b[0..128])
+    if str.from_bytes(ak_b[0..ak_n]) != "run-a/report.txt" { return 1038 }
+    var ablob: [128]u8
+    let abn = cluster.GetArtifactBlobByDigest("/tmp/k8d_ut_art", adig[0..64], ablob[0..128])
+    if abn < 0 || str.from_bytes(ablob[0..abn as usize]) != "hello-art-v11" { return 1039 }
     return 0
 }
 

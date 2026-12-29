@@ -3,6 +3,7 @@ pkg cluster
 
 import (
     deltadb.storage
+    std.fs as stdfs
     std.http
     std.json
     std.text
@@ -546,6 +547,8 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/jobs/cancel" ||
         ps == "/api/v1/images/gc" ||
         ps == "/api/v1/actors/exec" ||
+        ps == "/api/v1/cron" ||
+        str.starts_with(ps, "/api/v1/cron/") ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -653,12 +656,10 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
         hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
         hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
         if req.method == http.Method.Head {
-            let fd = fs.open_ro(bpath) ?? -1i32
-            if fd < 0 { reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found") }
+            let sr = stdfs.FileSize(bpath)
+            if sr.err != 0 { reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found") }
             else {
-                let sz = fs.fsize(fd) ?? 0u64
-                fs.close(fd)
-                let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sz)
+                let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sr.val)
             }
         } else {
             let _ = http.SendFileStream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
@@ -707,12 +708,10 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
         hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
         hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
         if req.method == http.Method.Head {
-            let fd = fs.open_ro(bpath) ?? -1i32
-            if fd < 0 { reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing") }
+            let sr = stdfs.FileSize(bpath)
+            if sr.err != 0 { reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing") }
             else {
-                let sz = fs.fsize(fd) ?? 0u64
-                fs.close(fd)
-                let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sz)
+                let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sr.val)
             }
         } else {
             let _ = http.SendFileStream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
@@ -802,7 +801,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.10.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.11.0\"}")
             net.close(conn)
             continue
         }
@@ -858,6 +857,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         var req_role_n = 0usize
         let has_tok = extract_request_token(g_srv_req[0..g_srv_req.len], req.headersOff).len > 0
         let needs_auth = (req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")) ||
+            req.method == http.Method.Delete ||
             ps == "/api/v1/events" ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore"
@@ -941,6 +941,65 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = EmitClusterEvent(now_ms, b"image.gc", b"registry", g_http_resp[0..gn])
             }
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..gn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/cron" && req.method == http.Method.Get {
+            let cn = WriteResourceJSON(&t, "crons", g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..cn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/cron" && req.method == http.Method.Post {
+            let prev_cron_rev = t.Revision
+            var cname_b: [128]u8
+            var cname_n = 0usize
+            var civ_ms = 0i64
+            if !CreateCronJobFromJSON(&mut t, req.body, cname_b[0..128], &mut cname_n, &mut civ_ms) {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid cron job (name, every_seconds/interval_ms > 0, and command/argv required)\"}")
+                net.close(conn)
+                continue
+            }
+            let _ = Save(cluster_dir)
+            if t.Revision != prev_cron_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_cron_rev, t.Revision)
+            }
+            var nb_c: [32]u8
+            let _ = EmitClusterEvent(now_ms, b"cron.created", cname_b[0..cname_n], fmt_i64(civ_ms, nb_c[0..32]))
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_http_resp[0..512])
+            json.Key(&mut w, g_http_resp[0..512], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..512], true)
+            json.Key(&mut w, g_http_resp[0..512], b"name")
+            json.StrVal(&mut w, g_http_resp[0..512], cname_b[0..cname_n])
+            json.Key(&mut w, g_http_resp[0..512], b"interval_ms")
+            json.I64Val(&mut w, g_http_resp[0..512], civ_ms)
+            json.Key(&mut w, g_http_resp[0..512], b"every_seconds")
+            json.I64Val(&mut w, g_http_resp[0..512], civ_ms / 1000i64)
+            json.ObjEnd(&mut w, g_http_resp[0..512])
+            let _ = http.SendJSON(conn, 201, b"", g_http_resp[0..w.pos])
+            net.close(conn)
+            continue
+        }
+
+        if str.starts_with(ps, "/api/v1/cron/") && req.method == http.Method.Delete {
+            let prev_cdel_rev = t.Revision
+            let raw_cname = str.slice(ps, 13, ps.len).as_bytes()
+            var dec_cname: [128]u8
+            let dcn = URLDecodeCopy(raw_cname, dec_cname[0..128])
+            if dcn == 0 || !DeleteCronJob(&mut t, dec_cname[0..dcn]) {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"cron job not found\"}")
+                net.close(conn)
+                continue
+            }
+            let _ = Save(cluster_dir)
+            if t.Revision != prev_cdel_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_cdel_rev, t.Revision)
+            }
+            let _ = EmitClusterEvent(now_ms, b"cron.deleted", dec_cname[0..dcn], b"")
+            let _ = http.WriteNoContent(conn)
             net.close(conn)
             continue
         }
@@ -1086,12 +1145,27 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let an = WriteArtifactsJSON(&t, rid, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..an])
         } else if ps == "/api/v1/artifacts/blob" && req.method == http.Method.Get {
-            let key = query_param(req.target, b"key")
+            let key_raw = query_param(req.target, b"key")
+            var key_dec: [256]u8
+            let key_n = URLDecodeCopy(key_raw, key_dec[0..256])
+            let key = key_dec[0..key_n]
+            let dig_q = query_param(req.target, b"digest")
+            var dig_dec: [80]u8
+            let dig_qn = URLDecodeCopy(dig_q, dig_dec[0..80])
+            var dig_hex = dig_dec[0..dig_qn]
+            if dig_hex.len == 71 && c_eq(dig_hex[0..7], b"sha256:") {
+                dig_hex = dig_hex[7..71]
+            }
             var ct_b: [128]u8
             var ct_n = 0usize
             var dig_b: [64]u8
             var dig_n = 0usize
-            let bn = GetArtifactBlob(cluster_dir, &t, key, ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_art_blob[0..g_art_blob.len])
+            var bn = -1i64
+            if key.len > 0 {
+                bn = GetArtifactBlob(cluster_dir, &t, key, ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_art_blob[0..g_art_blob.len])
+            } else if dig_hex.len == 64 {
+                bn = GetArtifactBlobByDigest(cluster_dir, dig_hex, g_art_blob[0..g_art_blob.len])
+            }
             if bn < 0 {
                 let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"artifact not found\"}")
             } else {

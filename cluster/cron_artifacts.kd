@@ -3,6 +3,7 @@ pkg cluster
 
 import (
     deltadb.storage
+    std.fs as stdfs
     std.json
 )
 
@@ -33,7 +34,7 @@ func PutArtifact(
 ) -> bool uses /fs:rw {
     if key.len == 0 { return false }
     let adir = c_join(cluster_dir, "artifacts", g_art_p1[0..512])
-    let _ = fs.mkdir_all(adir)
+    let _ = stdfs.EnsureDir(adir)
     var dig: [64]u8
     let dn = sha256_hex(data, dig[0..64])
     if dn != 64 { return false }
@@ -71,6 +72,135 @@ func GetArtifactBlob(
     if *dig_len != 64 { return -1 }
     let bpath = artifact_blob_path(cluster_dir, dig_out[0..64], g_art_p2[0..512])
     return read_file_bytes(bpath, data_out)
+}
+
+func GetArtifactBlobByDigest(
+    cluster_dir: str,
+    digest: []u8,
+    mut data_out: []mut u8,
+) -> i64 uses /fs:ro {
+    if !IsValidRegistryHex64(digest) { return -1 }
+    let bpath = artifact_blob_path(cluster_dir, digest, g_art_p2[0..512])
+    return read_file_bytes(bpath, data_out)
+}
+
+func FindArtifactKeyByRunAndName(t: &Tables, run_id: []u8, name: []u8, mut key_out: []mut u8) -> usize {
+    if name.len == 0 { return 0 }
+    var rows: [256]u32
+    var cnt = 0usize
+    if run_id.len > 0 {
+        cnt = storage.TblSelectEq(t.Artifacts, 1, run_id, rows[0..256]) as usize
+    } else {
+        cnt = storage.TblScan(t.Artifacts, rows[0..256])
+    }
+    var alt1: [256]u8
+    var p1 = c_copy(alt1[0..256], run_id)
+    if p1 < 256 { alt1[p1] = 47u8; p1 = p1 + 1 }
+    p1 = p1 + c_copy(alt1[p1..256], name)
+    var alt2: [256]u8
+    var p2 = c_copy(alt2[0..256], run_id)
+    if p2 < 256 { alt2[p2] = 58u8; p2 = p2 + 1 }
+    p2 = p2 + c_copy(alt2[p2..256], name)
+
+    var kb: [256]u8
+    for i in 0usize..cnt {
+        let row = rows[i] as i32
+        let kn = storage.TblGetCell(row, 0, kb[0..256])
+        let k = kb[0..kn]
+        if c_eq(k, name) || (run_id.len > 0 && (c_eq(k, alt1[0..p1]) || c_eq(k, alt2[0..p2]))) {
+            return c_copy(key_out, k)
+        }
+    }
+    return 0
+}
+
+func BuildCronCommandFromJSON(body: []u8, mut out: []mut u8) -> usize {
+    let img = j_str(body, b"image")
+    let cmd = j_str(body, b"command")
+    let af = json.Field(body, b"argv")
+    let has_argv = af.err == 0 && af.val.start < body.len && body[af.val.start] == 91u8
+    if img.len == 0 && !has_argv {
+        return json_unescape_copy(cmd, out)
+    }
+    var iso = j_str(body, b"isolation")
+    if iso.len == 0 { iso = b"local" }
+    var name = j_str(body, b"name")
+    if name.len == 0 { name = b"cron-job" }
+    var w = json.JsonInit(out.len)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"apiVersion")
+    json.StrVal(&mut w, out, b"kudanetes.io/v1alpha1")
+    json.Key(&mut w, out, b"kind")
+    json.StrVal(&mut w, out, b"Job")
+    json.Key(&mut w, out, b"name")
+    json.StrVal(&mut w, out, name)
+    json.Key(&mut w, out, b"isolation")
+    json.StrVal(&mut w, out, iso)
+    if img.len > 0 {
+        json.Key(&mut w, out, b"image")
+        json.StrVal(&mut w, out, img)
+    }
+    json.Key(&mut w, out, b"steps")
+    json.ArrBegin(&mut w, out)
+    json.ObjBegin(&mut w, out)
+    json.Key(&mut w, out, b"id")
+    json.StrVal(&mut w, out, b"tick")
+    if has_argv {
+        json.Key(&mut w, out, b"argv")
+        json.ArrBegin(&mut w, out)
+        var pos = json.SkipWs(body, af.val.start + 1)
+        while pos < af.val.end && body[pos] != 93u8 {
+            if body[pos] == 44u8 { pos = json.SkipWs(body, pos + 1); continue }
+            let rv = json.ReadValue(body, pos)
+            if rv.err != 0 { break }
+            let raw = strip_quotes(body[rv.val.start..rv.val.end])
+            var ab: [512]u8
+            let an = json_unescape_copy(raw, ab[0..512])
+            json.StrVal(&mut w, out, ab[0..an])
+            pos = json.SkipWs(body, rv.val.end)
+        }
+        json.ArrEnd(&mut w, out)
+    } else {
+        json.Key(&mut w, out, b"command")
+        var cb: [1024]u8
+        let cn = json_unescape_copy(cmd, cb[0..1024])
+        json.StrVal(&mut w, out, cb[0..cn])
+    }
+    json.ObjEnd(&mut w, out)
+    json.ArrEnd(&mut w, out)
+    json.ObjEnd(&mut w, out)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func CreateCronJobFromJSON(t: &mut Tables, body: []u8, mut name_out: []mut u8, mut name_len: &mut usize, mut iv_out: &mut i64) -> bool {
+    *name_len = 0
+    *iv_out = 0i64
+    let name = j_str(body, b"name")
+    if name.len == 0 { return false }
+    var iv = j_i64(body, b"interval_ms", 0i64)
+    if iv <= 0i64 {
+        let ev = j_i64(body, b"every_seconds", 0i64)
+        if ev > 0i64 { iv = ev * 1000i64 }
+        else {
+            let ev2 = j_i64(body, b"every", 0i64)
+            if ev2 > 0i64 { iv = ev2 * 1000i64 }
+        }
+    }
+    if iv <= 0i64 { return false }
+    var cmd_b: [4096]u8
+    let cn = BuildCronCommandFromJSON(body, cmd_b[0..4096])
+    if cn == 0 { return false }
+    var iso = j_str(body, b"isolation")
+    if iso.len == 0 { iso = b"local" }
+    var en = j_str(body, b"enabled")
+    if en.len == 0 { en = b"true" }
+    if UpsertCronJob(t, name, iv, cmd_b[0..cn], iso, en, 0i64, 0i64, b"") < 0 {
+        return false
+    }
+    *name_len = c_copy(name_out, name)
+    *iv_out = iv
+    return true
 }
 
 func WriteArtifactsJSON(t: &Tables, run_id: []u8, mut dst: []mut u8) -> usize {

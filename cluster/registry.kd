@@ -12,6 +12,7 @@ import (
     std.http
     std.json
     std.text
+    std.uuid
 )
 
 const MAX_GC_KEEP: usize = 1024
@@ -87,16 +88,7 @@ func IsValidRegistryRef(ref_b: []u8) -> bool {
 }
 
 func IsValidRegistryUUID(u: []u8) -> bool {
-    if u.len == 0 || u.len > 64 { return false }
-    for i in 0usize..u.len {
-        let c = u[i]
-        let ok = (c >= 97u8 && c <= 122u8) ||
-            (c >= 65u8 && c <= 90u8) ||
-            (c >= 48u8 && c <= 57u8) ||
-            c == 45u8
-        if !ok { return false }
-    }
-    return true
+    return uuid.IsValid(u)
 }
 
 func reg_ref_key(repo: []u8, tag: []u8, mut dst: []mut u8) -> usize {
@@ -144,7 +136,7 @@ func reg_ref_ptr_path(cluster_dir: str, repo: []u8, tag: []u8, mut dst: []mut u8
 
 func reg_write_ref_ptr(cluster_dir: str, repo: []u8, tag: []u8, digest: []u8) uses /fs:rw {
     var db: [512]u8
-    let _ = fs.mkdir_all(c_join(cluster_dir, "registry/refs", db[0..512]))
+    let _ = stdfs.EnsureDir(c_join(cluster_dir, "registry/refs", db[0..512]))
     var pb: [512]u8
     let path = reg_ref_ptr_path(cluster_dir, repo, tag, pb[0..512])
     let _ = fs.write_file(path, digest)
@@ -153,31 +145,20 @@ func reg_write_ref_ptr(cluster_dir: str, repo: []u8, tag: []u8, digest: []u8) us
 func reg_unlink_ref_ptr(cluster_dir: str, repo: []u8, tag: []u8) uses /fs:rw {
     var pb: [512]u8
     let path = reg_ref_ptr_path(cluster_dir, repo, tag, pb[0..512])
-    fs.unlink(path)
+    let _ = stdfs.RemoveIfExists(path)
 }
 
 func reg_gen_uuid(mut out: []mut u8) -> usize uses /rand:ro {
-    var rnd: [16]u8
-    let _ = os.random(rnd[0..16])
-    let hex = b"0123456789abcdef"
-    var p = 0usize
-    for i in 0usize..16 {
-        if i == 4 || i == 6 || i == 8 || i == 10 {
-            if p < out.len { out[p] = 45u8; p = p + 1 }
-        }
-        if p + 2 <= out.len {
-            let b = rnd[i]
-            out[p] = hex[(b >> 4) as usize]
-            out[p + 1] = hex[(b & 15u8) as usize]
-            p = p + 2
-        }
-    }
-    return p
+    let ur = uuid.V4()
+    if ur.err != 0 { return 0 }
+    let fr = uuid.Format(ur.val, out)
+    if fr.err != 0 { return 0 }
+    return fr.val as usize
 }
 
 func reg_put_blob_bytes(cluster_dir: str, data: []u8, mut hex_out: []mut u8) -> bool uses /fs:rw {
     if sha256_hex(data, hex_out) != 64 { return false }
-    let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
+    let _ = stdfs.EnsureDir(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
     let dst = reg_blob_path(cluster_dir, hex_out[0..64], g_reg_p2[0..512])
     let wr = stdfs.WriteFileAtomic(dst, data)
     return wr.err == 0 && wr.val == data.len
@@ -186,7 +167,7 @@ func reg_put_blob_bytes(cluster_dir: str, data: []u8, mut hex_out: []mut u8) -> 
 func reg_put_blob_file(cluster_dir: str, src_path: str, mut hex_out: []mut u8, mut size_out: &mut u64) -> bool uses /fs:rw {
     let sh = stdfs.Sha256File(src_path, hex_out)
     if sh.err != 0 || sh.val != 64 { return false }
-    let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
+    let _ = stdfs.EnsureDir(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
     let dst = reg_blob_path(cluster_dir, hex_out[0..64], g_reg_p2[0..512])
     let in_fd = fs.open_ro(src_path) ?? -1i32
     if in_fd < 0 { return false }
@@ -196,7 +177,7 @@ func reg_put_blob_file(cluster_dir: str, src_path: str, mut hex_out: []mut u8, m
     var tp = c_copy(tmp_b[0..528], dst.as_bytes())
     tp = tp + c_copy(tmp_b[tp..528], b".tmp")
     let tmp = str.from_bytes(tmp_b[0..tp])
-    fs.unlink(tmp)
+    let _ = stdfs.RemoveIfExists(tmp)
     let out_fd = fs.open_rw(tmp) ?? -1i32
     if out_fd < 0 {
         fs.close(in_fd)
@@ -217,7 +198,7 @@ func reg_put_blob_file(cluster_dir: str, src_path: str, mut hex_out: []mut u8, m
     fs.close(in_fd)
     fs.close(out_fd)
     if !ok {
-        fs.unlink(tmp)
+        let _ = stdfs.RemoveIfExists(tmp)
         return false
     }
     let _ = fs.rename(tmp, dst)
@@ -446,8 +427,12 @@ func HandleRegistryHTTP(
                 return true
             }
             // Start chunked upload session
-            let _ = fs.mkdir_all(reg_uploads_dir(cluster_dir, g_reg_p1[0..512]))
+            let _ = stdfs.EnsureDir(reg_uploads_dir(cluster_dir, g_reg_p1[0..512]))
             let un = reg_gen_uuid(g_reg_uuid[0..64])
+            if un == 0 {
+                reg_send_error(conn, 500, b"UNKNOWN", b"failed to generate upload uuid")
+                return true
+            }
             let uuid = g_reg_uuid[0..un]
             let upath = reg_upload_path(cluster_dir, uuid, g_reg_p2[0..512])
             let _ = fs.write_file(upath, req.body)
@@ -508,14 +493,14 @@ func HandleRegistryHTTP(
                 let dig_n = URLDecodeCopy(dig_raw, dig_dec[0..128])
                 let dig = dig_dec[0..dig_n]
                 if !IsValidRegistryDigest(dig) {
-                    fs.unlink(upath)
+                    let _ = stdfs.RemoveIfExists(upath)
                     reg_send_error(conn, 400, b"DIGEST_INVALID", b"missing or invalid digest")
                     return true
                 }
                 if req.body.len > 0 {
                     var new_sz = 0u64
                     if !reg_append_file(upath, req.body, &mut new_sz) {
-                        fs.unlink(upath)
+                        let _ = stdfs.RemoveIfExists(upath)
                         reg_send_error(conn, 500, b"UNKNOWN", b"failed to append final upload bytes")
                         return true
                     }
@@ -523,11 +508,11 @@ func HandleRegistryHTTP(
                 var got_hex: [64]u8
                 let sh = stdfs.Sha256File(upath, got_hex[0..64])
                 if sh.err != 0 || sh.val != 64 || !c_eq(got_hex[0..64], dig[7..71]) {
-                    fs.unlink(upath)
+                    let _ = stdfs.RemoveIfExists(upath)
                     reg_send_error(conn, 400, b"DIGEST_INVALID", b"uploaded blob digest mismatch")
                     return true
                 }
-                let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
+                let _ = stdfs.EnsureDir(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
                 let bpath = reg_blob_path(cluster_dir, got_hex[0..64], g_reg_p3[0..512])
                 let _ = fs.rename(upath, bpath)
                 var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
@@ -559,7 +544,7 @@ func HandleRegistryHTTP(
             return true
         }
         if req.method == http.Method.Delete {
-            fs.unlink(bpath)
+            let _ = stdfs.RemoveIfExists(bpath)
             let _ = http.SendBytes(conn, 202, b"application/octet-stream", api_hdr, b"")
             return true
         }
@@ -568,14 +553,12 @@ func HandleRegistryHTTP(
         hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
         hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
         if req.method == http.Method.Head {
-            let fd = fs.open_ro(bpath) ?? -1i32
-            if fd < 0 {
+            let sr = stdfs.FileSize(bpath)
+            if sr.err != 0 {
                 reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found")
                 return true
             }
-            let sz = fs.fsize(fd) ?? 0u64
-            fs.close(fd)
-            let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sz)
+            let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sr.val)
             return true
         }
         if req.method == http.Method.Get {
@@ -665,14 +648,12 @@ func HandleRegistryHTTP(
             hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
             hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
             if req.method == http.Method.Head {
-                let fd = fs.open_ro(bpath) ?? -1i32
-                if fd < 0 {
+                let sr = stdfs.FileSize(bpath)
+                if sr.err != 0 {
                     reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing")
                     return true
                 }
-                let sz = fs.fsize(fd) ?? 0u64
-                fs.close(fd)
-                let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sz)
+                let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sr.val)
                 return true
             }
             let _ = http.SendFileStream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
@@ -1040,15 +1021,10 @@ func GarbageCollectRegistry(cluster_dir: str, t: &Tables, dry_run: bool, mut out
                     continue
                 }
                 let bpath = reg_blob_path(cluster_dir, ent.name, g_reg_p2[0..512])
-                let fd = fs.open_ro(bpath) ?? -1i32
-                var fsz = 0u64
-                if fd >= 0 {
-                    fsz = fs.fsize(fd) ?? 0u64
-                    fs.close(fd)
-                }
+                let fsz = stdfs.FileSize(bpath) ?? 0u64
                 reclaimed = reclaimed + fsz
                 deleted = deleted + 1u64
-                if !dry_run { fs.unlink(bpath) }
+                if !dry_run { let _ = stdfs.RemoveIfExists(bpath) }
             }
         }
     }
@@ -1065,15 +1041,10 @@ func GarbageCollectRegistry(cluster_dir: str, t: &Tables, dry_run: bool, mut out
                 let ent = nxt.unwrap_or(stdfs.DirEntry.{ name: b"", kind: stdfs.EntryKind.Unknown })
                 if ent.name.len == 0 || ent.kind == stdfs.EntryKind.Dir { continue }
                 let upath = reg_upload_path(cluster_dir, ent.name, g_reg_p2[0..512])
-                let fd = fs.open_ro(upath) ?? -1i32
-                var fsz = 0u64
-                if fd >= 0 {
-                    fsz = fs.fsize(fd) ?? 0u64
-                    fs.close(fd)
-                }
+                let fsz = stdfs.FileSize(upath) ?? 0u64
                 reclaimed = reclaimed + fsz
                 deleted = deleted + 1u64
-                if !dry_run { fs.unlink(upath) }
+                if !dry_run { let _ = stdfs.RemoveIfExists(upath) }
             }
         }
     }

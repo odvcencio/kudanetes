@@ -25,7 +25,7 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 - **Event-driven async `Job` engine**: non-blocking `net.accept_timeout` control loop running autonomous `ReconcileOnce` ticks, `202 Accepted` async jobs (`POST /api/v1/jobs/submit?async=1`), per-step retries, timeouts, approval gates (`kudanetes approve`), cancellation (`kudanetes cancel`), and step logs (`kudanetes logs`).
 - **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 18 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`, `k8d_put_artifact`, `k8d_get_artifact`, `k8d_drain_node`, `list_webhooks`, `list_registry_images`, `run_oneshot_job`, `get_cluster_events`, `exec_in_actor`).
 - **Node maintenance, heartbeats & `Service` autoscaling**: periodic `kudlet` heartbeats (`POST /api/v1/nodes/heartbeat`), zero-downtime `cordon`/`uncordon`/`drain` (`POST /api/v1/nodes/*`), `Service` `min_scale` pre-warming, and remote `--server` CLI mode with automatic `307` Raft follower redirects.
-- **Native `CronJob`s & content-addressed `Artifact` store**: periodic scheduled jobs (`kind: CronJob`) and SHA-256 artifact blobs (`POST/GET /api/v1/artifacts`, `kudanetes artifacts`).
+- **Native `CronJob`s & content-addressed `Artifact` store**: periodic scheduled jobs (`kind: CronJob`, admin-only `GET`/`POST /api/v1/cron` and `DELETE /api/v1/cron/<name>` returning `204 No Content`, `k8d cron list|add|delete`) and SHA-256 artifact blobs (`POST /api/v1/artifacts`, `GET /api/v1/artifacts?run_id=<id>`, `GET /api/v1/artifacts/blob?key=<key>|digest=<sha256>`, `k8d artifacts list|put|get`).
 - **Recursive `EUSB1` workspace bundles & read-only `ConfigMap` sync**: nested subdirectory bundling (depth `<= 4`, traversal-safe unpacking) and symlink-aware `manifests/` auto-sync tracking digests in `<cluster_dir>/manifest_state/`.
 - **Pure-Kuda rootfs cache & OCI v2 puller**: `dir:`, `/`, `tar:` (`.tar` and `.tar.gz` via `std.tar` + `std.flate`), `cell:`, and `oci://`/`http://`/`https://` (`std.https`, `kudanetes images pull|list`, `/kudlet/v1/image/put`).
 - **Drop-in `manifests/` auto-sync**: multi-document YAML/`.k8d`/JSON loader with SHA-256 digest tracking applied automatically on boot and `reconcile`.
@@ -48,6 +48,11 @@ kuda run build.kd -- build
 ./dist/k8d image ls
 ./dist/k8d image gc --dry-run
 ./dist/k8d run -- /bin/echo hello-k8d
+./dist/k8d cron add demo-cron --every 60 -- /bin/echo tick
+./dist/k8d cron list --json
+./dist/k8d cron delete demo-cron
+./dist/k8d artifacts list <run-id> --json
+./dist/k8d artifacts get <run-id> <name> -o ./out.txt
 ./dist/k8d events --limit 10
 ./dist/k8d events --follow
 ./dist/k8d exec <actor-id> -- /bin/echo hello-from-exec
