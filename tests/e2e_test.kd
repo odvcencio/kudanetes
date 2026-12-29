@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.11.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.12.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -427,21 +427,21 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     let base_port = 21000i64 + ((os.pid() as i64) % 5000i64)
 
-    // 0. version, doctor, self-check (13 tables, landlock_abi)
+    // 0. version, doctor, self-check (15 tables, landlock_abi, userns_available)
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.11.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.12.0") {
         eprintln("FAIL: version check")
         return 10
     }
     a1[0] = "doctor"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"crun_oci\":true") || !b_has(g_e2e_out[0..out_n], b"\"landlock_abi\"") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"crun_oci\":true") || !b_has(g_e2e_out[0..out_n], b"\"landlock_abi\"") || !b_has(g_e2e_out[0..out_n], b"\"userns_available\"") {
         eprintln("FAIL: doctor check: {}", str.from_bytes(g_e2e_out[0..out_n]))
         return 11
     }
     a1[0] = "self-check"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"14 tables") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"15 tables") {
         eprintln("FAIL: self-check: {}", str.from_bytes(g_e2e_out[0..out_n]))
         return 12
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.11.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.12.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2055,6 +2055,57 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     dpp = dpp + b_copy(dp[dpp..128], adig_hex[0..64])
     if http_get_st(a_cp, dp[0..dpp], &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"k8d-v11-artifact-body") {
         kill_all_bg(); eprintln("FAIL: artifact blob by digest"); return 281
+    }
+
+    // 25. v0.12.0: k8d secret set/list/delete + runtime injection + [REDACTED] output scrubbing
+    var ss_args: [8]str
+    ss_args[0] = "secret"; ss_args[1] = "set"; ss_args[2] = "DEMO_API_KEY"; ss_args[3] = "super-secret-value-99"
+    ss_args[4] = "--server"; ss_args[5] = a_cp; ss_args[6] = "--token"; ss_args[7] = "mn-pull-tok"
+    if run_bin(k8d, ss_args[0..8], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d secret set: {}", str.from_bytes(g_e2e_out[0..out_n])); return 282
+    }
+    var sl_args: [7]str
+    sl_args[0] = "secret"; sl_args[1] = "list"; sl_args[2] = "--json"
+    sl_args[3] = "--server"; sl_args[4] = a_cp; sl_args[5] = "--token"; sl_args[6] = "mn-pull-tok"
+    if run_bin(k8d, sl_args[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"DEMO_API_KEY") || b_has(g_e2e_out[0..out_n], b"super-secret-value-99") {
+        kill_all_bg(); eprintln("FAIL: k8d secret list leaked value or missing name: {}", str.from_bytes(g_e2e_out[0..out_n])); return 283
+    }
+    // Verify secret injection length == 21 AND value redacted from job stdout & logs!
+    let sec_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"sec-job\",\"isolation\":\"local\",\"secrets\":[\"DEMO_API_KEY\"],\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"printf \\\"len=%s val=%s\\\\n\\\" \\\"${#DEMO_API_KEY}\\\" \\\"$DEMO_API_KEY\\\"\"]}]}"
+    if http_post(a_cp, b"/api/v1/jobs/submit", b"mn-pull-tok", b"", sec_job, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: secret job submit: {}", str.from_bytes(g_e2e_body[0..out_n])); return 284
+    }
+    if !b_has(g_e2e_body[0..out_n], b"len=21") || !b_has(g_e2e_body[0..out_n], b"val=[REDACTED]") || b_has(g_e2e_body[0..out_n], b"super-secret-value-99") {
+        kill_all_bg(); eprintln("FAIL: secret job redaction: {}", str.from_bytes(g_e2e_body[0..out_n])); return 285
+    }
+    var srid: [64]u8
+    var srid_n = 0usize
+    let srf = json.Field(g_e2e_body[0..out_n], b"run_id")
+    if srf.err == 0 && srf.val.end - srf.val.start >= 2 {
+        srid_n = b_copy(srid[0..64], g_e2e_body[srf.val.start + 1..srf.val.end - 1])
+    }
+    if srid_n > 0 {
+        var lp: [128]u8
+        var lpp = b_copy(lp[0..128], b"/api/v1/jobs/logs?run_id=")
+        lpp = lpp + b_copy(lp[lpp..128], srid[0..srid_n])
+        if http_get_st(a_cp, lp[0..lpp], &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"val=[REDACTED]") || b_has(g_e2e_body[0..out_n], b"super-secret-value-99") {
+            kill_all_bg(); eprintln("FAIL: secret job logs leaked raw secret: {}", str.from_bytes(g_e2e_body[0..out_n])); return 286
+        }
+    }
+    // Verify secret.set event does NOT contain raw secret value
+    var ev_sec_st = 0i32
+    out_n = cluster.HttpCallFollowRedirect(a_cp, b"GET", b"/api/v1/events?limit=50", b"mn-pull-tok", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut ev_sec_st)
+    if ev_sec_st != 200 || !b_has(g_e2e_body[0..out_n], b"secret.set") || b_has(g_e2e_body[0..out_n], b"super-secret-value-99") {
+        kill_all_bg(); eprintln("FAIL: events leaked raw secret or missing secret.set"); return 287
+    }
+    var sd_args: [7]str
+    sd_args[0] = "secret"; sd_args[1] = "delete"; sd_args[2] = "DEMO_API_KEY"
+    sd_args[3] = "--server"; sd_args[4] = a_cp; sd_args[5] = "--token"; sd_args[6] = "mn-pull-tok"
+    if run_bin(k8d, sd_args[0..7], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d secret delete: {}", str.from_bytes(g_e2e_out[0..out_n])); return 288
+    }
+    if run_bin(k8d, sl_args[0..7], 10000u32, &mut out_n) != 0 || b_has(g_e2e_out[0..out_n], b"DEMO_API_KEY") {
+        kill_all_bg(); eprintln("FAIL: DEMO_API_KEY still present after delete"); return 289
     }
 
     kill_all_bg()

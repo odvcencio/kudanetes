@@ -8,6 +8,7 @@ pkg cluster
 
 import (
     deltadb.storage
+    std.env
     std.json
     std.text
 )
@@ -48,7 +49,7 @@ func find_cells_bin() -> str uses /fs:ro {
 }
 
 func find_runsc_bin() -> str uses /fs:ro, /env:ro {
-    let env_bin = os.env("KUDANETES_RUNSC_BIN") ?? ""
+    let env_bin = env.GetOr("KUDANETES_RUNSC_BIN", "")
     if env_bin.len > 0 && fs.exists(env_bin) { return env_bin }
     if fs.exists("/usr/local/bin/runsc") { return "/usr/local/bin/runsc" }
     if fs.exists("/usr/bin/runsc") { return "/usr/bin/runsc" }
@@ -70,6 +71,7 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     let has_cgroup = fs.exists("/sys/fs/cgroup/cgroup.controllers")
     let has_overlay = fs.exists("/usr/bin/fuse-overlayfs") && fs.exists("/usr/bin/fusermount3")
     let landlock_abi = proc.cell_landlock()
+    let userns_ok = CellProbeUserNS()
     var def_iso = b"local"
     if has_crun { def_iso = b"oci" }
     else if has_unshare { def_iso = b"namespace" }
@@ -90,6 +92,8 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     json.I64Val(&mut w, dst, landlock_abi as i64)
     json.Key(&mut w, dst, b"user_namespaces")
     json.BoolVal(&mut w, dst, has_unshare)
+    json.Key(&mut w, dst, b"userns_available")
+    json.BoolVal(&mut w, dst, userns_ok)
     json.Key(&mut w, dst, b"network_isolation")
     json.BoolVal(&mut w, dst, has_crun || has_runsc || has_unshare)
     json.Key(&mut w, dst, b"cgroup_v2")

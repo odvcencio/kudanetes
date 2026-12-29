@@ -3,6 +3,7 @@ pkg cluster
 
 import (
     deltadb.storage
+    std.env
     std.fs as stdfs
     std.http
     std.json
@@ -25,13 +26,15 @@ var g_gw_exec_argv_l: [31]usize
 // InvokeActor routes a call to an actor. If the actor is suspended, it transparently
 // restores the actor's content-addressed workspace bundle onto a Ready node slot
 // (wake-on-request) before running argv under Gateway egress/budget policies.
-func InvokeActor(
+func InvokeActorWithSecrets(
     cluster_dir: str,
     t: &mut Tables,
     actor_id: []u8,
     argv: []str,
     cost_micros: i64,
     egress_host: []u8,
+    sec_envs: []str,
+    sec_vals: []str,
     now_ms: i64,
     mut woke_out: &mut bool,
     mut out_buf: []mut u8,
@@ -78,7 +81,23 @@ func InvokeActor(
     let _ = storage.TblSetCell(arow, 6, fmt_i64(now_ms, nb[0..32]))
     let rev = next_rev(t)
     let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
-    return ExecInActor(cluster_dir, t, actor_id, argv, cost_micros, egress_host, out_buf, out_len)
+    return ExecInActorWithSecrets(cluster_dir, t, actor_id, argv, cost_micros, egress_host, sec_envs, sec_vals, out_buf, out_len)
+}
+
+func InvokeActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    argv: []str,
+    cost_micros: i64,
+    egress_host: []u8,
+    now_ms: i64,
+    mut woke_out: &mut bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    var empty_s: [1]str
+    return InvokeActorWithSecrets(cluster_dir, t, actor_id, argv, cost_micros, egress_host, empty_s[0..0], empty_s[0..0], now_ms, woke_out, out_buf, out_len)
 }
 
 func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
@@ -347,10 +366,14 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     var winner_node_b: [128]u8
     var winner_node_n = 0usize
 
+    var sec_envs: [8]str
+    var sec_vals: [8]str
+    let sec_n = ResolveJobSecrets(t, job, sec_envs[0..8], sec_vals[0..8])
+
     if job.HasRace {
         var win_idx = -1i32
         var rlen = 0usize
-        let rc = ExecuteClusterRace(cluster_dir, t, actor_id_b[0..actor_id_n], job, now_ms, &mut win_idx, g_gw_out[0..g_gw_out.len], &mut rlen, &mut total_cost)
+        let rc = ExecuteClusterRaceWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_n], sec_vals[0..sec_n], now_ms, &mut win_idx, g_gw_out[0..g_gw_out.len], &mut rlen, &mut total_cost)
         for si in 0usize..job.StepCount {
             if si < 64 && job.Steps[si].InRace {
                 done[si] = true
@@ -395,7 +418,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         if rcnt >= 2 {
             var olens: [16]usize
             for k in 0usize..16 { olens[k] = 0 }
-            let wrc = ExecuteClusterWave(cluster_dir, t, actor_id_b[0..actor_id_n], job, ready_idxs[0..rcnt], now_ms, olens[0..16], &mut total_cost)
+            let wrc = ExecuteClusterWaveWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_n], sec_vals[0..sec_n], ready_idxs[0..rcnt], now_ms, olens[0..16], &mut total_cost)
             for b in 0usize..rcnt {
                 let ni = ready_idxs[b]
                 done[ni] = true
@@ -428,7 +451,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         while att <= stp.MaxRetries {
             att = att + 1
             if ac > 0 {
-                rc = InvokeActor(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], stp.CostMicros, b"", now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+                rc = InvokeActorWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], stp.CostMicros, b"", sec_envs[0..sec_n], sec_vals[0..sec_n], now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
             }
             if rc == 0 { break }
         }
@@ -509,11 +532,7 @@ func gw_req_header(req_buf: []u8, hdr_off: usize, name: []u8) -> []u8 {
 func extract_request_token(req_buf: []u8, hdr_off: usize) -> []u8 {
     let tok = gw_req_header(req_buf, hdr_off, b"X-Kudanetes-Token")
     if tok.len > 0 { return tok }
-    let auth = gw_req_header(req_buf, hdr_off, b"Authorization")
-    if auth.len > 7 && c_eq(auth[0..7], b"Bearer ") {
-        return auth[7..auth.len]
-    }
-    return b""
+    return http.BearerToken(req_buf, req_buf.len) ?? b""
 }
 
 func verify_request_token_role(
@@ -549,6 +568,8 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/actors/exec" ||
         ps == "/api/v1/cron" ||
         str.starts_with(ps, "/api/v1/cron/") ||
+        ps == "/api/v1/secrets" ||
+        str.starts_with(ps, "/api/v1/secrets/") ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -583,8 +604,9 @@ func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /pro
         g_srv_last_reconcile_ms = now_ms
         let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
         let synced = SyncManifestsDir(cluster_dir, man_dir, t, now_ms)
+        let node_timeout_ms = env.Int("KUDANETES_NODE_TIMEOUT_MS", 30000i64)
         var stats: ReconcileStats
-        let _ = ReconcileOnce(cluster_dir, t, now_ms, 60000, &mut stats)
+        let _ = ReconcileOnce(cluster_dir, t, now_ms, node_timeout_ms, &mut stats)
         if synced > 0 || stats.EvictedNodes > 0 || stats.WarmSpawned > 0 || stats.ClaimsBound > 0 || stats.IdleSuspended > 0 {
             dirty = true
         }
@@ -725,12 +747,8 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
 }
 
 func gw_query_param(target: []u8, key: []u8) -> []u8 {
-    var qi = -1i64
-    for i in 0usize..target.len {
-        if target[i] == 63u8 { qi = i as i64; break }
-    }
-    if qi < 0 { return b"" }
-    let q = target[(qi as usize) + 1..target.len]
+    let q = http.QueryString(target)
+    if q.len == 0 { return b"" }
     return url.QueryParam(q, key) ?? b""
 }
 
@@ -801,7 +819,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.11.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.12.0\"}")
             net.close(conn)
             continue
         }
@@ -859,6 +877,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let needs_auth = (req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")) ||
             req.method == http.Method.Delete ||
             ps == "/api/v1/events" ||
+            ps == "/api/v1/secrets" ||
+            str.starts_with(ps, "/api/v1/secrets/") ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore"
         if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
@@ -941,6 +961,75 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = EmitClusterEvent(now_ms, b"image.gc", b"registry", g_http_resp[0..gn])
             }
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..gn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/secrets" && req.method == http.Method.Get {
+            let sn = WriteSecretsMetadataJSON(&t, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..sn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/secrets" && req.method == http.Method.Post {
+            let prev_sec_rev = t.Revision
+            var sname_b: [128]u8
+            let sname_n = json_unescape_copy(j_str(req.body, b"name"), sname_b[0..128])
+            var sns_b: [128]u8
+            var sns_n = json_unescape_copy(j_str(req.body, b"namespace"), sns_b[0..128])
+            if sns_n == 0 { sns_n = c_copy(sns_b[0..128], b"default") }
+            var sval_b: [4096]u8
+            let sval_n = json_unescape_copy(j_str(req.body, b"value"), sval_b[0..4096])
+            if sname_n == 0 || sval_n == 0 || !IsValidSecretName(sname_b[0..sname_n]) {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid secret (valid name and non-empty value required)\"}")
+                net.close(conn)
+                continue
+            }
+            if UpsertSecret(&mut t, sname_b[0..sname_n], sns_b[0..sns_n], sval_b[0..sval_n], now_ms) < 0 {
+                let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"failed to store secret\"}")
+                net.close(conn)
+                continue
+            }
+            var sdig: [64]u8
+            let _ = sha256_hex(sval_b[0..sval_n], sdig[0..64])
+            let _ = Save(cluster_dir)
+            if t.Revision != prev_sec_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_sec_rev, t.Revision)
+            }
+            let _ = EmitClusterEvent(now_ms, b"secret.set", sname_b[0..sname_n], sns_b[0..sns_n])
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_http_resp[0..512])
+            json.Key(&mut w, g_http_resp[0..512], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..512], true)
+            json.Key(&mut w, g_http_resp[0..512], b"name")
+            json.StrVal(&mut w, g_http_resp[0..512], sname_b[0..sname_n])
+            json.Key(&mut w, g_http_resp[0..512], b"namespace")
+            json.StrVal(&mut w, g_http_resp[0..512], sns_b[0..sns_n])
+            json.Key(&mut w, g_http_resp[0..512], b"value_sha256")
+            json.StrVal(&mut w, g_http_resp[0..512], sdig[0..64])
+            json.ObjEnd(&mut w, g_http_resp[0..512])
+            let _ = http.SendJSON(conn, 201, b"", g_http_resp[0..w.pos])
+            net.close(conn)
+            continue
+        }
+
+        if str.starts_with(ps, "/api/v1/secrets/") && req.method == http.Method.Delete {
+            let prev_sdel_rev = t.Revision
+            let raw_sname = str.slice(ps, 16, ps.len).as_bytes()
+            var dec_sname: [128]u8
+            let dsn = URLDecodeCopy(raw_sname, dec_sname[0..128])
+            if dsn == 0 || !DeleteSecret(&mut t, dec_sname[0..dsn]) {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                net.close(conn)
+                continue
+            }
+            let _ = Save(cluster_dir)
+            if t.Revision != prev_sdel_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_sdel_rev, t.Revision)
+            }
+            let _ = EmitClusterEvent(now_ms, b"secret.deleted", dec_sname[0..dsn], b"")
+            let _ = http.WriteNoContent(conn)
             net.close(conn)
             continue
         }
@@ -1395,8 +1484,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/api/v1/reconcile" && req.method == http.Method.Post {
             let mdir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
             let synced = SyncManifestsDir(cluster_dir, mdir, &mut t, now_ms)
+            let node_timeout_ms = env.Int("KUDANETES_NODE_TIMEOUT_MS", 30000i64)
             var stats: ReconcileStats
-            let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
+            let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, node_timeout_ms, &mut stats)
             let _ = Save(cluster_dir)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)

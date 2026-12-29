@@ -55,6 +55,7 @@ struct Tables {
     Artifacts: i32,
     Webhooks: i32,
     RegistryManifests: i32,
+    Secrets: i32,
     Revision: u64,
     Ready: bool,
 }
@@ -129,10 +130,11 @@ func EnsureSchema(t: &mut Tables) -> bool {
     t.Artifacts = storage.TblCreate(b"artifacts", true)
     t.Webhooks = storage.TblCreate(b"webhooks", true)
     t.RegistryManifests = storage.TblCreate(b"registry_manifests", true)
+    t.Secrets = storage.TblCreate(b"secrets", true)
     if t.Nodes < 0 || t.WorkerPools < 0 || t.Templates < 0 || t.Gateways < 0 ||
         t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 ||
         t.Services < 0 || t.JobSteps < 0 || t.CronJobs < 0 || t.Artifacts < 0 ||
-        t.Webhooks < 0 || t.RegistryManifests < 0 {
+        t.Webhooks < 0 || t.RegistryManifests < 0 || t.Secrets < 0 {
         return false
     }
 
@@ -270,6 +272,14 @@ func EnsureSchema(t: &mut Tables) -> bool {
     if !add_col(t.RegistryManifests, b"updated_ms", 1, false) { return false }
     if !add_col(t.RegistryManifests, b"revision", 1, false) { return false }
 
+    // 15. secrets (scoped workload secrets; slot 15 of 16)
+    if !add_col(t.Secrets, b"name", 2, true) { return false }
+    if !add_col(t.Secrets, b"namespace", 2, false) { return false }
+    if !add_col(t.Secrets, b"value", 2, false) { return false }
+    if !add_col(t.Secrets, b"value_sha256", 2, false) { return false }
+    if !add_col(t.Secrets, b"updated_ms", 1, false) { return false }
+    if !add_col(t.Secrets, b"revision", 1, false) { return false }
+
     // Secondary hash indexes (11 <= TBL_IDX_MAX).
     let _ = storage.TblCreateIndex(b"idx_actors_state", t.Actors, 3, true)
     let _ = storage.TblCreateIndex(b"idx_actors_pool", t.Actors, 2, true)
@@ -341,6 +351,7 @@ func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
                     rev = max_rev_in_table(t.Artifacts, 6, rev)
                     rev = max_rev_in_table(t.Webhooks, 5, rev)
                     rev = max_rev_in_table(t.RegistryManifests, 7, rev)
+                    rev = max_rev_in_table(t.Secrets, 5, rev)
                     t.Revision = rev
                     return true
                 }
@@ -806,6 +817,7 @@ func ExportChangesSinceRevJSON(t: &Tables, since_rev: u64, mut dst: []mut u8) ->
     if !export_table_changes(t.Artifacts, b"artifacts", 7, 6, since_rev, &mut w, dst) { return 0 }
     if !export_table_changes(t.Webhooks, b"webhooks", 6, 5, since_rev, &mut w, dst) { return 0 }
     if !export_table_changes(t.RegistryManifests, b"registry_manifests", 8, 7, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Secrets, b"secrets", 6, 5, since_rev, &mut w, dst) { return 0 }
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -825,6 +837,7 @@ func resolve_table_by_bytes(t: &Tables, name: []u8) -> i32 {
     if c_eq(name, b"artifacts") || c_eq(name, b"artifact") { return t.Artifacts }
     if c_eq(name, b"webhooks") || c_eq(name, b"webhook") { return t.Webhooks }
     if c_eq(name, b"registry_manifests") || c_eq(name, b"registry") || c_eq(name, b"images") { return t.RegistryManifests }
+    if c_eq(name, b"secrets") || c_eq(name, b"secret") { return t.Secrets }
     return -1
 }
 
@@ -1184,6 +1197,8 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Webhooks) as u64)
     json.Key(&mut w, dst, b"registry_images")
     json.U64Val(&mut w, dst, storage.TblRowCount(t.RegistryManifests) as u64)
+    json.Key(&mut w, dst, b"secrets")
+    json.U64Val(&mut w, dst, storage.TblRowCount(t.Secrets) as u64)
     json.ObjEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
@@ -1328,6 +1343,12 @@ func SelfCheck(mut dst: []mut u8) -> i32 {
     if storage.TblSelectEq(t.RegistryManifests, 1, b"demo", srows[0..4]) != 1 { return 37 }
     if !DeleteRegistryManifest(&mut t, b"demo:v1") { return 38 }
     if FindRowByKey(t.RegistryManifests, b"demo:v1") >= 0 { return 39 }
+    if UpsertSecret(&mut t, b"SC_KEY", b"default", b"super-secret-selfcheck", 1000) < 0 { return 40 }
+    var sc_meta: [1024]u8
+    let sc_mn = WriteSecretsMetadataJSON(&t, sc_meta[0..1024])
+    if sc_mn == 0 || !BytesHasSub(sc_meta[0..sc_mn], b"SC_KEY") || BytesHasSub(sc_meta[0..sc_mn], b"super-secret-selfcheck") { return 41 }
+    if !DeleteSecret(&mut t, b"SC_KEY") { return 42 }
+    if FindRowByKey(t.Secrets, b"SC_KEY") >= 0 { return 43 }
 
     let _ = WriteStatusJSON(&t, dst)
     return 0

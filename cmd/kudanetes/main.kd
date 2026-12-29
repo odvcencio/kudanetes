@@ -4,13 +4,14 @@ pkg main
 
 import (
     kudanetes.cluster
+    std.env
     std.fs as stdfs
     std.json
     std.text
     std.url
 )
 
-const K8D_VERSION: str = "0.11.0"
+const K8D_VERSION: str = "0.12.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -66,7 +67,7 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdo
     }
 
     // Fast path: AF_UNIX egress proxy socket when KUDANETES_EGRESS_SOCK is reachable.
-    let egress_sock = os.env("KUDANETES_EGRESS_SOCK") ?? ""
+    let egress_sock = env.GetOr("KUDANETES_EGRESS_SOCK", "")
     if egress_sock.len > 0 && egress_sock.len < 104 {
         var uaddr: [128]u8
         var up = 0usize
@@ -108,8 +109,7 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdo
             }
         }
     }
-    var edir = os.env("KUDANETES_EGRESS_DIR") ?? ""
-    if edir.len == 0 { edir = "/run/k8d/egress" }
+    let edir = env.GetOr("KUDANETES_EGRESS_DIR", "/run/k8d/egress")
 
     var p_body: [512]u8
     var p_st: [512]u8
@@ -309,13 +309,9 @@ func load_or_create_token(dir: str, mut dst: []mut u8) -> usize uses /fs:rw, /ra
     var tpath_b: [512]u8
     let tpath = join_dir(kdir, b"token", tpath_b[0..512])
     if fs.exists(tpath) {
-        let n = read_all(tpath, dst)
-        if n > 0 {
-            var trimmed = n as usize
-            while trimmed > 0 && (dst[trimmed - 1] == 10u8 || dst[trimmed - 1] == 13u8 || dst[trimmed - 1] == 32u8) {
-                trimmed = trimmed - 1
-            }
-            if trimmed > 0 { return trimmed }
+        let rr = stdfs.ReadTrimmed(tpath, dst)
+        if rr.err == 0 && rr.val.len > 0 {
+            return rr.val.len
         }
     }
     var rnd: [16]u8
@@ -369,9 +365,9 @@ func try_load_local_token(dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
     var tpath_b: [512]u8
     let tpath = join_dir(dir, b".k8d/token", tpath_b[0..512])
     if !fs.exists(tpath) { return 0 }
-    let n = read_all(tpath, dst)
-    if n <= 0 { return 0 }
-    return trim_end_ws(dst[0..n as usize])
+    let rr = stdfs.ReadTrimmed(tpath, dst)
+    if rr.err != 0 { return 0 }
+    return rr.val.len
 }
 
 func probe_healthz_fast(addr: str) -> bool uses /net:rw, /clock:ro {
@@ -397,12 +393,10 @@ func try_discover_local_endpoint(dir: str, mut dst: []mut u8) -> usize uses /fs:
     var epath_b: [512]u8
     let epath = join_dir(dir, b".k8d/endpoint", epath_b[0..512])
     if !fs.exists(epath) { return 0 }
-    let n = read_all(epath, dst)
-    if n <= 0 { return 0 }
-    let trimmed = trim_end_ws(dst[0..n as usize])
-    if trimmed == 0 { return 0 }
-    if probe_healthz_fast(str.from_bytes(dst[0..trimmed])) {
-        return trimmed
+    let rr = stdfs.ReadTrimmed(epath, dst)
+    if rr.err != 0 || rr.val.len == 0 { return 0 }
+    if probe_healthz_fast(str.from_bytes(rr.val)) {
+        return rr.val.len
     }
     return 0
 }
@@ -413,7 +407,7 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
         sub == "backup" || sub == "restore" || sub == "exec" ||
-        sub == "cron" || sub == "artifacts"
+        sub == "cron" || sub == "artifacts" || sub == "secret"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -492,11 +486,9 @@ func read_pid_file(dir: str) -> i32 uses /fs:ro {
     let ppath = join_dir(dir, b".k8d/server.pid", ppath_b[0..512])
     if !fs.exists(ppath) { return 0 }
     var nb: [64]u8
-    let n = read_all(ppath, nb[0..64])
-    if n <= 0 { return 0 }
-    let trimmed = trim_end_ws(nb[0..n as usize])
-    if trimmed == 0 { return 0 }
-    return (text.ParseInt(nb[0..trimmed]) ?? 0i64) as i32
+    let rr = stdfs.ReadTrimmed(ppath, nb[0..64])
+    if rr.err != 0 || rr.val.len == 0 { return 0 }
+    return (text.ParseInt(rr.val) ?? 0i64) as i32
 }
 
 func pid_alive(pid: i32) -> bool uses /proc:exec {
@@ -1990,10 +1982,196 @@ func run_artifacts_cmd(
     return 2
 }
 
+func print_secrets_table(doc: []u8) {
+    println("NAME\tNAMESPACE\tSHA256\tUPDATED_MS")
+    if doc.len < 2 || doc[0] != 91u8 { return }
+    var pos = json.SkipWs(doc, 1)
+    while pos < doc.len && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        var nm: [128]u8
+        var ns: [128]u8
+        var dig: [80]u8
+        var upd = 0i64
+        var nn = 0usize
+        var nsn = 0usize
+        var dn = 0usize
+        let nf = json.Field(obj, b"name")
+        if nf.err == 0 && nf.val.end - nf.val.start >= 2 { nn = unescape_json_slice(obj[nf.val.start + 1..nf.val.end - 1], nm[0..128]) }
+        let nsf = json.Field(obj, b"namespace")
+        if nsf.err == 0 && nsf.val.end - nsf.val.start >= 2 { nsn = unescape_json_slice(obj[nsf.val.start + 1..nsf.val.end - 1], ns[0..128]) }
+        let df = json.Field(obj, b"value_sha256")
+        if df.err == 0 && df.val.end - df.val.start >= 2 { dn = unescape_json_slice(obj[df.val.start + 1..df.val.end - 1], dig[0..80]) }
+        let uf = json.Field(obj, b"updated_ms")
+        if uf.err == 0 { upd = text.ParseInt(obj[uf.val.start..uf.val.end]) ?? 0i64 }
+        println("{}\t{}\t{}\t{}",
+            str.from_bytes(nm[0..nn]),
+            str.from_bytes(ns[0..nsn]),
+            str.from_bytes(dig[0..dn]),
+            upd)
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+}
+
+func run_secret_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    from_env_arg: str,
+    ns_arg: str,
+    as_json: bool,
+    pos_args: []str,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var action = "list"
+    if pos_args.len > 0 { action = pos_args[0] }
+    if action == "list" || action == "ls" {
+        var rn = 0usize
+        if server_addr.len > 0 {
+            var st = 0i32
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/secrets", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d secret list: request failed status={}", st)
+                return 1
+            }
+        } else {
+            var t_s: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_s) {
+                eprintln("k8d secret list: failed to open state in {}", cdir)
+                return 1
+            }
+            rn = cluster.WriteSecretsMetadataJSON(&t_s, g_out[0..g_out.len])
+        }
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            print_secrets_table(g_out[0..rn])
+        }
+        return 0
+    }
+    if action == "set" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d secret set <name> [<value>] [--from-env <VAR>] [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        let sname = pos_args[1]
+        var sval = ""
+        if from_env_arg.len > 0 {
+            sval = env.GetOr(from_env_arg, "")
+            if sval.len == 0 {
+                eprintln("k8d secret set: env var {} is empty or unset", from_env_arg)
+                return 1
+            }
+        } else if pos_args.len >= 3 {
+            sval = pos_args[2]
+        } else {
+            eprintln("k8d secret set: value or --from-env <VAR> is required")
+            return 2
+        }
+        var eff_ns = ns_arg
+        if eff_ns.len == 0 { eff_ns = "default" }
+        var w = json.JsonInit(g_req_buf.len)
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"name")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], sname.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"namespace")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"value")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], sval.as_bytes())
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        if w.overflow {
+            eprintln("k8d secret set: request too large")
+            return 1
+        }
+        if server_addr.len > 0 {
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/secrets", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d secret set: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if as_json {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                println("set secret {} (namespace={})", sname, eff_ns)
+            }
+            return 0
+        }
+        var t_s: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_s) {
+            eprintln("k8d secret set: failed to open state in {}", cdir)
+            return 1
+        }
+        if cluster.UpsertSecret(&mut t_s, sname.as_bytes(), eff_ns.as_bytes(), sval.as_bytes(), now_ms) < 0 {
+            eprintln("k8d secret set: invalid secret name or value")
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        let _ = cluster.EmitClusterEvent(now_ms, b"secret.set", sname.as_bytes(), eff_ns.as_bytes())
+        if as_json {
+            println("{\"ok\":true,\"name\":\"{}\",\"namespace\":\"{}\"}", sname, eff_ns)
+        } else {
+            println("set secret {} (namespace={})", sname, eff_ns)
+        }
+        return 0
+    }
+    if action == "delete" || action == "rm" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d secret delete <name> [--dir <dir>] [--server <addr>] [--token <tok>] [--local]")
+            return 2
+        }
+        let sname = pos_args[1]
+        if server_addr.len > 0 {
+            var enc_b: [256]u8
+            let er = url.PercentEncode(sname.as_bytes(), enc_b[0..256])
+            if er.err != 0 {
+                eprintln("k8d secret delete: invalid name")
+                return 1
+            }
+            var path_b: [320]u8
+            var pp = b_copy(path_b[0..320], b"/api/v1/secrets/")
+            pp = pp + b_copy(path_b[pp..320], enc_b[0..er.val])
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"DELETE", path_b[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st != 204 && (st < 200 || st >= 300) {
+                eprintln("k8d secret delete: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if as_json {
+                println("{\"deleted\":true,\"name\":\"{}\"}", sname)
+            } else {
+                println("deleted secret {}", sname)
+            }
+            return 0
+        }
+        var t_s: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_s) {
+            eprintln("k8d secret delete: failed to open state in {}", cdir)
+            return 1
+        }
+        if !cluster.DeleteSecret(&mut t_s, sname.as_bytes()) {
+            eprintln("k8d secret delete: not found {}", sname)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        let _ = cluster.EmitClusterEvent(now_ms, b"secret.deleted", sname.as_bytes(), b"")
+        if as_json {
+            println("{\"deleted\":true,\"name\":\"{}\"}", sname)
+        } else {
+            println("deleted secret {}", sname)
+        }
+        return 0
+    }
+    eprintln("usage: k8d secret <set|list|delete> [args...]")
+    return 2
+}
+
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cron|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cron|secret|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -2018,7 +2196,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.6.0, 14 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests verified)")
+        println("kudanetes self-check ok (deltadb-v0.6.0, 15 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets verified)")
         return 0
     }
 
@@ -2064,6 +2242,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var budget_arg = 0i64
     var every_sec = 0i64
     var out_path = ""
+    var from_env_arg = ""
+    var ns_arg = "default"
     var saw_dashdash = false
     var iso_set = false
     var pos_args: [32]str
@@ -2136,6 +2316,20 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             i = i + 1
             if i >= argc { return 2 }
             out_path = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--from-env" {
+            i = i + 1
+            if i >= argc { return 2 }
+            from_env_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && (arg == "--ns" || arg == "--namespace") {
+            i = i + 1
+            if i >= argc { return 2 }
+            ns_arg = os.argv(i)
             i = i + 1
             continue
         }
@@ -2302,15 +2496,12 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     if server_addr.len == 0 && sub != "server" && sub != "serve" && sub != "agent" {
-        let env_srv = os.env("KUDANETES_SERVER") ?? ""
-        if env_srv.len > 0 { server_addr = env_srv }
+        server_addr = env.GetOr("KUDANETES_SERVER", "")
     }
     if token.len == 0 {
-        let env_tok = os.env("KUDANETES_TOKEN") ?? ""
-        if env_tok.len > 0 { token = env_tok }
-        else {
-            let env_tok2 = os.env("K8D_CLUSTER_TOKEN") ?? ""
-            if env_tok2.len > 0 { token = env_tok2 }
+        token = env.GetOr("KUDANETES_TOKEN", "")
+        if token.len == 0 {
+            token = env.GetOr("K8D_CLUSTER_TOKEN", "")
         }
     }
     if is_autodiscover_cmd(sub) {
@@ -2496,6 +2687,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     if sub == "logs" && follow_logs && pos_cnt > 0 {
         return run_logs_follow(cdir, server_addr, token, pos_args[0], step_arg)
+    }
+
+    if sub == "secret" {
+        let sec_ms = (clock.wall_ns() / 1000000u64) as i64
+        return run_secret_cmd(cdir, server_addr, token, from_env_arg, ns_arg, format == "json", pos_args[0..pos_cnt], sec_ms)
     }
 
     if sub == "cron" {
