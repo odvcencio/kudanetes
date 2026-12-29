@@ -14,6 +14,7 @@ import (
     std.https
     std.json
     std.tar
+    std.url
 )
 
 const (
@@ -102,6 +103,7 @@ func rf_close_cur_file() uses /fs:rw {
         let dest = str.from_bytes(g_rf_cur_dest[0..g_rf_cur_dest_len])
         if g_rf_cur_exec {
             let _ = fs.create_executable(dest, b"")
+            let _ = fs.chmod(dest, 0o755u32)
         } else {
             let _ = fs.write_file(dest, b"")
         }
@@ -162,6 +164,7 @@ func rf_feed_tar(data: []u8, target_dir: str) -> bool uses /fs:rw {
                             rf_close_cur_file()
                             return false
                         }
+                        let _ = fs.chmod(dest, 0o755u32)
                         g_rf_cur_wrote = true
                         g_rf_cur_off = chunk.len as u64
                     } else {
@@ -320,29 +323,6 @@ func Base64Encode(src: []u8, mut dst: []mut u8) -> usize {
     return base64.Encode(src, dst) ?? 0usize
 }
 
-func rf_url_encode(src: []u8, mut dst: []mut u8) -> usize {
-    let hex = b"0123456789ABCDEF"
-    var op = 0usize
-    for i in 0usize..src.len {
-        let b = src[i]
-        let unreserved = (b >= 65u8 && b <= 90u8) ||
-            (b >= 97u8 && b <= 122u8) ||
-            (b >= 48u8 && b <= 57u8) ||
-            b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
-        if unreserved {
-            if op < dst.len { dst[op] = b; op = op + 1 }
-        } else {
-            if op + 3 <= dst.len {
-                dst[op] = 37u8
-                dst[op + 1] = hex[(b >> 4) as usize]
-                dst[op + 2] = hex[(b & 15u8) as usize]
-                op = op + 3
-            }
-        }
-    }
-    return op
-}
-
 // ParseWWWAuthBearer parses `Bearer realm="...",service="...",scope="..."`.
 func ParseWWWAuthBearer(
     hdr: []u8,
@@ -421,39 +401,6 @@ func SelectOCIIndexDigest(index_json: []u8, target_arch: []u8, mut digest_out: [
         pos = json.SkipWs(index_json, rv.val.end)
     }
     return 0
-}
-
-func rf_split_url_host_path(url: []u8, mut is_http_out: &mut bool, mut addr_out: []mut u8, mut addr_len: &mut usize, mut path_out: []mut u8, mut path_len: &mut usize) -> bool {
-    *is_http_out = false
-    *addr_len = 0
-    *path_len = 0
-    var rest = url
-    if url.len >= 7 && c_eq(url[0..7], b"http://") {
-        *is_http_out = true
-        rest = url[7..url.len]
-    } else if url.len >= 8 && c_eq(url[0..8], b"https://") {
-        *is_http_out = false
-        rest = url[8..url.len]
-    } else {
-        return false
-    }
-    var slash = rest.len
-    for i in 0usize..rest.len {
-        if rest[i] == 47u8 || rest[i] == 63u8 { slash = i; break }
-    }
-    if slash == 0 { return false }
-    let host_part = rest[0..slash]
-    if *is_http_out {
-        *addr_len = rf_normalize_http_addr(host_part, addr_out)
-    } else {
-        *addr_len = c_copy(addr_out, host_part)
-    }
-    if slash < rest.len {
-        *path_len = c_copy(path_out, rest[slash..rest.len])
-    } else {
-        *path_len = c_copy(path_out, b"/")
-    }
-    return *addr_len > 0
 }
 
 func rf_fetch_https_ex(url: []u8, extra_hdr: []u8, mut dst: []mut u8, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> i64 uses /net:rw, /fs:ro, /clock:ro {
@@ -569,15 +516,17 @@ func rf_exchange_bearer_token(www_auth: []u8, mut tok_out: []mut u8) -> usize us
         if has_q { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"&service=") }
         else { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"?service="); has_q = true }
         var enc: [256]u8
-        let en = rf_url_encode(g_rf_service[0..svc_n], enc[0..256])
-        tp = tp + c_copy(g_rf_tok_url[tp..1024], enc[0..en])
+        let er = url.PercentEncode(g_rf_service[0..svc_n], enc[0..256])
+        if er.err != 0 { return 0 }
+        tp = tp + c_copy(g_rf_tok_url[tp..1024], enc[0..er.val])
     }
     if scope_n > 0 {
         if has_q { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"&scope=") }
         else { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"?scope="); has_q = true }
         var enc: [384]u8
-        let en = rf_url_encode(g_rf_scope[0..scope_n], enc[0..384])
-        tp = tp + c_copy(g_rf_tok_url[tp..1024], enc[0..en])
+        let er = url.PercentEncode(g_rf_scope[0..scope_n], enc[0..384])
+        if er.err != 0 { return 0 }
+        tp = tp + c_copy(g_rf_tok_url[tp..1024], enc[0..er.val])
     }
 
     var auth_hdr_b: [512]u8
@@ -596,13 +545,32 @@ func rf_exchange_bearer_token(www_auth: []u8, mut tok_out: []mut u8) -> usize us
         auth_hdr_n = auth_hdr_n + c_copy(auth_hdr_b[auth_hdr_n..512], b"\r\n")
     }
 
-    var is_http = false
+    let pu = url.Parse(g_rf_tok_url[0..tp])
+    if pu.err != 0 || pu.val.host.len == 0 { return 0 }
+    let is_http = c_eq(pu.val.scheme, b"http")
     var addr_b: [128]u8
     var addr_n = 0usize
+    if is_http && c_eq(pu.val.host, b"localhost") {
+        addr_n = c_copy(addr_b[0..128], b"127.0.0.1")
+    } else {
+        addr_n = c_copy(addr_b[0..128], pu.val.host)
+    }
+    if pu.val.port > 0u16 {
+        var pnb: [16]u8
+        if addr_n < 128 { addr_b[addr_n] = 58u8; addr_n = addr_n + 1 }
+        addr_n = addr_n + c_copy(addr_b[addr_n..128], fmt_u64(pu.val.port as u64, pnb[0..16]))
+    }
     var path_b: [768]u8
     var path_n = 0usize
-    if !rf_split_url_host_path(g_rf_tok_url[0..tp], &mut is_http, addr_b[0..128], &mut addr_n, path_b[0..768], &mut path_n) {
-        return 0
+    if pu.val.path.len > 0 {
+        path_n = c_copy(path_b[0..768], pu.val.path)
+    } else {
+        path_n = c_copy(path_b[0..768], b"/")
+    }
+    if pu.val.query.len > 0 && path_n + 1 < 768 {
+        path_b[path_n] = 63u8
+        path_n = path_n + 1
+        path_n = path_n + c_copy(path_b[path_n..768], pu.val.query)
     }
     var got_n = 0usize
     if is_http {

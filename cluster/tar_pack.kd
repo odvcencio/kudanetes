@@ -103,20 +103,6 @@ func tp_build_header(rel_path: []u8, typeflag: u8, mode: u64, size: u64, link_ta
     g_tp_hdr[155] = 32u8
 }
 
-func tp_looks_executable(fd: i32, fsz: u64) -> bool uses /fs:ro {
-    if fsz >= 4u64 {
-        var magic: [4]u8
-        let got = fs.pread(fd, 0u64, magic[0..4]) ?? 0usize
-        if got >= 4 && magic[0] == 0x7fu8 && magic[1] == 69u8 && magic[2] == 76u8 && magic[3] == 70u8 {
-            return true
-        }
-        if got >= 2 && magic[0] == 35u8 && magic[1] == 33u8 {
-            return true
-        }
-    }
-    return false
-}
-
 func tp_is_dir(path: str) -> bool uses /fs:ro {
     var probe: [64]u8
     let res = fs.list(path, probe[0..64])
@@ -128,7 +114,8 @@ func tp_write_file_entry(out_fd: i32, full_path: str, rel_path: []u8) -> bool us
     if fd < 0 { return false }
     let fsz = fs.fsize(fd) ?? 0u64
     var mode = 0o644u64
-    if tp_looks_executable(fd, fsz) { mode = 0o755u64 }
+    let mr = fs.mode(full_path)
+    if mr.err == 0 { mode = (mr.val & 0o7777u32) as u64 }
     tp_build_header(rel_path, 48u8, mode, fsz, b"")
     if !tp_write_all(out_fd, g_tp_hdr[0..512]) {
         fs.close(fd)

@@ -611,6 +611,7 @@ func HandleRegistryHTTP(
             if !IsValidRegistryDigest(ref_b) {
                 reg_write_ref_ptr(cluster_dir, repo, ref_b, dig_b[0..71])
             }
+            let _ = EmitClusterEvent(now_ms, b"image.pushed", rk[0..rkn], dig_b[0..71])
             var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
             hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
             hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
@@ -630,6 +631,7 @@ func HandleRegistryHTTP(
                 return true
             }
             reg_unlink_ref_ptr(cluster_dir, repo, ref_b)
+            let _ = EmitClusterEvent(now_ms, b"image.deleted", rk[0..rkn], b"")
             let _ = http.SendBytes(conn, 202, b"application/octet-stream", api_hdr, b"")
             return true
         }
@@ -782,6 +784,7 @@ func PushTarToLocalRegistry(
         return false
     }
     reg_write_ref_ptr(cluster_dir, repo, tag, dig_b[0..71])
+    let _ = EmitClusterEvent(now_ms, b"image.pushed", rk[0..rkn], dig_b[0..71])
     let _ = c_copy(dig_out, dig_b[0..71])
     return true
 }

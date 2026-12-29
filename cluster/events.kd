@@ -1,0 +1,160 @@
+// In-memory fixed-size ring buffer for typed real-time cluster events.
+// Zero extra DeltaDB table, zero heap allocations.
+pkg cluster
+
+import (
+    std.json
+)
+
+const CLUSTER_EVENT_CAP: usize = 128
+
+struct ClusterEvent {
+    ID: u64,
+    TsMs: i64,
+    Kind: [32]u8,
+    KindLen: usize,
+    Subject: [128]u8,
+    SubjectLen: usize,
+    Detail: [256]u8,
+    DetailLen: usize,
+}
+
+var g_events: [128]ClusterEvent
+var g_events_head: usize = 0
+var g_events_count: usize = 0
+var g_events_next_id: u64 = 1u64
+
+func ResetClusterEvents() {
+    g_events_head = 0
+    g_events_count = 0
+    g_events_next_id = 1u64
+}
+
+func LatestClusterEventID() -> u64 {
+    if g_events_next_id <= 1u64 { return 0u64 }
+    return g_events_next_id - 1u64
+}
+
+func EmitClusterEvent(ts_ms: i64, kind: []u8, subject: []u8, detail: []u8) -> u64 {
+    let id = g_events_next_id
+    g_events_next_id = g_events_next_id + 1u64
+    let slot = g_events_head
+    g_events_head = (g_events_head + 1usize) % CLUSTER_EVENT_CAP
+    if g_events_count < CLUSTER_EVENT_CAP {
+        g_events_count = g_events_count + 1usize
+    }
+    g_events[slot].ID = id
+    g_events[slot].TsMs = ts_ms
+    g_events[slot].KindLen = c_copy(g_events[slot].Kind[0..32], kind)
+    g_events[slot].SubjectLen = c_copy(g_events[slot].Subject[0..128], subject)
+    g_events[slot].DetailLen = c_copy(g_events[slot].Detail[0..256], detail)
+    return id
+}
+
+func ce_write_event_obj(mut w: &mut json.JsonBuf, mut dst: []mut u8, ev: &ClusterEvent) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"id")
+    json.U64Val(w, dst, ev.ID)
+    json.Key(w, dst, b"ts_ms")
+    json.I64Val(w, dst, ev.TsMs)
+    json.Key(w, dst, b"kind")
+    json.StrVal(w, dst, ev.Kind[0..ev.KindLen])
+    json.Key(w, dst, b"subject")
+    json.StrVal(w, dst, ev.Subject[0..ev.SubjectLen])
+    json.Key(w, dst, b"detail")
+    json.StrVal(w, dst, ev.Detail[0..ev.DetailLen])
+    json.ObjEnd(w, dst)
+}
+
+func ce_select_range(since_id: u64, limit: usize, mut start_off_out: &mut usize, mut take_out: &mut usize) -> usize {
+    var eff_lim = limit
+    if eff_lim == 0 || eff_lim > CLUSTER_EVENT_CAP { eff_lim = CLUSTER_EVENT_CAP }
+    var ring_start = 0usize
+    if g_events_count == CLUSTER_EVENT_CAP { ring_start = g_events_head }
+    var matched = 0usize
+    var first_match = 0usize
+    for i in 0usize..g_events_count {
+        let idx = (ring_start + i) % CLUSTER_EVENT_CAP
+        if g_events[idx].ID > since_id {
+            if matched == 0 { first_match = i }
+            matched = matched + 1
+        }
+    }
+    if matched == 0 {
+        *start_off_out = 0
+        *take_out = 0
+        return ring_start
+    }
+    if since_id == 0u64 && matched > eff_lim {
+        // Tail semantics when listing without a cursor.
+        *start_off_out = first_match + (matched - eff_lim)
+        *take_out = eff_lim
+    } else if matched > eff_lim {
+        // Forward pagination semantics when polling with ?since=.
+        *start_off_out = first_match
+        *take_out = eff_lim
+    } else {
+        *start_off_out = first_match
+        *take_out = matched
+    }
+    return ring_start
+}
+
+// WriteClusterEventsJSON formats {"events":[...],"last_id":N} filtered by since_id and limit.
+func WriteClusterEventsJSON(since_id: u64, limit: usize, mut dst: []mut u8, mut last_id_out: &mut u64) -> usize {
+    var start_off = 0usize
+    var take = 0usize
+    let ring_start = ce_select_range(since_id, limit, &mut start_off, &mut take)
+
+    var last_id = since_id
+    if take == 0 {
+        let latest = LatestClusterEventID()
+        if latest > last_id { last_id = latest }
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"events")
+    json.ArrBegin(&mut w, dst)
+    for k in 0usize..take {
+        let idx = (ring_start + start_off + k) % CLUSTER_EVENT_CAP
+        ce_write_event_obj(&mut w, dst, &g_events[idx])
+        if g_events[idx].ID > last_id { last_id = g_events[idx].ID }
+    }
+    json.ArrEnd(&mut w, dst)
+    json.Key(&mut w, dst, b"last_id")
+    json.U64Val(&mut w, dst, last_id)
+    json.ObjEnd(&mut w, dst)
+    *last_id_out = last_id
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// WriteClusterEventsSSE formats matching events as SSE frames:
+//   id: <n>\nevent: <kind>\ndata: <json>\n\n
+func WriteClusterEventsSSE(since_id: u64, limit: usize, mut dst: []mut u8) -> usize {
+    var start_off = 0usize
+    var take = 0usize
+    let ring_start = ce_select_range(since_id, limit, &mut start_off, &mut take)
+    var p = 0usize
+    if take == 0 {
+        return c_copy(dst, b"retry: 300\n\n")
+    }
+    var nb: [32]u8
+    var obj: [1024]u8
+    for k in 0usize..take {
+        let idx = (ring_start + start_off + k) % CLUSTER_EVENT_CAP
+        var w = json.JsonInit(obj.len)
+        ce_write_event_obj(&mut w, obj[0..obj.len], &g_events[idx])
+        if w.overflow { break }
+        if p + 64 + w.pos >= dst.len { break }
+        p = p + c_copy(dst[p..dst.len], b"id: ")
+        p = p + c_copy(dst[p..dst.len], fmt_u64(g_events[idx].ID, nb[0..32]))
+        p = p + c_copy(dst[p..dst.len], b"\nevent: ")
+        p = p + c_copy(dst[p..dst.len], g_events[idx].Kind[0..g_events[idx].KindLen])
+        p = p + c_copy(dst[p..dst.len], b"\ndata: ")
+        p = p + c_copy(dst[p..dst.len], obj[0..w.pos])
+        p = p + c_copy(dst[p..dst.len], b"\n\n")
+    }
+    return p
+}

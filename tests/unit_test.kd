@@ -115,7 +115,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.8.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.9.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -282,7 +282,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.8.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.9.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -310,6 +310,71 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var cp_rf: [512]u8
     if cluster.ResolveTemplateRootfsWithControlPlane("/tmp/k8d_ut_empty", b"oci://example.com/app:v1", "", b"", cp_rf[0..512]) != 0 { return 991 }
     if cluster.ResolveTemplateRootfsWithControlPlane("/tmp/k8d_ut_empty", b"local", "127.0.0.1:65535", b"", cp_rf[0..512]) != 0 { return 992 }
+
+    // v0.9.0: Event ring buffer emit / since / limit / wrap past 128 events.
+    cluster.ResetClusterEvents()
+    let id1 = cluster.EmitClusterEvent(1000i64, b"job.submitted", b"r1", b"pipe-a")
+    let id2 = cluster.EmitClusterEvent(1001i64, b"job.completed", b"r1", b"ok")
+    if id1 != 1u64 || id2 != 2u64 { return 1001 }
+    var ev_buf: [16384]u8
+    var last_ev = 0u64
+    let ev_n = cluster.WriteClusterEventsJSON(0u64, 0usize, ev_buf[0..16384], &mut last_ev)
+    if ev_n == 0 || last_ev != 2u64 || !cluster.BytesHasSub(ev_buf[0..ev_n], b"job.submitted") || !cluster.BytesHasSub(ev_buf[0..ev_n], b"job.completed") { return 1002 }
+    let ev_s = cluster.WriteClusterEventsJSON(1u64, 10usize, ev_buf[0..16384], &mut last_ev)
+    if ev_s == 0 || last_ev != 2u64 || cluster.BytesHasSub(ev_buf[0..ev_s], b"job.submitted") || !cluster.BytesHasSub(ev_buf[0..ev_s], b"job.completed") { return 1003 }
+    let sse_n = cluster.WriteClusterEventsSSE(1u64, 10usize, ev_buf[0..16384])
+    if sse_n == 0 || !cluster.BytesHasSub(ev_buf[0..sse_n], b"id: 2\nevent: job.completed\ndata: ") { return 1004 }
+    for wi in 0usize..140 {
+        let _ = cluster.EmitClusterEvent(2000i64 + (wi as i64), b"image.pushed", b"demo:v1", b"wrap")
+    }
+    let ev_w = cluster.WriteClusterEventsJSON(0u64, 3usize, ev_buf[0..16384], &mut last_ev)
+    if ev_w == 0 || last_ev != 142u64 || !cluster.BytesHasSub(ev_buf[0..ev_w], b"\"id\":142") || !cluster.BytesHasSub(ev_buf[0..ev_w], b"\"id\":140") || cluster.BytesHasSub(ev_buf[0..ev_w], b"\"id\":139") { return 1005 }
+    // Verify wrapped oldest retained event is > 14 (128 retained: 15..142).
+    let ev_all = cluster.WriteClusterEventsJSON(1u64, 128usize, ev_buf[0..16384], &mut last_ev)
+    if ev_all == 0 || cluster.BytesHasSub(ev_buf[0..ev_all], b"\"id\":14,") || !cluster.BytesHasSub(ev_buf[0..ev_all], b"\"id\":15,") { return 1006 }
+
+    // v0.9.0: fs.mode permission preservation in PackDirToTar (non-ELF 0o755 & 0o640).
+    let _ = fs.mkdir_all("/tmp/k8d_ut_mode")
+    let f755 = "/tmp/k8d_ut_mode/non_elf_exec"
+    let f640 = "/tmp/k8d_ut_mode/secret_conf"
+    let _ = fs.write_file(f755, b"PLAIN_DATA_NO_MAGIC")
+    let _ = fs.write_file(f640, b"k=v")
+    if fs.chmod(f755, 0o755u32).err != 0 { return 1010 }
+    if fs.chmod(f640, 0o640u32).err != 0 { return 1011 }
+    let mtar = "/tmp/k8d_ut_mode.tar"
+    if !cluster.PackDirToTar("/tmp/k8d_ut_mode", mtar) { return 1012 }
+    let tfd = fs.open_ro(mtar) ?? -1i32
+    if tfd < 0 { return 1013 }
+    let tsz = fs.fsize(tfd) ?? 0u64
+    var saw_755 = false
+    var saw_640 = false
+    var hdr_b: [512]u8
+    var off = 0u64
+    while off + 512u64 <= tsz {
+        let got = fs.pread(tfd, off, hdr_b[0..512]) ?? 0usize
+        if got < 512 { break }
+        if hdr_b[0] == 0u8 { break }
+        if cluster.BytesHasSub(hdr_b[0..100], b"non_elf_exec") {
+            if cluster.BytesHasSub(hdr_b[100..108], b"0000755") { saw_755 = true }
+        }
+        if cluster.BytesHasSub(hdr_b[0..100], b"secret_conf") {
+            if cluster.BytesHasSub(hdr_b[100..108], b"0000640") { saw_640 = true }
+        }
+        var fsz_e = 0u64
+        for hi in 124usize..135 {
+            let c = hdr_b[hi]
+            if c >= 48u8 && c <= 55u8 {
+                fsz_e = (fsz_e << 3) | ((c - 48u8) as u64)
+            }
+        }
+        let blocks = (fsz_e + 511u64) / 512u64
+        off = off + 512u64 + blocks * 512u64
+    }
+    fs.close(tfd)
+    fs.unlink(mtar)
+    fs.unlink(f755)
+    fs.unlink(f640)
+    if !saw_755 || !saw_640 { return 1014 }
     return 0
 }
 

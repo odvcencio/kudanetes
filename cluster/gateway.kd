@@ -6,6 +6,7 @@ import (
     std.http
     std.json
     std.text
+    std.url
 )
 
 var g_http_req: [65536]u8
@@ -17,6 +18,8 @@ var g_srv_man_dir: [512]u8
 var g_srv_last_reconcile_ms: i64 = 0
 var g_sse_hdr: [128]u8
 var g_redir_hdr: [256]u8
+var g_gw_exec_argv_b: [31][256]u8
+var g_gw_exec_argv_l: [31]usize
 
 // InvokeActor routes a call to an actor. If the actor is suspended, it transparently
 // restores the actor's content-addressed workspace bundle onto a Ready node slot
@@ -67,6 +70,7 @@ func InvokeActor(
         let _ = storage.TblSetCell(arow, 4, node_id_b[0..node_id_n])
         node_adjust_used(t, node_id_b[0..node_id_n], 1)
         RecordWatchEvent(t, b"MODIFIED", b"Actor", actor_id, b"woke")
+        let _ = EmitClusterEvent(now_ms, b"actor.resumed", actor_id, node_id_b[0..node_id_n])
         *woke_out = true
     }
     var nb: [32]u8
@@ -111,6 +115,7 @@ func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64,
         node_adjust_used(t, node_b[0..node_n], -1)
     }
     RecordWatchEvent(t, b"MODIFIED", b"Actor", actor_id, b"suspended")
+    let _ = EmitClusterEvent(now_ms, b"actor.suspended", actor_id, digest_out[0..dn])
     return dn
 }
 
@@ -171,6 +176,7 @@ func ForkActor(
     let _ = UpsertActor(t, child_id, tmpl_b[0..tmpl_n], pool_b[0..pool_n], b"active", node_id_b[0..node_id_n], dig_b[0..dig_n], now_ms)
     node_adjust_used(t, node_id_b[0..node_id_n], 1)
     RecordWatchEvent(t, b"FORKED", b"Actor", child_id, parent_id)
+    let _ = EmitClusterEvent(now_ms, b"actor.forked", child_id, parent_id)
     let _ = c_copy(ckpt_out, dig_b[0..dig_n])
     return 0
 }
@@ -274,6 +280,7 @@ func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) 
     let rev = next_rev(t)
     let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
     node_adjust_used(t, node_id_b[0..node_id_n], 1)
+    let _ = EmitClusterEvent(now_ms, b"actor.resumed", actor_id, node_id_b[0..node_id_n])
     return true
 }
 
@@ -321,9 +328,11 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     }
     if actor_id_n == 0 {
         let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
+        let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"no ready node capacity")
         let _ = Save(cluster_dir)
         return 1
     }
+    let _ = EmitClusterEvent(now_ms, b"job.submitted", run_id_b[0..rp], pipe)
 
     var done: [64]bool
     for i in 0usize..64 {
@@ -441,6 +450,11 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     var final_status = b"ok"
     if failed { final_status = b"domain_failed" }
     let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, final_status, total_cost)
+    if failed {
+        let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], pipe)
+    } else {
+        let _ = EmitClusterEvent(now_ms, b"job.completed", run_id_b[0..rp], pipe)
+    }
     let _ = Save(cluster_dir)
 
     var w = json.JsonInit(out_json.len)
@@ -526,6 +540,7 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/jobs/approve" ||
         ps == "/api/v1/jobs/cancel" ||
         ps == "/api/v1/images/gc" ||
+        ps == "/api/v1/actors/exec" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -535,6 +550,7 @@ func is_worker_allowed_route(ps: str, method: http.Method) -> bool {
     return ps == "/healthz" ||
         ps == "/metrics" ||
         ps == "/api/v1/status" ||
+        (is_ro && ps == "/api/v1/events") ||
         ps == "/api/v1/nodes/register" ||
         ps == "/api/v1/nodes/heartbeat" ||
         ps == "/api/v1/raft/status" ||
@@ -704,19 +720,44 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
     return true
 }
 
-func srv_read_http_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw {
-    var have = 0usize
-    while have < buf.len {
-        let rr = net.read_timeout(conn, buf[have..buf.len], timeout_ms)
-        if rr.err != 0 || rr.val == 0 { return none }
-        have = have + rr.val
-        let m = http.ParseWire(buf[0..have])
-        if m.state < 0 { return none }
-        if m.state == 1 {
-            return some(http.ParseRequest(conn, buf[0..m.used], m))
-        }
+func gw_query_param(target: []u8, key: []u8) -> []u8 {
+    var qi = -1i64
+    for i in 0usize..target.len {
+        if target[i] == 63u8 { qi = i as i64; break }
     }
-    return none
+    if qi < 0 { return b"" }
+    let q = target[(qi as usize) + 1..target.len]
+    return url.QueryParam(q, key) ?? b""
+}
+
+func gw_parse_exec_argv(body: []u8, mut argv_buf: []mut [256]u8, mut argv_lens: []mut usize, mut argv_strs: []mut str) -> usize {
+    let af = json.Field(body, b"argv")
+    if af.err != 0 || af.val.start >= body.len || body[af.val.start] != 91u8 {
+        return 0
+    }
+    var pos = json.SkipWs(body, af.val.start + 1)
+    var ac = 0usize
+    while pos < af.val.end && body[pos] != 93u8 && ac < argv_strs.len && ac < argv_buf.len {
+        if body[pos] == 44u8 {
+            pos = json.SkipWs(body, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(body, pos)
+        if rv.err != 0 { break }
+        let raw = strip_quotes(body[rv.val.start..rv.val.end])
+        let n = json_unescape_copy(raw, argv_buf[ac][0..256])
+        argv_lens[ac] = n
+        argv_strs[ac] = str.from_bytes(argv_buf[ac][0..n])
+        ac = ac + 1
+        pos = json.SkipWs(body, rv.val.end)
+    }
+    return ac
+}
+
+func srv_read_http_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw {
+    let rr = http.ReceiveLimit(conn, buf, timeout_ms as i32, buf.len)
+    if rr.err != 0 { return none }
+    return some(rr.val)
 }
 
 func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
@@ -756,7 +797,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.8.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.9.0\"}")
             net.close(conn)
             continue
         }
@@ -804,6 +845,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         var req_role_n = 0usize
         let has_tok = extract_request_token(g_srv_req[0..g_srv_req.len], req.headersOff).len > 0
         let needs_auth = (req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")) ||
+            ps == "/api/v1/events" ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore"
         if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
@@ -858,6 +900,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if ps == "/api/v1/snapshot/restore" && req.method == http.Method.Post {
             if RestoreSnapshotLocal(cluster_dir, &mut t, req.body) {
                 g_raft.LastHeartbeatMs = now_ms
+                var rnb: [32]u8
+                let _ = EmitClusterEvent(now_ms, b"snapshot.restored", b"state.tbs1", fmt_u64(t.Revision, rnb[0..32]))
                 let _ = ReplicateSnapshotToPeers(cluster_dir, t.Revision)
                 var w = json.JsonInit(256)
                 json.ObjBegin(&mut w, g_http_resp[0..256])
@@ -880,7 +924,89 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let dr_q = query_param(req.target, b"dry_run")
             let dry_run = c_eq(dr_q, b"1") || c_eq(dr_q, b"true") || c_eq(j_str(req.body, b"dry_run"), b"true")
             let gn = GarbageCollectRegistry(cluster_dir, &t, dry_run, g_http_resp[0..g_http_resp.len])
+            if !dry_run {
+                let _ = EmitClusterEvent(now_ms, b"image.gc", b"registry", g_http_resp[0..gn])
+            }
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..gn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/events" && req.method == http.Method.Get {
+            var sr_b = gw_query_param(req.target, b"since")
+            if sr_b.len == 0 {
+                sr_b = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Last-Event-ID")
+            }
+            var since_id = 0u64
+            if sr_b.len > 0 {
+                let v = text.ParseInt(sr_b) ?? 0i64
+                if v > 0 { since_id = v as u64 }
+            }
+            let lim_b = gw_query_param(req.target, b"limit")
+            var limit = 0usize
+            if lim_b.len > 0 {
+                let lv = text.ParseInt(lim_b) ?? 0i64
+                if lv > 0 { limit = lv as usize }
+            }
+            let stream_q = gw_query_param(req.target, b"stream")
+            let accept_h = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Accept")
+            if c_eq(stream_q, b"1") || c_eq(stream_q, b"true") || BytesHasSub(accept_h, b"text/event-stream") {
+                let hdr_p = c_copy(g_sse_hdr[0..128], b"Cache-Control: no-cache\r\nConnection: close\r\n")
+                let sn = WriteClusterEventsSSE(since_id, limit, g_sse_body[0..g_sse_body.len])
+                let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", g_sse_hdr[0..hdr_p], g_sse_body[0..sn])
+            } else {
+                var last_id = since_id
+                let en = WriteClusterEventsJSON(since_id, limit, g_http_resp[0..g_http_resp.len], &mut last_id)
+                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..en])
+            }
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/actors/exec" && req.method == http.Method.Post {
+            let aid = j_str(req.body, b"actor_id")
+            var exec_argv_s: [31]str
+            let ac = gw_parse_exec_argv(req.body, g_gw_exec_argv_b[0..31], g_gw_exec_argv_l[0..31], exec_argv_s[0..31])
+            if aid.len == 0 || ac == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"actor_id and non-empty argv are required\"}")
+                net.close(conn)
+                continue
+            }
+            if FindRowByKey(t.Actors, aid) < 0 {
+                var w = json.JsonInit(512)
+                json.ObjBegin(&mut w, g_http_resp[0..512])
+                json.Key(&mut w, g_http_resp[0..512], b"actor_id")
+                json.StrVal(&mut w, g_http_resp[0..512], aid)
+                json.Key(&mut w, g_http_resp[0..512], b"exit_code")
+                json.I64Val(&mut w, g_http_resp[0..512], 1i64)
+                json.Key(&mut w, g_http_resp[0..512], b"stdout")
+                json.StrVal(&mut w, g_http_resp[0..512], b"")
+                json.Key(&mut w, g_http_resp[0..512], b"stderr")
+                json.StrVal(&mut w, g_http_resp[0..512], b"actor not found")
+                json.ObjEnd(&mut w, g_http_resp[0..512])
+                let _ = http.SendJSON(conn, 404, b"", g_http_resp[0..w.pos])
+                net.close(conn)
+                continue
+            }
+            let prev_exec_rev = t.Revision
+            var slen = 0usize
+            let rc = ExecInActor(cluster_dir, &mut t, aid, exec_argv_s[0..ac], 0i64, b"", g_gw_out[0..g_gw_out.len], &mut slen)
+            if t.Revision != prev_exec_rev {
+                let _ = Save(cluster_dir)
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_exec_rev, t.Revision)
+            }
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"actor_id")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], aid)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"exit_code")
+            json.I64Val(&mut w, g_http_resp[0..g_http_resp.len], rc as i64)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stdout")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_gw_out[0..slen])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stderr")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], b"")
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
             net.close(conn)
             continue
         }
@@ -937,37 +1063,6 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/api/v1/status" {
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
-        } else if ps == "/api/v1/events" && req.method == http.Method.Get {
-            var sr_b = query_param(req.target, b"since")
-            if sr_b.len == 0 {
-                sr_b = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Last-Event-ID")
-            }
-            var since_rev = 0u64
-            if sr_b.len > 0 {
-                let v = text.ParseInt(sr_b) ?? 0i64
-                if v > 0 { since_rev = v as u64 }
-            }
-            let stream_q = query_param(req.target, b"stream")
-            let accept_h = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Accept")
-            if c_eq(stream_q, b"1") || c_eq(stream_q, b"true") || BytesHasSub(accept_h, b"text/event-stream") {
-                var hdr_p = c_copy(g_sse_hdr[0..128], b"Cache-Control: no-cache\r\nConnection: close\r\n")
-                let en = WriteEventsJSON(since_rev, g_http_resp[0..65536])
-                var p = c_copy(g_sse_body[0..g_sse_body.len], b"retry: 500\nid: ")
-                var rev_out = since_rev
-                if g_watch_count > 0 {
-                    let last = (g_watch_head + 255usize) % 256usize
-                    if g_watch[last].Rev > rev_out { rev_out = g_watch[last].Rev }
-                }
-                var nb: [32]u8
-                p = p + c_copy(g_sse_body[p..g_sse_body.len], fmt_u64(rev_out, nb[0..32]))
-                p = p + c_copy(g_sse_body[p..g_sse_body.len], b"\nevent: watch\ndata: ")
-                p = p + c_copy(g_sse_body[p..g_sse_body.len], g_http_resp[0..en])
-                p = p + c_copy(g_sse_body[p..g_sse_body.len], b"\n\n")
-                let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", g_sse_hdr[0..hdr_p], g_sse_body[0..p])
-            } else {
-                let n = WriteEventsJSON(since_rev, g_http_resp[0..g_http_resp.len])
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
-            }
         } else if ps == "/api/v1/jobs/logs" && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let sid = query_param(req.target, b"step")
