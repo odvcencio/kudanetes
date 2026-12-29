@@ -1,0 +1,188 @@
+// Standalone declarative Job specification parser (kudanetes.io/v1alpha1).
+// Zero dependency on any external workflow compiler: accepts DAG steps with
+// `after` edges, `argv` / `command`, exact integer `cost_micros`, and `race` flags.
+pkg cluster
+
+import (
+    std.json
+)
+
+struct JobStep {
+    ID: [128]u8,
+    IDLen: usize,
+    Argv: [16][256]u8,
+    ArgvLens: [16]usize,
+    ArgvCount: usize,
+    CostMicros: i64,
+    InRace: bool,
+}
+
+struct JobEdge {
+    From: [128]u8,
+    FromLen: usize,
+    To: [128]u8,
+    ToLen: usize,
+}
+
+struct JobSpec {
+    Name: [128]u8,
+    NameLen: usize,
+    PlanHash: [64]u8,
+    PlanHashLen: usize,
+    Isolation: [32]u8,
+    IsolationLen: usize,
+    Allowlist: [256]u8,
+    AllowlistLen: usize,
+    BudgetMicros: i64,
+    HasRace: bool,
+    StepCount: usize,
+    Steps: [64]JobStep,
+    EdgeCount: usize,
+    Edges: [128]JobEdge,
+}
+
+var g_job: JobSpec
+var g_job_tmp: [4096]u8
+
+func JobFindStep(job: &JobSpec, id: []u8) -> i32 {
+    for i in 0usize..job.StepCount {
+        if c_eq(job.Steps[i].ID[0..job.Steps[i].IDLen], id) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func StepArgvStrs(st: &JobStep, mut out: []mut str) -> usize {
+    var n = st.ArgvCount
+    if n > out.len { n = out.len }
+    for i in 0usize..n {
+        out[i] = str.from_bytes(st.Argv[i][0..st.ArgvLens[i]])
+    }
+    return n
+}
+
+func strip_quotes(raw: []u8) -> []u8 {
+    if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+        return raw[1..raw.len - 1]
+    }
+    return raw
+}
+
+func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
+    job.NameLen = 0
+    job.PlanHashLen = 0
+    job.IsolationLen = 0
+    job.AllowlistLen = 0
+    job.BudgetMicros = 0
+    job.HasRace = false
+    job.StepCount = 0
+    job.EdgeCount = 0
+
+    let nm = j_str(raw, b"name")
+    if nm.len > 0 { job.NameLen = json_unescape_copy(nm, job.Name[0..128]) }
+    else { job.NameLen = c_copy(job.Name[0..128], b"job") }
+
+    let ph = j_str(raw, b"plan_hash")
+    if ph.len > 0 { job.PlanHashLen = c_copy(job.PlanHash[0..64], ph) }
+    else { job.PlanHashLen = sha256_hex(raw, job.PlanHash[0..64]) }
+
+    let iso = j_str(raw, b"isolation")
+    if iso.len > 0 { job.IsolationLen = json_unescape_copy(iso, job.Isolation[0..32]) }
+    else { job.IsolationLen = c_copy(job.Isolation[0..32], b"local") }
+
+    let allow = j_str(raw, b"allowlist")
+    if allow.len > 0 { job.AllowlistLen = json_unescape_copy(allow, job.Allowlist[0..256]) }
+    else { job.AllowlistLen = c_copy(job.Allowlist[0..256], b"*") }
+
+    job.BudgetMicros = j_i64(raw, b"budget_micros", 0i64)
+    let mode = j_str(raw, b"mode")
+    let default_race = c_eq(mode, b"race")
+
+    let sf = json.Field(raw, b"steps")
+    if sf.err != 0 || raw[sf.val.start] != 91u8 {
+        return false
+    }
+
+    var pos = json.SkipWs(raw, sf.val.start + 1)
+    while pos < sf.val.end && raw[pos] != 93u8 && job.StepCount < 64 {
+        if raw[pos] == 44u8 {
+            pos = json.SkipWs(raw, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(raw, pos)
+        if rv.err != 0 { break }
+        let sobj = raw[rv.val.start..rv.val.end]
+        pos = json.SkipWs(raw, rv.val.end)
+
+        let si = job.StepCount
+        let sid_raw = j_str(sobj, b"id")
+        if sid_raw.len > 0 {
+            job.Steps[si].IDLen = json_unescape_copy(sid_raw, job.Steps[si].ID[0..128])
+        } else {
+            var nb: [32]u8
+            var sp = c_copy(job.Steps[si].ID[0..128], b"step-")
+            sp = sp + c_copy(job.Steps[si].ID[sp..128], fmt_u64(si as u64, nb[0..32]))
+            job.Steps[si].IDLen = sp
+        }
+        job.Steps[si].CostMicros = j_i64(sobj, b"cost_micros", 0i64)
+        let race_raw = j_str(sobj, b"race")
+        let in_race = default_race || c_eq(race_raw, b"true")
+        job.Steps[si].InRace = in_race
+        if in_race { job.HasRace = true }
+
+        job.Steps[si].ArgvCount = 0
+        let af = json.Field(sobj, b"argv")
+        if af.err == 0 && sobj[af.val.start] == 91u8 {
+            var ap = json.SkipWs(sobj, af.val.start + 1)
+            var ac = 0usize
+            while ap < af.val.end && sobj[ap] != 93u8 && ac < 16 {
+                if sobj[ap] == 44u8 {
+                    ap = json.SkipWs(sobj, ap + 1)
+                    continue
+                }
+                let av = json.ReadValue(sobj, ap)
+                if av.err != 0 { break }
+                let item = strip_quotes(sobj[av.val.start..av.val.end])
+                job.Steps[si].ArgvLens[ac] = json_unescape_copy(item, job.Steps[si].Argv[ac][0..256])
+                ac = ac + 1
+                ap = json.SkipWs(sobj, av.val.end)
+            }
+            job.Steps[si].ArgvCount = ac
+        } else {
+            let cmd = j_str(sobj, b"command")
+            if cmd.len > 0 {
+                job.Steps[si].ArgvLens[0] = c_copy(job.Steps[si].Argv[0][0..256], b"/bin/sh")
+                job.Steps[si].ArgvLens[1] = c_copy(job.Steps[si].Argv[1][0..256], b"-c")
+                let cn = json_unescape_copy(cmd, g_job_tmp[0..4096])
+                job.Steps[si].ArgvLens[2] = c_copy(job.Steps[si].Argv[2][0..256], g_job_tmp[0..cn])
+                job.Steps[si].ArgvCount = 3
+            }
+        }
+
+        let df = json.Field(sobj, b"after")
+        if df.err == 0 && sobj[df.val.start] == 91u8 {
+            var dp = json.SkipWs(sobj, df.val.start + 1)
+            while dp < df.val.end && sobj[dp] != 93u8 && job.EdgeCount < 128 {
+                if sobj[dp] == 44u8 {
+                    dp = json.SkipWs(sobj, dp + 1)
+                    continue
+                }
+                let dv = json.ReadValue(sobj, dp)
+                if dv.err != 0 { break }
+                let dep = strip_quotes(sobj[dv.val.start..dv.val.end])
+                if dep.len > 0 {
+                    let ei = job.EdgeCount
+                    job.Edges[ei].FromLen = json_unescape_copy(dep, job.Edges[ei].From[0..128])
+                    var sid_b: [128]u8
+                    let sid_n = c_copy(sid_b[0..128], job.Steps[si].ID[0..job.Steps[si].IDLen])
+                    job.Edges[ei].ToLen = c_copy(job.Edges[ei].To[0..128], sid_b[0..sid_n])
+                    job.EdgeCount = ei + 1
+                }
+                dp = json.SkipWs(sobj, dv.val.end)
+            }
+        }
+        job.StepCount = si + 1
+    }
+    return job.StepCount > 0
+}

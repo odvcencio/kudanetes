@@ -1,0 +1,83 @@
+// Pure-Kuda unit & kernel verification suite for standalone Kudanetes (k8d).
+pkg main
+
+import (
+    kudanetes.cluster
+)
+
+func test_core_cluster() -> i32 uses /fs:rw, /net:rw, /clock:ro {
+    var out: [512]u8
+    let crc = cluster.SelfCheck(out[0..512])
+    if crc != 0 { return 100 + crc }
+
+    // RaftBallotTerm & RaftGrantVote strict leader-term descent.
+    if cluster.RaftBallotTerm(5u64, 5u64) { return 201 }
+    if cluster.RaftBallotTerm(5u64, 6u64) { return 202 }
+    if !cluster.RaftBallotTerm(5u64, 4u64) { return 203 }
+    if cluster.RaftGrantVote(5u64, 0u64, 2u64, 3u64, 1u64, 5u64, 1u64) { return 204 }
+    if !cluster.RaftGrantVote(5u64, 0u64, 2u64, 3u64, 1u64, 4u64, 1u64) { return 205 }
+
+    // URLDecodeCopy + ExtractURLHostPort + EgressForwardHTTP.
+    var dec: [128]u8
+    let dn = cluster.URLDecodeCopy(b"http%3A%2F%2F127.0.0.1%3A9090%2Fv1", dec[0..128])
+    if str.from_bytes(dec[0..dn]) != "http://127.0.0.1:9090/v1" { return 301 }
+
+    var host_b: [256]u8
+    var hlen = 0usize
+    var port = 0u16
+    var path_b: [256]u8
+    var plen = 0usize
+    if !cluster.ExtractURLHostPort(b"http://API.Example.COM:8080/v1/chat", host_b[0..256], &mut hlen, &mut port, path_b[0..256], &mut plen) {
+        return 302
+    }
+    if str.from_bytes(host_b[0..hlen]) != "api.example.com" || port != 8080u16 || str.from_bytes(path_b[0..plen]) != "/v1/chat" {
+        return 303
+    }
+
+    var t: cluster.Tables
+    if !cluster.Init(&mut t) { return 304 }
+    let _ = cluster.UpsertGateway(&mut t, b"gw-test", b"api.example.com", b"", 1000i64, 0i64)
+    var resp: [1024]u8
+    var st = 0i32
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://evil.example.org/x", 100i64, b"", resp[0..1024], &mut st)
+    if st != 403 { return 305 }
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://api.example.com/ok", 600i64, b"", resp[0..1024], &mut st)
+    if st != 200 { return 306 }
+    let _ = cluster.EgressForwardHTTP(&mut t, b"gw-test", b"GET", b"https://api.example.com/over", 600i64, b"", resp[0..1024], &mut st)
+    if st != 402 { return 307 }
+
+    // Multi-doc YAML/.k8d apply.
+    let yaml = b"---\nkind: WorkerPool\nname: yaml-pool\nisolation: oci\nwarm_target: 2\nmax_capacity: 12\n---\nkind: Gateway\nname: yaml-gw\nallowlist: \"127.0.0.1\"\nbudget_micros: 5000\n"
+    let applied = cluster.ApplyAnyManifestBytes(&mut t, yaml, 1000i64)
+    if applied != 2 { return 401 }
+    if cluster.FindRowByKey(t.WorkerPools, b"yaml-pool") < 0 { return 402 }
+    if cluster.FindRowByKey(t.Gateways, b"yaml-gw") < 0 { return 403 }
+
+    // JobSpec JSON parser.
+    let jraw = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"tjob\",\"steps\":[{\"id\":\"a\",\"argv\":[\"echo\",\"hi\"]},{\"id\":\"b\",\"command\":\"echo bye\",\"after\":[\"a\"]}]}"
+    if !cluster.ParseJobSpecJSON(jraw, &mut cluster.g_job) { return 501 }
+    if cluster.g_job.StepCount != 2 || cluster.g_job.EdgeCount != 1 { return 502 }
+
+    // Shimu SSR full page & X-Shimu-Nav: 1 partial fragment.
+    var html: [65536]u8
+    var hdr: [1024]u8
+    var hdr_len = 0usize
+    let fn_len = cluster.RenderClusterShimuPage(b"GET /ui HTTP/1.1\r\nHost: x\r\n\r\n", 18usize, "/ui", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if fn_len < 100 || !cluster.BytesHasSub(html[0..fn_len], b"<!doctype html>") { return 601 }
+    if !cluster.BytesHasSub(html[0..fn_len], b"Shimu") { return 602 }
+    let p_req = b"GET /ui/gateways HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
+    let pn_len = cluster.RenderClusterShimuPage(p_req, 27usize, "/ui/gateways", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 603 }
+    if !cluster.BytesHasSub(html[0..pn_len], b"yaml-gw") { return 604 }
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    let rc = test_core_cluster()
+    if rc != 0 {
+        eprintln("FAIL kudanetes unit test code={}", rc)
+        return rc
+    }
+    println("ALL KUDANETES UNIT TESTS PASSED")
+    return 0
+}

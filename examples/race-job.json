@@ -1,0 +1,13 @@
+{
+  "apiVersion": "kudanetes.io/v1alpha1",
+  "kind": "Job",
+  "name": "speculative-race",
+  "mode": "race",
+  "isolation": "local",
+  "allowlist": "*",
+  "budget_micros": 0,
+  "steps": [
+    {"id": "slow", "command": "sleep 4 && echo loser", "race": true},
+    {"id": "quick", "command": "echo WINNER_K8D", "race": true}
+  ]
+}

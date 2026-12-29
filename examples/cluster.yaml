@@ -1,0 +1,38 @@
+---
+kind: Gateway
+name: gw-airgap
+allowlist: ""
+secrets: ""
+budget_micros: 0
+---
+kind: WorkerPool
+name: oci-pool
+isolation: oci
+warm_target: 1
+max_capacity: 16
+status: Ready
+---
+kind: ActorTemplate
+name: oci-coder
+image: local
+gateway: gw-airgap
+pool: oci-pool
+idle_timeout_ms: 60000
+capabilities: oci,linux,kuda
+---
+kind: ActorTemplate
+name: svc-coder
+image: local
+gateway: gw-airgap
+pool: oci-pool
+idle_timeout_ms: 60000
+capabilities: http,svc
+---
+kind: Service
+name: coder-svc
+template: svc-coder
+pool: oci-pool
+min_scale: 0
+max_scale: 4
+port: 8080
+protocol: http

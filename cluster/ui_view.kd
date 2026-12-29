@@ -1,0 +1,110 @@
+// Shimu-powered SSR + partial-navigation Web UI for standalone Kudanetes (k8d).
+// Supports full HTML documents and `X-Shimu-Nav: 1` partial fragments across
+// /ui, /ui/actors, /ui/gateways, and /ui/events with strict escaping via x.web.
+pkg cluster
+
+import (
+    shimu.web.nav
+    shimu.web.style
+    x.web
+)
+
+var g_k8d_ui_css: [16384]u8
+var g_k8d_ui_json: [32768]u8
+
+func k8d_put(mut out: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos >= out.len { return out.len }
+    return pos + c_copy(out[pos..out.len], s)
+}
+
+func k8d_build_css() -> usize {
+    var n = style.Sheet(g_k8d_ui_css[0..16384], b".k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem;margin-top:1rem}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}")
+    n = web.CssToken(g_k8d_ui_css[0..16384], n, b"k8d", b"accent", b"#2354cc")
+    n = web.CssRule(g_k8d_ui_css[0..16384], n, b"k8d", b"eyebrow", b"letter-spacing", b"0.08em")
+    return n
+}
+
+func RenderClusterShimuPage(
+    req_raw: []u8,
+    headers_off: usize,
+    route_path: str,
+    t: &Tables,
+    mut out: []mut u8,
+    mut hdr_out: []mut u8,
+    mut hdr_len: &mut usize,
+) -> usize {
+    let partial = nav.Partial(req_raw, headers_off)
+    *hdr_len = nav.NavHeaders(hdr_out, 0, partial, b"")
+
+    var title = b"Kudanetes (k8d) Cluster"
+    if route_path == "/ui/actors" { title = b"Kudanetes Actors & Services" }
+    else if route_path == "/ui/gateways" { title = b"Kudanetes Gateways & Checkpoints" }
+    else if route_path == "/ui/events" { title = b"Kudanetes Watch Events" }
+
+    var n = 0usize
+    if partial {
+        n = k8d_put(out, n, b"<title>")
+        n = web.Escaped(out, n, title)
+        n = k8d_put(out, n, b"</title><main id='main' tabindex='-1'>")
+    } else {
+        let css_n = k8d_build_css()
+        n = k8d_put(out, n, b"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>")
+        n = web.Escaped(out, n, title)
+        n = k8d_put(out, n, b"</title><style>")
+        n = k8d_put(out, n, g_k8d_ui_css[0..css_n])
+        n = k8d_put(out, n, b"</style></head><body><header><a href='/ui' data-shimu-link class='brand'>Kudanetes</a><nav aria-label='Primary'>")
+        n = nav.Link(out, n, b"/ui", b"Cluster", route_path == "/ui" || route_path == "/", true)
+        n = nav.Link(out, n, b"/ui/actors", b"Actors", route_path == "/ui/actors", true)
+        n = nav.Link(out, n, b"/ui/gateways", b"Gateways", route_path == "/ui/gateways", true)
+        n = nav.Link(out, n, b"/ui/events", b"Events", route_path == "/ui/events", false)
+        n = k8d_put(out, n, b"</nav></header><main id='main' tabindex='-1'>")
+    }
+
+    if route_path == "/ui/actors" {
+        n = k8d_put(out, n, b"<div class='eyebrow'>Kudanetes (k8d)</div><h1>Actors &amp; Services</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Actors</strong><pre class='k8d-pre'>")
+        let an = WriteResourceJSON(t, "actors", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..an])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Services</strong><pre class='k8d-pre'>")
+        let sn = WriteResourceJSON(t, "services", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..sn])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Sandbox Claims</strong><pre class='k8d-pre'>")
+        let cn = WriteResourceJSON(t, "claims", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..cn])
+        n = k8d_put(out, n, b"</pre></div>")
+    } else if route_path == "/ui/gateways" {
+        n = k8d_put(out, n, b"<div class='eyebrow'>Zero-Trust Egress &amp; Budgets</div><h1>Gateways &amp; Checkpoints</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Gateways</strong><pre class='k8d-pre'>")
+        let gn = WriteResourceJSON(t, "gateways", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..gn])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Checkpoints</strong><pre class='k8d-pre'>")
+        let kn = WriteResourceJSON(t, "checkpoints", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..kn])
+        n = k8d_put(out, n, b"</pre></div>")
+    } else if route_path == "/ui/events" {
+        n = k8d_put(out, n, b"<div class='eyebrow'>256-Slot Watch Ring</div><h1>Watch Events</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><pre class='k8d-pre'>")
+        let en = WriteEventsJSON(0u64, g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..en])
+        n = k8d_put(out, n, b"</pre></div>")
+    } else {
+        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.16.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Cluster Status</strong><pre class='k8d-pre'>")
+        let sn = WriteStatusJSON(t, g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..sn])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Nodes</strong><pre class='k8d-pre'>")
+        let nn = WriteResourceJSON(t, "nodes", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..nn])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Worker Pools</strong><pre class='k8d-pre'>")
+        let pn = WriteResourceJSON(t, "pools", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..pn])
+        n = k8d_put(out, n, b"</pre></div>")
+    }
+
+    if partial {
+        n = k8d_put(out, n, b"</main>")
+    } else {
+        n = k8d_put(out, n, b"</main><footer><span>Kudanetes (k8d)</span><span>Rendered by Shimu v0.6.1 &middot; deltadb v0.6.0</span></footer></body></html>")
+    }
+    return n
+}

@@ -1,0 +1,13 @@
+{
+  "apiVersion": "kudanetes.io/v1alpha1",
+  "kind": "Job",
+  "name": "hello-dag",
+  "isolation": "local",
+  "allowlist": "*",
+  "budget_micros": 0,
+  "steps": [
+    {"id": "wave1-a", "argv": ["echo", "alpha"], "after": []},
+    {"id": "wave1-b", "argv": ["echo", "beta"], "after": []},
+    {"id": "join", "argv": ["echo", "done"], "after": ["wave1-a", "wave1-b"]}
+  ]
+}
