@@ -390,7 +390,7 @@ func run_mock_spool(spool_dir: str, resp_status: str, resp_body: str) -> i32 use
 
 // --- Main E2E suite ---
 
-func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc >= 4 && os.argv(1) == "--mock-oci" {
         return run_mock_oci(os.argv(2), os.argv(3))
