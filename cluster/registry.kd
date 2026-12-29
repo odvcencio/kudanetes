@@ -1,0 +1,886 @@
+// Built-in OCI Distribution Spec v2 container registry for Kudanetes (k8d).
+// Content-addressed blobs live under <cluster_dir>/registry/blobs/sha256/<hex>,
+// chunked uploads under <cluster_dir>/registry/uploads/<uuid>, manifest metadata
+// in DeltaDB table `registry_manifests` (14th table), and zero-hop tag pointers
+// under <cluster_dir>/registry/refs/<sha256(repo:tag)>.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.fs as stdfs
+    std.http
+    std.json
+    std.text
+)
+
+var g_reg_blob: [2097152]u8
+var g_reg_resp: [65536]u8
+var g_reg_hdr: [1024]u8
+var g_reg_p1: [512]u8
+var g_reg_p2: [512]u8
+var g_reg_p3: [512]u8
+var g_reg_rows: [256]u32
+var g_reg_repos: [64][128]u8
+var g_reg_repo_lens: [64]usize
+var g_reg_cfg: [2048]u8
+var g_reg_man: [4096]u8
+var g_reg_io: [32768]u8
+var g_reg_uuid: [64]u8
+
+func IsValidRegistryHex64(h: []u8) -> bool {
+    if h.len != 64 { return false }
+    for i in 0usize..64 {
+        let c = h[i]
+        let ok_d = c >= 48u8 && c <= 57u8
+        let ok_h = c >= 97u8 && c <= 102u8
+        if !ok_d && !ok_h { return false }
+    }
+    return true
+}
+
+func IsValidRegistryDigest(d: []u8) -> bool {
+    if d.len != 71 || !c_eq(d[0..7], b"sha256:") { return false }
+    return IsValidRegistryHex64(d[7..71])
+}
+
+func IsValidRegistryRepo(repo: []u8) -> bool {
+    if repo.len == 0 || repo.len > 128 { return false }
+    if repo[0] == 47u8 || repo[repo.len - 1] == 47u8 { return false }
+    var prev_slash = false
+    var prev_dot = false
+    for i in 0usize..repo.len {
+        let c = repo[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 46u8 || c == 95u8 || c == 47u8 || c == 45u8
+        if !ok { return false }
+        if c == 47u8 && prev_slash { return false }
+        if c == 46u8 && prev_dot { return false }
+        prev_slash = (c == 47u8)
+        prev_dot = (c == 46u8)
+    }
+    return true
+}
+
+func IsValidRegistryRef(ref_b: []u8) -> bool {
+    if ref_b.len == 0 || ref_b.len > 128 { return false }
+    if IsValidRegistryDigest(ref_b) { return true }
+    var prev_dot = false
+    for i in 0usize..ref_b.len {
+        let c = ref_b[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+        if c == 46u8 && prev_dot { return false }
+        prev_dot = (c == 46u8)
+    }
+    return true
+}
+
+func IsValidRegistryUUID(u: []u8) -> bool {
+    if u.len == 0 || u.len > 64 { return false }
+    for i in 0usize..u.len {
+        let c = u[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func reg_ref_key(repo: []u8, tag: []u8, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, repo)
+    if p < dst.len { dst[p] = 58u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], tag)
+    return p
+}
+
+func reg_blob_path(cluster_dir: str, hex64: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"registry/blobs/sha256/")
+    p = p + c_copy(dst[p..dst.len], hex64)
+    return str.from_bytes(dst[0..p])
+}
+
+func reg_blobs_dir(cluster_dir: str, mut dst: []mut u8) -> str {
+    return c_join(cluster_dir, "registry/blobs/sha256", dst)
+}
+
+func reg_uploads_dir(cluster_dir: str, mut dst: []mut u8) -> str {
+    return c_join(cluster_dir, "registry/uploads", dst)
+}
+
+func reg_upload_path(cluster_dir: str, uuid: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"registry/uploads/")
+    p = p + c_copy(dst[p..dst.len], uuid)
+    return str.from_bytes(dst[0..p])
+}
+
+func reg_ref_ptr_path(cluster_dir: str, repo: []u8, tag: []u8, mut dst: []mut u8) -> str {
+    var key: [260]u8
+    let kn = reg_ref_key(repo, tag, key[0..260])
+    var h64: [64]u8
+    let _ = sha256_hex(key[0..kn], h64[0..64])
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"registry/refs/")
+    p = p + c_copy(dst[p..dst.len], h64[0..64])
+    return str.from_bytes(dst[0..p])
+}
+
+func reg_write_ref_ptr(cluster_dir: str, repo: []u8, tag: []u8, digest: []u8) uses /fs:rw {
+    var db: [512]u8
+    let _ = fs.mkdir_all(c_join(cluster_dir, "registry/refs", db[0..512]))
+    var pb: [512]u8
+    let path = reg_ref_ptr_path(cluster_dir, repo, tag, pb[0..512])
+    let _ = fs.write_file(path, digest)
+}
+
+func reg_unlink_ref_ptr(cluster_dir: str, repo: []u8, tag: []u8) uses /fs:rw {
+    var pb: [512]u8
+    let path = reg_ref_ptr_path(cluster_dir, repo, tag, pb[0..512])
+    fs.unlink(path)
+}
+
+func reg_gen_uuid(mut out: []mut u8) -> usize uses /rand:ro {
+    var rnd: [16]u8
+    let _ = os.random(rnd[0..16])
+    let hex = b"0123456789abcdef"
+    var p = 0usize
+    for i in 0usize..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            if p < out.len { out[p] = 45u8; p = p + 1 }
+        }
+        if p + 2 <= out.len {
+            let b = rnd[i]
+            out[p] = hex[(b >> 4) as usize]
+            out[p + 1] = hex[(b & 15u8) as usize]
+            p = p + 2
+        }
+    }
+    return p
+}
+
+func reg_put_blob_bytes(cluster_dir: str, data: []u8, mut hex_out: []mut u8) -> bool uses /fs:rw {
+    if sha256_hex(data, hex_out) != 64 { return false }
+    let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
+    let dst = reg_blob_path(cluster_dir, hex_out[0..64], g_reg_p2[0..512])
+    var tmp_b: [528]u8
+    var tp = c_copy(tmp_b[0..528], dst.as_bytes())
+    tp = tp + c_copy(tmp_b[tp..528], b".tmp")
+    let tmp = str.from_bytes(tmp_b[0..tp])
+    let wrote = fs.write_file(tmp, data) ?? 0usize
+    if wrote != data.len {
+        fs.unlink(tmp)
+        return false
+    }
+    let _ = fs.rename(tmp, dst)
+    return true
+}
+
+func reg_put_blob_file(cluster_dir: str, src_path: str, mut hex_out: []mut u8, mut size_out: &mut u64) -> bool uses /fs:rw {
+    let sh = stdfs.Sha256File(src_path, hex_out)
+    if sh.err != 0 || sh.val != 64 { return false }
+    let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
+    let dst = reg_blob_path(cluster_dir, hex_out[0..64], g_reg_p2[0..512])
+    let in_fd = fs.open_ro(src_path) ?? -1i32
+    if in_fd < 0 { return false }
+    let fsz = fs.fsize(in_fd) ?? 0u64
+    *size_out = fsz
+    var tmp_b: [528]u8
+    var tp = c_copy(tmp_b[0..528], dst.as_bytes())
+    tp = tp + c_copy(tmp_b[tp..528], b".tmp")
+    let tmp = str.from_bytes(tmp_b[0..tp])
+    fs.unlink(tmp)
+    let out_fd = fs.open_rw(tmp) ?? -1i32
+    if out_fd < 0 {
+        fs.close(in_fd)
+        return false
+    }
+    let _ = fs.truncate(out_fd, 0u64)
+    var off = 0u64
+    var ok = true
+    while off < fsz {
+        var want = g_reg_io.len
+        if fsz - off < (want as u64) { want = (fsz - off) as usize }
+        let got = fs.pread(in_fd, off, g_reg_io[0..want]) ?? 0usize
+        if got == 0 { ok = false; break }
+        let wr = fs.pwrite(out_fd, off, g_reg_io[0..got]) ?? 0usize
+        if wr != got { ok = false; break }
+        off = off + (got as u64)
+    }
+    fs.close(in_fd)
+    fs.close(out_fd)
+    if !ok {
+        fs.unlink(tmp)
+        return false
+    }
+    let _ = fs.rename(tmp, dst)
+    return true
+}
+
+func reg_send_raw_head(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, content_len: u64) -> bool uses /net:rw {
+    var head: [1536]u8
+    var n = http.Head(head[0..1536], status, extra_hdrs)
+    if mime.len > 0 {
+        n = n + c_copy(head[n..1536], b"Content-Type: ")
+        n = n + c_copy(head[n..1536], mime)
+        n = n + c_copy(head[n..1536], b"\r\n")
+    }
+    var nb: [32]u8
+    n = n + c_copy(head[n..1536], b"Content-Length: ")
+    n = n + c_copy(head[n..1536], fmt_u64(content_len, nb[0..32]))
+    n = n + c_copy(head[n..1536], b"\r\nConnection: close\r\n\r\n")
+    let wr = net.write_timeout(conn, head[0..n], 5000u32)
+    return wr.err == 0 && wr.val == n
+}
+
+func reg_send_error(conn: i32, status: usize, code: []u8, msg: []u8) uses /net:rw {
+    var w = json.JsonInit(512)
+    json.ObjBegin(&mut w, g_reg_resp[0..512])
+    json.Key(&mut w, g_reg_resp[0..512], b"errors")
+    json.ArrBegin(&mut w, g_reg_resp[0..512])
+    json.ObjBegin(&mut w, g_reg_resp[0..512])
+    json.Key(&mut w, g_reg_resp[0..512], b"code")
+    json.StrVal(&mut w, g_reg_resp[0..512], code)
+    json.Key(&mut w, g_reg_resp[0..512], b"message")
+    json.StrVal(&mut w, g_reg_resp[0..512], msg)
+    json.ObjEnd(&mut w, g_reg_resp[0..512])
+    json.ArrEnd(&mut w, g_reg_resp[0..512])
+    json.ObjEnd(&mut w, g_reg_resp[0..512])
+    let _ = http.SendJSON(conn, status, b"Docker-Distribution-Api-Version: registry/2.0\r\n", g_reg_resp[0..w.pos])
+}
+
+func reg_append_file(path: str, data: []u8, mut new_size_out: &mut u64) -> bool uses /fs:rw {
+    let fd = fs.open_append(path) ?? -1i32
+    if fd < 0 { return false }
+    let cur = fs.fsize(fd) ?? 0u64
+    var pos = 0usize
+    while pos < data.len {
+        let wr = fs.pwrite(fd, cur + (pos as u64), data[pos..data.len]) ?? 0usize
+        if wr == 0 {
+            fs.close(fd)
+            return false
+        }
+        pos = pos + wr
+    }
+    *new_size_out = cur + (data.len as u64)
+    fs.close(fd)
+    return true
+}
+
+func reg_repo_seen(repo: []u8, count: usize) -> bool {
+    for i in 0usize..count {
+        if c_eq(g_reg_repos[i][0..g_reg_repo_lens[i]], repo) {
+            return true
+        }
+    }
+    return false
+}
+
+func WriteRegistryCatalogJSON(t: &Tables, mut dst: []mut u8) -> usize {
+    var rcnt = 0usize
+    let n = storage.TblScan(t.RegistryManifests, g_reg_rows[0..256])
+    for i in 0usize..n {
+        let row = g_reg_rows[i] as i32
+        var rb: [128]u8
+        let rn = storage.TblGetCell(row, 1, rb[0..128])
+        if rn > 0 && !reg_repo_seen(rb[0..rn], rcnt) && rcnt < 64 {
+            g_reg_repo_lens[rcnt] = c_copy(g_reg_repos[rcnt][0..128], rb[0..rn])
+            rcnt = rcnt + 1
+        }
+    }
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"repositories")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..rcnt {
+        json.StrVal(&mut w, dst, g_reg_repos[i][0..g_reg_repo_lens[i]])
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func WriteRegistryTagsJSON(t: &Tables, repo: []u8, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"name")
+    json.StrVal(&mut w, dst, repo)
+    json.Key(&mut w, dst, b"tags")
+    json.ArrBegin(&mut w, dst)
+    let cnt = storage.TblSelectEq(t.RegistryManifests, 1, repo, g_reg_rows[0..256])
+    for i in 0u32..cnt {
+        let row = g_reg_rows[i as usize] as i32
+        var tb: [128]u8
+        let tn = storage.TblGetCell(row, 2, tb[0..128])
+        if tn > 0 { json.StrVal(&mut w, dst, tb[0..tn]) }
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// ParseRegistryPath splits /v2/<repo>/(tags/list | blobs/uploads[/<uuid>] | blobs/<digest> | manifests/<ref>).
+func reg_find_sub(s: []u8, needle: []u8) -> i64 {
+    if needle.len == 0 || s.len < needle.len { return -1i64 }
+    let lim = s.len - needle.len + 1
+    for i in 0usize..lim {
+        if c_eq(s[i..i + needle.len], needle) { return i as i64 }
+    }
+    return -1i64
+}
+
+func HandleRegistryHTTP(
+    cluster_dir: str,
+    t: &mut Tables,
+    conn: i32,
+    req: &http.Request,
+    raw_req: []u8,
+    now_ms: i64,
+) -> bool uses /fs:rw, /net:rw, /rand:ro, /clock:ro {
+    let ps = str.from_bytes(http.StripQuery(req.target))
+    if ps != "/v2" && !str.starts_with(ps, "/v2/") {
+        return false
+    }
+
+    let is_ro = req.method == http.Method.Get || req.method == http.Method.Head
+    if g_raft.TokenLen > 0 {
+        let now_unix = now_ms / 1000i64
+        var role_b: [32]u8
+        var role_n = 0usize
+        if !verify_request_token_role(raw_req, req.headersOff, now_unix, role_b[0..32], &mut role_n) {
+            reg_send_error(conn, 401, b"UNAUTHORIZED", b"authentication required")
+            return true
+        }
+        if !is_ro && !c_eq(role_b[0..role_n], b"admin") {
+            reg_send_error(conn, 403, b"DENIED", b"admin token required for registry writes")
+            return true
+        }
+    }
+
+    let api_hdr = b"Docker-Distribution-Api-Version: registry/2.0\r\n"
+
+    // GET /v2 or /v2/ (and HEAD)
+    if (ps == "/v2" || ps == "/v2/") && is_ro {
+        if req.method == http.Method.Head {
+            let _ = reg_send_raw_head(conn, 200, b"application/json; charset=utf-8", api_hdr, 2u64)
+        } else {
+            let _ = http.SendJSON(conn, 200, api_hdr, b"{}")
+        }
+        return true
+    }
+
+    // GET /v2/_catalog
+    if ps == "/v2/_catalog" && req.method == http.Method.Get {
+        let cn = WriteRegistryCatalogJSON(t, g_reg_resp[0..g_reg_resp.len])
+        let _ = http.SendJSON(conn, 200, api_hdr, g_reg_resp[0..cn])
+        return true
+    }
+
+    if ps.len <= 4 {
+        reg_send_error(conn, 404, b"NAME_UNKNOWN", b"repository not found")
+        return true
+    }
+    let tail = str.slice(ps, 4, ps.len).as_bytes()
+
+    // /v2/<repo>/tags/list
+    if tail.len > 10 && c_eq(tail[tail.len - 10..tail.len], b"/tags/list") && req.method == http.Method.Get {
+        let repo = tail[0..tail.len - 10]
+        if !IsValidRegistryRepo(repo) {
+            reg_send_error(conn, 400, b"NAME_INVALID", b"invalid repository name")
+            return true
+        }
+        let tn = WriteRegistryTagsJSON(t, repo, g_reg_resp[0..g_reg_resp.len])
+        let _ = http.SendJSON(conn, 200, api_hdr, g_reg_resp[0..tn])
+        return true
+    }
+
+    // /v2/<repo>/blobs/uploads[/<uuid>]
+    let up_idx = reg_find_sub(tail, b"/blobs/uploads")
+    if up_idx > 0 {
+        let repo = tail[0..up_idx as usize]
+        if !IsValidRegistryRepo(repo) {
+            reg_send_error(conn, 400, b"NAME_INVALID", b"invalid repository name")
+            return true
+        }
+        let after = tail[(up_idx as usize) + 14..tail.len]
+
+        // Start upload or monolithic POST
+        if (after.len == 0 || (after.len == 1 && after[0] == 47u8)) && req.method == http.Method.Post {
+            let dig_raw = query_param(req.target, b"digest")
+            var dig_dec: [128]u8
+            let dig_n = URLDecodeCopy(dig_raw, dig_dec[0..128])
+            let dig = dig_dec[0..dig_n]
+            if dig.len > 0 {
+                if !IsValidRegistryDigest(dig) {
+                    reg_send_error(conn, 400, b"DIGEST_INVALID", b"invalid digest format")
+                    return true
+                }
+                var got_hex: [64]u8
+                let _ = sha256_hex(req.body, got_hex[0..64])
+                if !c_eq(got_hex[0..64], dig[7..71]) {
+                    reg_send_error(conn, 400, b"DIGEST_INVALID", b"provided digest did not match body")
+                    return true
+                }
+                if !reg_put_blob_bytes(cluster_dir, req.body, got_hex[0..64]) {
+                    reg_send_error(conn, 500, b"UNKNOWN", b"failed to store blob")
+                    return true
+                }
+                var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nLocation: /v2/")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], repo)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"/blobs/")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+                let _ = http.SendBytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+                return true
+            }
+            // Start chunked upload session
+            let _ = fs.mkdir_all(reg_uploads_dir(cluster_dir, g_reg_p1[0..512]))
+            let un = reg_gen_uuid(g_reg_uuid[0..64])
+            let uuid = g_reg_uuid[0..un]
+            let upath = reg_upload_path(cluster_dir, uuid, g_reg_p2[0..512])
+            let _ = fs.write_file(upath, req.body)
+            var range_end = 0u64
+            if req.body.len > 0 { range_end = (req.body.len - 1) as u64 }
+            var nb: [32]u8
+            var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"Location: /v2/")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], repo)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"/blobs/uploads/")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], uuid)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nDocker-Upload-UUID: ")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], uuid)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nRange: 0-")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], fmt_u64(range_end, nb[0..32]))
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+            let _ = http.SendBytes(conn, 202, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+            return true
+        }
+
+        // PATCH / PUT /v2/<repo>/blobs/uploads/<uuid>
+        if after.len > 1 && after[0] == 47u8 {
+            let uuid = after[1..after.len]
+            if !IsValidRegistryUUID(uuid) {
+                reg_send_error(conn, 400, b"BLOB_UPLOAD_INVALID", b"invalid upload uuid")
+                return true
+            }
+            let upath = reg_upload_path(cluster_dir, uuid, g_reg_p2[0..512])
+            if !fs.exists(upath) {
+                reg_send_error(conn, 404, b"BLOB_UPLOAD_UNKNOWN", b"upload session not found")
+                return true
+            }
+            if req.method == http.Method.Patch {
+                var new_sz = 0u64
+                if !reg_append_file(upath, req.body, &mut new_sz) {
+                    reg_send_error(conn, 500, b"UNKNOWN", b"failed to append upload chunk")
+                    return true
+                }
+                var range_end = 0u64
+                if new_sz > 0 { range_end = new_sz - 1u64 }
+                var nb: [32]u8
+                var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"Location: /v2/")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], repo)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"/blobs/uploads/")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], uuid)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nDocker-Upload-UUID: ")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], uuid)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nRange: 0-")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], fmt_u64(range_end, nb[0..32]))
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+                let _ = http.SendBytes(conn, 202, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+                return true
+            }
+            if req.method == http.Method.Put {
+                let dig_raw = query_param(req.target, b"digest")
+                var dig_dec: [128]u8
+                let dig_n = URLDecodeCopy(dig_raw, dig_dec[0..128])
+                let dig = dig_dec[0..dig_n]
+                if !IsValidRegistryDigest(dig) {
+                    fs.unlink(upath)
+                    reg_send_error(conn, 400, b"DIGEST_INVALID", b"missing or invalid digest")
+                    return true
+                }
+                if req.body.len > 0 {
+                    var new_sz = 0u64
+                    if !reg_append_file(upath, req.body, &mut new_sz) {
+                        fs.unlink(upath)
+                        reg_send_error(conn, 500, b"UNKNOWN", b"failed to append final upload bytes")
+                        return true
+                    }
+                }
+                var got_hex: [64]u8
+                let sh = stdfs.Sha256File(upath, got_hex[0..64])
+                if sh.err != 0 || sh.val != 64 || !c_eq(got_hex[0..64], dig[7..71]) {
+                    fs.unlink(upath)
+                    reg_send_error(conn, 400, b"DIGEST_INVALID", b"uploaded blob digest mismatch")
+                    return true
+                }
+                let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
+                let bpath = reg_blob_path(cluster_dir, got_hex[0..64], g_reg_p3[0..512])
+                let _ = fs.rename(upath, bpath)
+                var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nLocation: /v2/")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], repo)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"/blobs/")
+                hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
+                hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+                let _ = http.SendBytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+                return true
+            }
+        }
+    }
+
+    // /v2/<repo>/blobs/<digest>
+    let bl_idx = reg_find_sub(tail, b"/blobs/")
+    if bl_idx > 0 {
+        let repo = tail[0..bl_idx as usize]
+        let dig = tail[(bl_idx as usize) + 7..tail.len]
+        if !IsValidRegistryRepo(repo) || !IsValidRegistryDigest(dig) {
+            reg_send_error(conn, 400, b"DIGEST_INVALID", b"invalid repo or digest")
+            return true
+        }
+        let bpath = reg_blob_path(cluster_dir, dig[7..71], g_reg_p2[0..512])
+        if !fs.exists(bpath) {
+            reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found")
+            return true
+        }
+        if req.method == http.Method.Delete {
+            fs.unlink(bpath)
+            let _ = http.SendBytes(conn, 202, b"application/octet-stream", api_hdr, b"")
+            return true
+        }
+        var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+        hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+        hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
+        hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+        if req.method == http.Method.Head {
+            let fd = fs.open_ro(bpath) ?? -1i32
+            if fd < 0 {
+                reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found")
+                return true
+            }
+            let sz = fs.fsize(fd) ?? 0u64
+            fs.close(fd)
+            let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sz)
+            return true
+        }
+        if req.method == http.Method.Get {
+            let blen = read_file_bytes(bpath, g_reg_blob[0..g_reg_blob.len])
+            if blen < 0 {
+                reg_send_error(conn, 500, b"UNKNOWN", b"blob read failed")
+                return true
+            }
+            let _ = http.SendBytes(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], g_reg_blob[0..blen as usize])
+            return true
+        }
+    }
+
+    // /v2/<repo>/manifests/<ref>
+    let mf_idx = reg_find_sub(tail, b"/manifests/")
+    if mf_idx > 0 {
+        let repo = tail[0..mf_idx as usize]
+        let ref_b = tail[(mf_idx as usize) + 11..tail.len]
+        if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(ref_b) {
+            reg_send_error(conn, 400, b"MANIFEST_INVALID", b"invalid repo or manifest ref")
+            return true
+        }
+        if req.method == http.Method.Put {
+            var hex64: [64]u8
+            if !reg_put_blob_bytes(cluster_dir, req.body, hex64[0..64]) {
+                reg_send_error(conn, 500, b"UNKNOWN", b"failed to store manifest")
+                return true
+            }
+            var dig_b: [71]u8
+            let _ = c_copy(dig_b[0..7], b"sha256:")
+            let _ = c_copy(dig_b[7..71], hex64[0..64])
+            var ct = http.Header(raw_req, req.headersOff, b"Content-Type")
+            if ct.len == 0 { ct = b"application/vnd.oci.image.manifest.v1+json" }
+            var rk: [260]u8
+            let rkn = reg_ref_key(repo, ref_b, rk[0..260])
+            let _ = UpsertRegistryManifest(t, rk[0..rkn], repo, ref_b, dig_b[0..71], ct, req.body.len as i64, now_ms)
+            if !IsValidRegistryDigest(ref_b) {
+                reg_write_ref_ptr(cluster_dir, repo, ref_b, dig_b[0..71])
+            }
+            var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nLocation: /v2/")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], repo)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"/manifests/")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+            let _ = http.SendBytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+            return true
+        }
+        if req.method == http.Method.Delete {
+            var rk: [260]u8
+            let rkn = reg_ref_key(repo, ref_b, rk[0..260])
+            if !DeleteRegistryManifest(t, rk[0..rkn]) {
+                reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest not found")
+                return true
+            }
+            reg_unlink_ref_ptr(cluster_dir, repo, ref_b)
+            let _ = http.SendBytes(conn, 202, b"application/octet-stream", api_hdr, b"")
+            return true
+        }
+        if is_ro {
+            var dig_b: [72]u8
+            var dig_n = 0usize
+            var ct_b: [128]u8
+            var ct_n = c_copy(ct_b[0..128], b"application/vnd.oci.image.manifest.v1+json")
+            if IsValidRegistryDigest(ref_b) {
+                dig_n = c_copy(dig_b[0..72], ref_b)
+            } else {
+                var rk: [260]u8
+                let rkn = reg_ref_key(repo, ref_b, rk[0..260])
+                let row = FindRowByKey(t.RegistryManifests, rk[0..rkn])
+                if row >= 0 {
+                    dig_n = storage.TblGetCell(row, 3, dig_b[0..72])
+                    let mn = storage.TblGetCell(row, 4, ct_b[0..128])
+                    if mn > 0 { ct_n = mn }
+                }
+            }
+            if dig_n != 71 || !IsValidRegistryDigest(dig_b[0..71]) {
+                reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest not found")
+                return true
+            }
+            let bpath = reg_blob_path(cluster_dir, dig_b[7..71], g_reg_p2[0..512])
+            if !fs.exists(bpath) {
+                reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing")
+                return true
+            }
+            var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"Docker-Content-Digest: ")
+            hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
+            hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
+            if req.method == http.Method.Head {
+                let fd = fs.open_ro(bpath) ?? -1i32
+                if fd < 0 {
+                    reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing")
+                    return true
+                }
+                let sz = fs.fsize(fd) ?? 0u64
+                fs.close(fd)
+                let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sz)
+                return true
+            }
+            let blen = read_file_bytes(bpath, g_reg_blob[0..g_reg_blob.len])
+            if blen < 0 {
+                reg_send_error(conn, 500, b"UNKNOWN", b"manifest read failed")
+                return true
+            }
+            let _ = http.SendBytes(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], g_reg_blob[0..blen as usize])
+            return true
+        }
+    }
+
+    reg_send_error(conn, 404, b"UNSUPPORTED", b"unsupported registry route")
+    return true
+}
+
+func reg_build_config_and_manifest(
+    layer_hex: []u8,
+    layer_size: u64,
+    mut cfg_hex_out: []mut u8,
+    mut cfg_len_out: &mut usize,
+    mut man_len_out: &mut usize,
+) -> bool {
+    var arch = b"amd64"
+    if os.arm64() { arch = b"arm64" }
+    var cw = json.JsonInit(g_reg_cfg.len)
+    json.ObjBegin(&mut cw, g_reg_cfg[0..g_reg_cfg.len])
+    json.Key(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"architecture")
+    json.StrVal(&mut cw, g_reg_cfg[0..g_reg_cfg.len], arch)
+    json.Key(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"os")
+    json.StrVal(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"linux")
+    json.Key(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"rootfs")
+    json.ObjBegin(&mut cw, g_reg_cfg[0..g_reg_cfg.len])
+    json.Key(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"type")
+    json.StrVal(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"layers")
+    json.Key(&mut cw, g_reg_cfg[0..g_reg_cfg.len], b"diff_ids")
+    json.ArrBegin(&mut cw, g_reg_cfg[0..g_reg_cfg.len])
+    var ldig: [71]u8
+    let _ = c_copy(ldig[0..7], b"sha256:")
+    let _ = c_copy(ldig[7..71], layer_hex[0..64])
+    json.StrVal(&mut cw, g_reg_cfg[0..g_reg_cfg.len], ldig[0..71])
+    json.ArrEnd(&mut cw, g_reg_cfg[0..g_reg_cfg.len])
+    json.ObjEnd(&mut cw, g_reg_cfg[0..g_reg_cfg.len])
+    json.ObjEnd(&mut cw, g_reg_cfg[0..g_reg_cfg.len])
+    if cw.overflow { return false }
+    *cfg_len_out = cw.pos
+
+    if sha256_hex(g_reg_cfg[0..cw.pos], cfg_hex_out) != 64 { return false }
+    var cdig: [71]u8
+    let _ = c_copy(cdig[0..7], b"sha256:")
+    let _ = c_copy(cdig[7..71], cfg_hex_out[0..64])
+
+    var mw = json.JsonInit(g_reg_man.len)
+    json.ObjBegin(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"schemaVersion")
+    json.I64Val(&mut mw, g_reg_man[0..g_reg_man.len], 2i64)
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"mediaType")
+    json.StrVal(&mut mw, g_reg_man[0..g_reg_man.len], b"application/vnd.oci.image.manifest.v1+json")
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"config")
+    json.ObjBegin(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"mediaType")
+    json.StrVal(&mut mw, g_reg_man[0..g_reg_man.len], b"application/vnd.oci.image.config.v1+json")
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"digest")
+    json.StrVal(&mut mw, g_reg_man[0..g_reg_man.len], cdig[0..71])
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"size")
+    json.U64Val(&mut mw, g_reg_man[0..g_reg_man.len], cw.pos as u64)
+    json.ObjEnd(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"layers")
+    json.ArrBegin(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.ObjBegin(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"mediaType")
+    json.StrVal(&mut mw, g_reg_man[0..g_reg_man.len], b"application/vnd.oci.image.layer.v1.tar")
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"digest")
+    json.StrVal(&mut mw, g_reg_man[0..g_reg_man.len], ldig[0..71])
+    json.Key(&mut mw, g_reg_man[0..g_reg_man.len], b"size")
+    json.U64Val(&mut mw, g_reg_man[0..g_reg_man.len], layer_size)
+    json.ObjEnd(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.ArrEnd(&mut mw, g_reg_man[0..g_reg_man.len])
+    json.ObjEnd(&mut mw, g_reg_man[0..g_reg_man.len])
+    if mw.overflow { return false }
+    *man_len_out = mw.pos
+    return true
+}
+
+// PushTarToLocalRegistry writes a tar layer, minimal OCI config, and manifest directly
+// into <cluster_dir>/registry/ and DeltaDB `registry_manifests`.
+func PushTarToLocalRegistry(
+    cluster_dir: str,
+    t: &mut Tables,
+    repo: []u8,
+    tag: []u8,
+    tar_path: str,
+    now_ms: i64,
+    mut dig_out: []mut u8,
+) -> bool uses /fs:rw {
+    if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
+    var layer_hex: [64]u8
+    var layer_sz = 0u64
+    if !reg_put_blob_file(cluster_dir, tar_path, layer_hex[0..64], &mut layer_sz) { return false }
+    var cfg_hex: [64]u8
+    var cfg_len = 0usize
+    var man_len = 0usize
+    if !reg_build_config_and_manifest(layer_hex[0..64], layer_sz, cfg_hex[0..64], &mut cfg_len, &mut man_len) { return false }
+    if !reg_put_blob_bytes(cluster_dir, g_reg_cfg[0..cfg_len], cfg_hex[0..64]) { return false }
+    var man_hex: [64]u8
+    if !reg_put_blob_bytes(cluster_dir, g_reg_man[0..man_len], man_hex[0..64]) { return false }
+    var dig_b: [71]u8
+    let _ = c_copy(dig_b[0..7], b"sha256:")
+    let _ = c_copy(dig_b[7..71], man_hex[0..64])
+    var rk: [260]u8
+    let rkn = reg_ref_key(repo, tag, rk[0..260])
+    if UpsertRegistryManifest(t, rk[0..rkn], repo, tag, dig_b[0..71], b"application/vnd.oci.image.manifest.v1+json", man_len as i64, now_ms) < 0 {
+        return false
+    }
+    reg_write_ref_ptr(cluster_dir, repo, tag, dig_b[0..71])
+    let _ = c_copy(dig_out, dig_b[0..71])
+    return true
+}
+
+// PushTarToRemoteRegistry uploads a tar image to a remote k8d /v2/ registry over HTTP.
+func PushTarToRemoteRegistry(
+    server_addr: str,
+    token: []u8,
+    repo: []u8,
+    tag: []u8,
+    tar_path: str,
+    mut dig_out: []mut u8,
+) -> bool uses /fs:ro, /net:rw, /clock:ro {
+    if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
+    let tlen = read_file_bytes(tar_path, g_reg_blob[0..g_reg_blob.len])
+    if tlen < 0 { return false }
+    let layer_bytes = g_reg_blob[0..tlen as usize]
+    var layer_hex: [64]u8
+    if sha256_hex(layer_bytes, layer_hex[0..64]) != 64 { return false }
+    var cfg_hex: [64]u8
+    var cfg_len = 0usize
+    var man_len = 0usize
+    if !reg_build_config_and_manifest(layer_hex[0..64], tlen as u64, cfg_hex[0..64], &mut cfg_len, &mut man_len) { return false }
+
+    var path_b: [384]u8
+    var st = 0i32
+
+    // Upload layer blob (monolithic POST ?digest=...)
+    var pp = c_copy(path_b[0..384], b"/v2/")
+    pp = pp + c_copy(path_b[pp..384], repo)
+    pp = pp + c_copy(path_b[pp..384], b"/blobs/uploads/?digest=sha256:")
+    pp = pp + c_copy(path_b[pp..384], layer_hex[0..64])
+    let _ = HttpCall(server_addr, b"POST", path_b[0..pp], token, b"application/octet-stream", layer_bytes, g_reg_resp[0..4096], &mut st)
+    if st != 201 { return false }
+
+    // Upload config blob
+    pp = c_copy(path_b[0..384], b"/v2/")
+    pp = pp + c_copy(path_b[pp..384], repo)
+    pp = pp + c_copy(path_b[pp..384], b"/blobs/uploads/?digest=sha256:")
+    pp = pp + c_copy(path_b[pp..384], cfg_hex[0..64])
+    let _ = HttpCall(server_addr, b"POST", path_b[0..pp], token, b"application/octet-stream", g_reg_cfg[0..cfg_len], g_reg_resp[0..4096], &mut st)
+    if st != 201 { return false }
+
+    // PUT manifest
+    pp = c_copy(path_b[0..384], b"/v2/")
+    pp = pp + c_copy(path_b[pp..384], repo)
+    pp = pp + c_copy(path_b[pp..384], b"/manifests/")
+    pp = pp + c_copy(path_b[pp..384], tag)
+    let _ = HttpCall(server_addr, b"PUT", path_b[0..pp], token, b"application/vnd.oci.image.manifest.v1+json", g_reg_man[0..man_len], g_reg_resp[0..4096], &mut st)
+    if st != 201 { return false }
+
+    var man_hex: [64]u8
+    let _ = sha256_hex(g_reg_man[0..man_len], man_hex[0..64])
+    let _ = c_copy(dig_out[0..7], b"sha256:")
+    let _ = c_copy(dig_out[7..71], man_hex[0..64])
+    return true
+}
+
+func DeleteLocalRegistryImage(cluster_dir: str, t: &mut Tables, repo: []u8, tag: []u8) -> bool uses /fs:rw {
+    if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
+    var rk: [260]u8
+    let rkn = reg_ref_key(repo, tag, rk[0..260])
+    if !DeleteRegistryManifest(t, rk[0..rkn]) { return false }
+    reg_unlink_ref_ptr(cluster_dir, repo, tag)
+    return true
+}
+
+func ParseImageRepoTag(raw: []u8, mut repo_out: []mut u8, mut repo_len: &mut usize, mut tag_out: []mut u8, mut tag_len: &mut usize) -> bool {
+    *repo_len = 0
+    *tag_len = 0
+    if raw.len == 0 { return false }
+    var s = raw
+    if s.len > 8 && c_eq(s[0..8], b"local://") { s = s[8..s.len] }
+    else if s.len > 11 && c_eq(s[0..11], b"registry://") { s = s[11..s.len] }
+    var colon = -1i64
+    var last_slash = -1i64
+    for i in 0usize..s.len {
+        if s[i] == 47u8 { last_slash = i as i64 }
+        if s[i] == 58u8 { colon = i as i64 }
+    }
+    var repo = s
+    var tag = b"latest"
+    if colon > last_slash && colon > 0 {
+        repo = s[0..colon as usize]
+        tag = s[(colon as usize) + 1..s.len]
+    }
+    if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
+    *repo_len = c_copy(repo_out, repo)
+    *tag_len = c_copy(tag_out, tag)
+    return true
+}

@@ -98,6 +98,7 @@ func StartLocalAsync(
 
     var ws_b: [512]u8
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
+    let _ = StartActorEgressSocket(cluster_dir, actor_id)
 
     if isolation == "gvisor" {
         let runsc_bin = find_runsc_bin()
@@ -270,7 +271,8 @@ func PollLocalAsync(
     return true
 }
 
-func KillLocalAsync(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec {
+func KillLocalAsync(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec, /net:rw {
+    StopActorEgressSocket(actor_id)
     let base = actor_base_dir(cluster_dir, actor_id, g_par_p6[0..512])
     let pid_path = par_path(base, ".job.pid", g_par_p3[0..512])
     let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])

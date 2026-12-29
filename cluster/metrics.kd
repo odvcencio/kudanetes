@@ -24,7 +24,7 @@ func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
 
 func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     var p = 0usize
-    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.5.0\",backend=\"deltadb-v0.6.0\"} 1\n")
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.6.0\",backend=\"deltadb-v0.6.0\"} 1\n")
 
     p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
     p = met_u64(dst, p, t.Revision)
@@ -148,6 +148,8 @@ func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     p = met_u64(dst, p, storage.TblRowCount(t.Artifacts) as u64)
     p = met_put(dst, p, b"\n# TYPE kudanetes_webhooks_total gauge\nkudanetes_webhooks_total ")
     p = met_u64(dst, p, storage.TblRowCount(t.Webhooks) as u64)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_registry_images_total gauge\nkudanetes_registry_images_total ")
+    p = met_u64(dst, p, storage.TblRowCount(t.RegistryManifests) as u64)
     p = met_put(dst, p, b"\n")
     return p
 }

@@ -54,6 +54,7 @@ struct Tables {
     CronJobs: i32,
     Artifacts: i32,
     Webhooks: i32,
+    RegistryManifests: i32,
     Revision: u64,
     Ready: bool,
 }
@@ -127,10 +128,11 @@ func EnsureSchema(t: &mut Tables) -> bool {
     t.CronJobs = storage.TblCreate(b"cron_jobs", true)
     t.Artifacts = storage.TblCreate(b"artifacts", true)
     t.Webhooks = storage.TblCreate(b"webhooks", true)
+    t.RegistryManifests = storage.TblCreate(b"registry_manifests", true)
     if t.Nodes < 0 || t.WorkerPools < 0 || t.Templates < 0 || t.Gateways < 0 ||
         t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 ||
         t.Services < 0 || t.JobSteps < 0 || t.CronJobs < 0 || t.Artifacts < 0 ||
-        t.Webhooks < 0 {
+        t.Webhooks < 0 || t.RegistryManifests < 0 {
         return false
     }
 
@@ -258,7 +260,17 @@ func EnsureSchema(t: &mut Tables) -> bool {
     if !add_col(t.Webhooks, b"triggers_count", 1, false) { return false }
     if !add_col(t.Webhooks, b"revision", 1, false) { return false }
 
-    // Secondary hash indexes (10 <= TBL_IDX_MAX).
+    // 14. registry_manifests (built-in OCI Distribution Spec v2 registry)
+    if !add_col(t.RegistryManifests, b"ref_key", 2, true) { return false }
+    if !add_col(t.RegistryManifests, b"repo", 2, false) { return false }
+    if !add_col(t.RegistryManifests, b"tag", 2, false) { return false }
+    if !add_col(t.RegistryManifests, b"digest", 2, false) { return false }
+    if !add_col(t.RegistryManifests, b"media_type", 2, false) { return false }
+    if !add_col(t.RegistryManifests, b"size_bytes", 1, false) { return false }
+    if !add_col(t.RegistryManifests, b"updated_ms", 1, false) { return false }
+    if !add_col(t.RegistryManifests, b"revision", 1, false) { return false }
+
+    // Secondary hash indexes (11 <= TBL_IDX_MAX).
     let _ = storage.TblCreateIndex(b"idx_actors_state", t.Actors, 3, true)
     let _ = storage.TblCreateIndex(b"idx_actors_pool", t.Actors, 2, true)
     let _ = storage.TblCreateIndex(b"idx_actors_node", t.Actors, 4, true)
@@ -269,6 +281,7 @@ func EnsureSchema(t: &mut Tables) -> bool {
     let _ = storage.TblCreateIndex(b"idx_steps_run", t.JobSteps, 1, true)
     let _ = storage.TblCreateIndex(b"idx_steps_status", t.JobSteps, 3, true)
     let _ = storage.TblCreateIndex(b"idx_artifacts_run", t.Artifacts, 1, true)
+    let _ = storage.TblCreateIndex(b"idx_reg_repo", t.RegistryManifests, 1, true)
 
     t.Ready = true
     return true
@@ -327,6 +340,7 @@ func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
                     rev = max_rev_in_table(t.CronJobs, 8, rev)
                     rev = max_rev_in_table(t.Artifacts, 6, rev)
                     rev = max_rev_in_table(t.Webhooks, 5, rev)
+                    rev = max_rev_in_table(t.RegistryManifests, 7, rev)
                     t.Revision = rev
                     return true
                 }
@@ -684,6 +698,43 @@ func UpsertWebhook(
     return row
 }
 
+func UpsertRegistryManifest(
+    t: &mut Tables,
+    ref_key: []u8,
+    repo: []u8,
+    tag: []u8,
+    digest: []u8,
+    media_type: []u8,
+    size_bytes: i64,
+    updated_ms: i64,
+) -> i32 {
+    if !t.Ready { return -1 }
+    let row = upsert_row(t.RegistryManifests, ref_key)
+    if row < 0 { return row }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(row, 1, repo)
+    let _ = storage.TblSetCell(row, 2, tag)
+    let _ = storage.TblSetCell(row, 3, digest)
+    let _ = storage.TblSetCell(row, 4, media_type)
+    let _ = storage.TblSetCell(row, 5, fmt_i64(size_bytes, nb[0..32]))
+    let _ = storage.TblSetCell(row, 6, fmt_i64(updated_ms, nb[0..32]))
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(row, 7, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"MODIFIED", b"RegistryManifest", ref_key, digest)
+    return row
+}
+
+func DeleteRegistryManifest(t: &mut Tables, ref_key: []u8) -> bool {
+    if !t.Ready { return false }
+    let deleted = storage.TblDeleteWhere(t.RegistryManifests, 0, ref_key)
+    if deleted > 0 {
+        let _ = next_rev(t)
+        RecordWatchEvent(t, b"DELETED", b"RegistryManifest", ref_key, b"")
+        return true
+    }
+    return false
+}
+
 // --- Incremental Row-Delta Replication Helpers ---
 
 var g_delta_cell: [32768]u8
@@ -728,6 +779,7 @@ func ExportChangesSinceRevJSON(t: &Tables, since_rev: u64, mut dst: []mut u8) ->
     if !export_table_changes(t.CronJobs, b"cron_jobs", 9, 8, since_rev, &mut w, dst) { return 0 }
     if !export_table_changes(t.Artifacts, b"artifacts", 7, 6, since_rev, &mut w, dst) { return 0 }
     if !export_table_changes(t.Webhooks, b"webhooks", 6, 5, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.RegistryManifests, b"registry_manifests", 8, 7, since_rev, &mut w, dst) { return 0 }
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -746,6 +798,7 @@ func resolve_table_by_bytes(t: &Tables, name: []u8) -> i32 {
     if c_eq(name, b"cron_jobs") || c_eq(name, b"crons") || c_eq(name, b"cron") { return t.CronJobs }
     if c_eq(name, b"artifacts") || c_eq(name, b"artifact") { return t.Artifacts }
     if c_eq(name, b"webhooks") || c_eq(name, b"webhook") { return t.Webhooks }
+    if c_eq(name, b"registry_manifests") || c_eq(name, b"registry") || c_eq(name, b"images") { return t.RegistryManifests }
     return -1
 }
 
@@ -1103,6 +1156,8 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Artifacts) as u64)
     json.Key(&mut w, dst, b"webhooks")
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Webhooks) as u64)
+    json.Key(&mut w, dst, b"registry_images")
+    json.U64Val(&mut w, dst, storage.TblRowCount(t.RegistryManifests) as u64)
     json.ObjEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
@@ -1123,6 +1178,7 @@ func resolve_table(t: &Tables, kind: str) -> i32 {
     if kind == "crons" || kind == "cron" || kind == "cron_jobs" { return t.CronJobs }
     if kind == "artifacts" || kind == "artifact" { return t.Artifacts }
     if kind == "webhooks" || kind == "webhook" { return t.Webhooks }
+    if kind == "images" || kind == "image" || kind == "registry" || kind == "registry_manifests" { return t.RegistryManifests }
     return -1
 }
 
@@ -1242,6 +1298,10 @@ func SelfCheck(mut dst: []mut u8) -> i32 {
     if storage.TblSelectEq(t.Artifacts, 1, b"run-1", srows[0..4]) != 1 { return 33 }
     if UpsertWebhook(&mut t, b"wh-1", b"WH_SECRET", b"Job", b"", 0) < 0 { return 34 }
     if FindRowByKey(t.Webhooks, b"wh-1") < 0 { return 35 }
+    if UpsertRegistryManifest(&mut t, b"demo:v1", b"demo", b"v1", b"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", b"application/vnd.oci.image.manifest.v1+json", 128, 1000) < 0 { return 36 }
+    if storage.TblSelectEq(t.RegistryManifests, 1, b"demo", srows[0..4]) != 1 { return 37 }
+    if !DeleteRegistryManifest(&mut t, b"demo:v1") { return 38 }
+    if FindRowByKey(t.RegistryManifests, b"demo:v1") >= 0 { return 39 }
 
     let _ = WriteStatusJSON(&t, dst)
     return 0

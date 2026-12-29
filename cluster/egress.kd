@@ -424,6 +424,145 @@ func EgressForwardHTTP(
 
 // --- Airgapped Sandbox Egress Spool Bridge (/run/k8d/egress) ---
 
+// Non-blocking AF_UNIX egress listener slab (preferred over req.json file spool).
+var g_egress_unix_fds: [16]i32
+var g_egress_unix_init: bool = false
+var g_egress_unix_ids: [16][128]u8
+var g_egress_unix_id_lens: [16]usize
+var g_egress_unix_paths: [16][512]u8
+var g_egress_unix_path_lens: [16]usize
+var g_egress_unix_resp: [131072]u8
+
+func egress_unix_ensure_init() {
+    if !g_egress_unix_init {
+        for i in 0usize..16 {
+            g_egress_unix_fds[i] = -1i32
+            g_egress_unix_id_lens[i] = 0
+            g_egress_unix_path_lens[i] = 0
+        }
+        g_egress_unix_init = true
+    }
+}
+
+func egress_unix_find(actor_id: []u8) -> i32 {
+    egress_unix_ensure_init()
+    for i in 0usize..16 {
+        if g_egress_unix_fds[i] >= 0 && c_eq(g_egress_unix_ids[i][0..g_egress_unix_id_lens[i]], actor_id) {
+            return i as i32
+        }
+    }
+    return -1i32
+}
+
+// StartActorEgressSocket opens a non-blocking host-side AF_UNIX listener at
+// <cluster_dir>/actors/<actor_id>/egress/egress.sock. Returns false cleanly
+// if the path exceeds sun_path limits or the slab is full (spool fallback remains active).
+func StartActorEgressSocket(cluster_dir: str, actor_id: []u8) -> bool uses /fs:rw, /net:rw {
+    egress_unix_ensure_init()
+    if egress_unix_find(actor_id) >= 0 { return true }
+    var slot = -1i32
+    for i in 0usize..16 {
+        if g_egress_unix_fds[i] < 0 { slot = i as i32; break }
+    }
+    if slot < 0 { return false }
+
+    let edir = actor_egress_dir(cluster_dir, actor_id, g_egress_p1[0..512])
+    let _ = fs.mkdir_all(edir)
+    let spath = c_join(edir, "egress.sock", g_egress_p2[0..512])
+    if spath.len == 0 || spath.len >= 104 { return false }
+    fs.unlink(spath)
+
+    var addr_b: [128]u8
+    var ap = c_copy(addr_b[0..128], b"unix:")
+    ap = ap + c_copy(addr_b[ap..128], spath.as_bytes())
+    let lres = net.listen(str.from_bytes(addr_b[0..ap]))
+    if lres.err != 0 || lres.val < 0 { return false }
+    let idx = slot as usize
+    g_egress_unix_fds[idx] = lres.val
+    g_egress_unix_id_lens[idx] = c_copy(g_egress_unix_ids[idx][0..128], actor_id)
+    g_egress_unix_path_lens[idx] = c_copy(g_egress_unix_paths[idx][0..512], spath.as_bytes())
+    return true
+}
+
+// StopActorEgressSocket closes and unlinks an actor's AF_UNIX egress listener.
+func StopActorEgressSocket(actor_id: []u8) uses /fs:rw, /net:rw {
+    let idx_i = egress_unix_find(actor_id)
+    if idx_i < 0 { return }
+    let idx = idx_i as usize
+    if g_egress_unix_fds[idx] >= 0 {
+        net.close(g_egress_unix_fds[idx])
+        g_egress_unix_fds[idx] = -1i32
+    }
+    if g_egress_unix_path_lens[idx] > 0 {
+        fs.unlink(str.from_bytes(g_egress_unix_paths[idx][0..g_egress_unix_path_lens[idx]]))
+        g_egress_unix_path_lens[idx] = 0
+    }
+    g_egress_unix_id_lens[idx] = 0
+}
+
+func egress_dispatch_json_req(
+    t: &mut Tables,
+    actor_id: []u8,
+    raw: []u8,
+    mut resp_out: []mut u8,
+    mut out_st: &mut i32,
+) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+    var gw_b: [128]u8
+    var gw_n = 0usize
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow >= 0 {
+        var tmpl_b: [128]u8
+        let tmpl_n = storage.TblGetCell(arow, 1, tmpl_b[0..128])
+        if tmpl_n > 0 {
+            let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
+            if trow >= 0 {
+                gw_n = storage.TblGetCell(trow, 3, gw_b[0..128])
+            }
+        }
+    }
+    let method = j_str(raw, b"method")
+    let url = j_str(raw, b"url")
+    let cost = j_i64(raw, b"cost_micros", 0i64)
+    let body = j_str(raw, b"body")
+    if gw_n == 0 {
+        *out_st = 403
+        return c_copy(resp_out, b"{\"error\":\"EUS5102: no gateway bound to actor\"}")
+    }
+    return EgressForwardHTTPEx(t, gw_b[0..gw_n], method, url, cost, body, true, resp_out, out_st)
+}
+
+func egress_service_unix_slot(t: &mut Tables, actor_id: []u8, slot: usize) -> bool uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+    let sfd = g_egress_unix_fds[slot]
+    if sfd < 0 { return false }
+    let cfd = net.accept_timeout(sfd, 0u32) ?? -1i32
+    if cfd < 0 { return false }
+    var total = 0usize
+    while total < g_egress_spool_req.len {
+        let rr = net.read_timeout(cfd, g_egress_spool_req[total..g_egress_spool_req.len], 500u32)
+        if rr.err != 0 || rr.val == 0 { break }
+        total = total + rr.val
+        var saw_nl = false
+        for k in 0usize..total {
+            if g_egress_spool_req[k] == 10u8 { saw_nl = true; total = k; break }
+        }
+        if saw_nl { break }
+    }
+    if total == 0 {
+        net.close(cfd)
+        return false
+    }
+    var out_st = 500i32
+    let rn = egress_dispatch_json_req(t, actor_id, g_egress_spool_req[0..total], g_egress_spool_resp[0..g_egress_spool_resp.len], &mut out_st)
+    var nb: [16]u8
+    let st_b = fmt_i64(out_st as i64, nb[0..16])
+    var wp = c_copy(g_egress_unix_resp[0..g_egress_unix_resp.len], st_b)
+    if wp < g_egress_unix_resp.len { g_egress_unix_resp[wp] = 10u8; wp = wp + 1 }
+    wp = wp + c_copy(g_egress_unix_resp[wp..g_egress_unix_resp.len], g_egress_spool_resp[0..rn])
+    let _ = net.write_timeout(cfd, g_egress_unix_resp[0..wp], 5000u32)
+    net.close(cfd)
+    return true
+}
+
 func actor_egress_dir(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {
     let base = actor_base_dir(cluster_dir, actor_id, g_egress_p5[0..512])
     return c_join(base, "egress", dst)
@@ -443,9 +582,15 @@ func PrepareActorEgressSpool(cluster_dir: str, actor_id: []u8, mut dir_out: []mu
     return c_copy(dir_out, edir.as_bytes())
 }
 
-// ServiceActorEgressSpool services one pending request from an actor's /run/k8d/egress spool.
-// TODO(v0.5-phase2): AF_UNIX net.listen/net.dial — serve <edir>/egress.sock directly instead of req.json spool polling.
+// ServiceActorEgressSpool services one pending request from an actor's AF_UNIX
+// egress.sock first (non-blocking), falling back to /run/k8d/egress/req.json spool.
 func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro {
+    let uslot = egress_unix_find(actor_id)
+    if uslot >= 0 {
+        if egress_service_unix_slot(t, actor_id, uslot as usize) {
+            return true
+        }
+    }
     let edir = actor_egress_dir(cluster_dir, actor_id, g_egress_p1[0..512])
     let req_path = c_join(edir, "req.json", g_egress_p2[0..512])
     if !fs.exists(req_path) { return false }
@@ -454,33 +599,8 @@ func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -
     if rlen <= 0 { return false }
     let raw = g_egress_spool_req[0..rlen as usize]
 
-    // Resolve actor -> template -> gateway.
-    var gw_b: [128]u8
-    var gw_n = 0usize
-    let arow = FindRowByKey(t.Actors, actor_id)
-    if arow >= 0 {
-        var tmpl_b: [128]u8
-        let tmpl_n = storage.TblGetCell(arow, 1, tmpl_b[0..128])
-        if tmpl_n > 0 {
-            let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
-            if trow >= 0 {
-                gw_n = storage.TblGetCell(trow, 3, gw_b[0..128])
-            }
-        }
-    }
-
-    let method = j_str(raw, b"method")
-    let url = j_str(raw, b"url")
-    let cost = j_i64(raw, b"cost_micros", 0i64)
-    let body = j_str(raw, b"body")
     var out_st = 500i32
-    var rn = 0usize
-    if gw_n == 0 {
-        out_st = 403
-        rn = c_copy(g_egress_spool_resp[0..g_egress_spool_resp.len], b"{\"error\":\"EUS5102: no gateway bound to actor\"}")
-    } else {
-        rn = EgressForwardHTTPEx(t, gw_b[0..gw_n], method, url, cost, body, true, g_egress_spool_resp[0..g_egress_spool_resp.len], &mut out_st)
-    }
+    let rn = egress_dispatch_json_req(t, actor_id, raw, g_egress_spool_resp[0..g_egress_spool_resp.len], &mut out_st)
 
     let body_path = c_join(edir, "resp.body", g_egress_p3[0..512])
     let st_path = c_join(edir, "resp.status", g_egress_p4[0..512])
