@@ -586,6 +586,7 @@ func ExecInActor(
         let ckpt_n = deltadb_get(t.Actors, arow, 5, ckpt_b[0..64])
         return exec_remote_agent(
             cluster_dir,
+            t,
             str.from_bytes(node_addr_b[0..node_addr_n]),
             actor_id,
             eff_iso,
@@ -721,6 +722,7 @@ var g_rem_bundle: [2097152]u8
 
 func exec_remote_agent(
     cluster_dir: str,
+    t: &mut Tables,
     node_addr: str,
     actor_id: []u8,
     isolation: str,
@@ -743,6 +745,28 @@ func exec_remote_agent(
             var pst = 0i32
             let _ = HttpCall(node_addr, b"POST", qpath[0..qp], g_raft.Token[0..g_raft.TokenLen], b"application/octet-stream", g_rem_bundle[0..bn as usize], g_rem_resp[0..4096], &mut pst)
         }
+    }
+
+    // For custom image references, run async and pump read-only /v2/ requests so
+    // the remote worker can pull manifests and layer blobs back from this control plane
+    // without deadlocking a single-threaded ServeHTTP loop.
+    if image.len > 0 && !c_eq(image, b"local") && !c_eq(image, b"host") {
+        if StartRemoteAsync(cluster_dir, node_addr, actor_id, isolation, image, airgap, ckpt, argv) {
+            for _ in 0usize..1200 {
+                while PumpRegistryOnce(cluster_dir, t) {}
+                var done = false
+                var rc = 1i32
+                if PollRemoteAsync(node_addr, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
+                    return rc
+                }
+                WaitPollMs(15u32)
+            }
+            KillRemoteAsync(node_addr, actor_id)
+            *out_len = c_copy(out_buf, b"remote kudlet exec timeout")
+            return 124
+        }
+        *out_len = c_copy(out_buf, b"remote kudlet exec_async failed")
+        return 1
     }
 
     var w = json.JsonInit(g_rem_req.len)

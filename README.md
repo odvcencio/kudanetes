@@ -8,8 +8,8 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 
 ## Key Capabilities
 - **14-table DeltaDB state plane** (`ClusterNode`, `WorkerPool`, `ActorTemplate`, `Gateway`, `Actor`, `SandboxClaim`, `WorkflowRun`, `Checkpoint`, `Service`, `JobStep`, `CronJob`, `Artifact`, `Webhook`, `RegistryManifest`) with 11 secondary indexes, 256-slot watch ring, SSE streaming (`GET /api/v1/events?stream=1`), Prometheus metrics (`GET /metrics` incl. `kudanetes_registry_images_total`), and atomic `TBS1` CRC-32C snapshots.
-- **Built-in OCI Distribution Spec v2 Registry (`/v2/`) & Pure-Kuda USTAR Image Packer**: content-addressed blobs under `<cluster_dir>/registry/blobs/sha256/<hex>`, unbounded streaming `GET` (`32 KiB` chunks) and chunked uploads (`POST`/`PATCH`/`PUT` in `512 KiB` chunks + `400 DIGEST_INVALID`), manifest `PUT`/`GET`/`HEAD`/`DELETE`, `/v2/_catalog`, `/v2/<repo>/tags/list`, registry GC (`k8d image gc [--dry-run] [--format json|text]`), zero-network-hop `local://<repo>:<tag>` resolution, and `k8d image <pack|push|ls|rm|gc>` with zero Docker and zero `/usr/bin/tar`.
-- **Headache-free "Anti-K8s" UX**: `k8d up` auto-probes isolation (`cell` > `oci` > `namespace` > `local`), auto-generates a cluster token in `<dir>/.k8d/token` (or `--no-auth`), writes `<dir>/.k8d/endpoint` for zero-flag client auto-discovery (bypass with `--local`), seeds local defaults, and serves Control Center (`/ui`), Registry UI (`/ui/registry`), OCI Registry (`/v2/`), and MCP (`/mcp`); `k8d init [dir]` scaffolds a starter project; `k8d logs <run_id> --follow|-f` streams step logs; `k8d ps` prints cluster + registry state; `k8d run -- <cmd...>` runs one-liner jobs with zero YAML.
+- **Built-in OCI Distribution Spec v2 Registry (`/v2/`) & Pure-Kuda USTAR Image Packer**: content-addressed blobs under `<cluster_dir>/registry/blobs/sha256/<hex>`, unbounded streaming `GET` via `std.http.SendFileStream` and chunked uploads (`POST`/`PATCH`/`PUT` in `512 KiB` chunks + `400 DIGEST_INVALID`), manifest `PUT`/`GET`/`HEAD`/`DELETE`, `/v2/_catalog`, `/v2/<repo>/tags/list`, registry GC (`k8d image gc [--dry-run] [--format json|text]`), zero-network-hop `local://<repo>:<tag>` resolution with **multi-node worker pull-through** (workers with empty local caches automatically pull manifests and stream layer blobs from the control plane's `/v2/` using scoped read-only worker tokens), and `k8d image <pack|push|ls|rm|gc>` with zero Docker and zero `/usr/bin/tar`.
+- **Headache-free "Anti-K8s" Operational UX**: `k8d up [--detach|-d]` auto-probes isolation (`cell` > `oci` > `namespace` > `local`), auto-generates a cluster token in `<dir>/.k8d/token` (or `--no-auth`), writes `<dir>/.k8d/endpoint` for zero-flag client auto-discovery (bypass with `--local`), optionally daemonizes cleanly with PID tracking in `<dir>/.k8d/server.pid` and logs in `<dir>/.k8d/server.log`, seeds local defaults, and serves Control Center (`/ui`), Registry UI (`/ui/registry`), OCI Registry (`/v2/`), and MCP (`/mcp`); `k8d down [--dir <dir>]` cleanly stops the daemon (SIGTERM with SIGKILL fallback) while preserving `state.tbs1`, `.k8d/token`, and registry blobs; `k8d backup <out.tbs1>` and `k8d restore <in.tbs1>` perform atomic crash-consistent `TBS1` snapshot backup and live restore via admin-only `GET /api/v1/snapshot` and `POST /api/v1/snapshot/restore` (or `--local`); `k8d init [dir]` scaffolds a starter project; `k8d logs <run_id> --follow|-f` streams step logs; `k8d ps` prints cluster + registry state; `k8d run -- <cmd...>` runs one-liner jobs with zero YAML.
 - **Real host-side `AF_UNIX` L7 egress server & per-exec Landlock confinement**: `egress.sock` serves non-blocking L7 egress requests before falling back to file spool; `k8d _cell-exec` applies irreversible Landlock rules inside the spawned child process only (RW inside `<ws>`, RO+X on system paths).
 - **Autonomous Raft failover & incremental WAL** (`deltadb.raft` + `RaftBallotTerm` / `RaftGrantVote` strict leader-term descent, `250 ms` heartbeats, majority-quorum leader election, incremental JSON row-delta replication via `POST /api/v1/raft/append` with `TBS1` snapshot fallback, follower `307` leader redirects, and constant-time `X-Kudanetes-Token` / `Authorization: Bearer` auth).
 - **6-tier kernel isolation**:
@@ -40,15 +40,18 @@ kuda run build.kd -- build
 ./dist/kudanetes doctor
 ./dist/kudanetes self-check
 
-# Zero-config "anti-k8s" quickstart
+# Zero-ceremony "anti-k8s" quickstart (detached daemon + backup/restore)
 ./dist/k8d init ./my-app
-./dist/k8d up --dir ./my-app --listen 127.0.0.1:6443
+./dist/k8d up -d --dir ./my-app --listen 127.0.0.1:6443
 ./dist/k8d image push demo:v1 ./my-app/rootfs
 ./dist/k8d image ls
 ./dist/k8d image gc --dry-run
-./dist/k8d run -- /bin/echo hello-anti-k8s
+./dist/k8d run -- /bin/echo hello-k8d
 ./dist/k8d logs <run-id> --follow
 ./dist/k8d ps
+./dist/k8d backup ./my-app-backup.tbs1
+./dist/k8d restore ./my-app-backup.tbs1
+./dist/k8d down --dir ./my-app
 
 # Declarative YAML manifests & rootless OCI sandboxes
 ./dist/kudanetes apply -f examples/cluster.yaml

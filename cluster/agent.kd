@@ -17,6 +17,91 @@ var g_agent_resp: [2162688]u8
 var g_agent_out: [65536]u8
 var g_agent_argv_buf: [32][512]u8
 
+struct PendingPullJob {
+    Active: bool,
+    ActorID: [128]u8,
+    ActorIDLen: usize,
+    Isolation: [32]u8,
+    IsolationLen: usize,
+    Image: [256]u8,
+    ImageLen: usize,
+    Airgap: bool,
+    Argv: [32][512]u8,
+    ArgvLens: [32]usize,
+    ArgvCount: usize,
+}
+
+var g_pend_pulls: [4]PendingPullJob
+
+func find_pending_pull(aid: []u8) -> i32 {
+    for i in 0usize..4 {
+        if g_pend_pulls[i].Active && c_eq(g_pend_pulls[i].ActorID[0..g_pend_pulls[i].ActorIDLen], aid) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func queue_pending_pull(aid: []u8, iso: str, img: []u8, airgap: bool, argv: []str) -> bool {
+    var slot = find_pending_pull(aid)
+    if slot < 0 {
+        for i in 0usize..4 {
+            if !g_pend_pulls[i].Active { slot = i as i32; break }
+        }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_pend_pulls[idx].Active = true
+    g_pend_pulls[idx].ActorIDLen = c_copy(g_pend_pulls[idx].ActorID[0..128], aid)
+    g_pend_pulls[idx].IsolationLen = c_copy(g_pend_pulls[idx].Isolation[0..32], iso.as_bytes())
+    g_pend_pulls[idx].ImageLen = c_copy(g_pend_pulls[idx].Image[0..256], img)
+    g_pend_pulls[idx].Airgap = airgap
+    var ac = argv.len
+    if ac > 32 { ac = 32 }
+    g_pend_pulls[idx].ArgvCount = ac
+    for k in 0usize..ac {
+        g_pend_pulls[idx].ArgvLens[k] = c_copy(g_pend_pulls[idx].Argv[k][0..512], argv[k].as_bytes())
+    }
+    return true
+}
+
+func fail_pending_local_job(agent_dir: str, aid: []u8, msg: []u8) uses /fs:rw {
+    var b_p: [512]u8
+    let base = actor_base_dir(agent_dir, aid, b_p[0..512])
+    let _ = fs.mkdir_all(base)
+    var o_p: [512]u8
+    var r_p: [512]u8
+    let out_path = par_path(base, ".job.out", o_p[0..512])
+    let rc_path = par_path(base, ".job.rc", r_p[0..512])
+    let _ = fs.write_file(out_path, msg)
+    let _ = fs.write_file(rc_path, b"1")
+}
+
+func tick_pending_pulls(agent_dir: str, server_addr: str, token: str) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    for i in 0usize..4 {
+        if !g_pend_pulls[i].Active { continue }
+        let aid = g_pend_pulls[i].ActorID[0..g_pend_pulls[i].ActorIDLen]
+        let iso = str.from_bytes(g_pend_pulls[i].Isolation[0..g_pend_pulls[i].IsolationLen])
+        let img = g_pend_pulls[i].Image[0..g_pend_pulls[i].ImageLen]
+        let airgap = g_pend_pulls[i].Airgap
+        var argv_s: [32]str
+        for k in 0usize..g_pend_pulls[i].ArgvCount {
+            argv_s[k] = str.from_bytes(g_pend_pulls[i].Argv[k][0..g_pend_pulls[i].ArgvLens[k]])
+        }
+        g_pend_pulls[i].Active = false
+        var rf_b: [512]u8
+        let rf_n = ResolveTemplateRootfsWithControlPlane(agent_dir, img, server_addr, token.as_bytes(), rf_b[0..512])
+        if rf_n == 0 {
+            fail_pending_local_job(agent_dir, aid, b"registry pull-through failed\n")
+            continue
+        }
+        var empty_env: [1]str
+        if !StartLocalAsync(agent_dir, aid, iso, img, airgap, argv_s[0..g_pend_pulls[i].ArgvCount], empty_env[0..0]) {
+            fail_pending_local_job(agent_dir, aid, b"failed to start pulled image job\n")
+        }
+    }
+}
+
 func find_hdr_end(buf: []u8) -> i64 {
     if buf.len < 4 { return -1 }
     for i in 0usize..(buf.len - 3) {
@@ -38,7 +123,7 @@ func parse_http_status(buf: []u8) -> i32 {
 
 // HttpCallWithHeaders performs a single HTTP/1.1 request with Connection: close,
 // optional X-Kudanetes-Token auth, and extra CRLF-terminated headers.
-func HttpCallWithHeaders(
+func HttpCallWithHeadersTimeout(
     addr: str,
     method: []u8,
     path: []u8,
@@ -48,6 +133,7 @@ func HttpCallWithHeaders(
     body: []u8,
     mut resp_body: []mut u8,
     mut status_out: &mut i32,
+    timeout_ms: u32,
 ) -> usize uses /net:rw, /clock:ro {
     *status_out = 0
     g_cli_resp_hdr_len = 0
@@ -95,7 +181,7 @@ func HttpCallWithHeaders(
     }
     var rlen = 0usize
     while rlen < g_cli_resp.len {
-        let rn = net.read_timeout(fd, g_cli_resp[rlen..g_cli_resp.len], 8000) ?? 0usize
+        let rn = net.read_timeout(fd, g_cli_resp[rlen..g_cli_resp.len], timeout_ms) ?? 0usize
         if rn == 0 { break }
         rlen = rlen + rn
     }
@@ -112,6 +198,20 @@ func HttpCallWithHeaders(
         return 0
     }
     return c_copy(resp_body, g_cli_resp[bstart..rlen])
+}
+
+func HttpCallWithHeaders(
+    addr: str,
+    method: []u8,
+    path: []u8,
+    token: []u8,
+    content_type: []u8,
+    extra_headers: []u8,
+    body: []u8,
+    mut resp_body: []mut u8,
+    mut status_out: &mut i32,
+) -> usize uses /net:rw, /clock:ro {
+    return HttpCallWithHeadersTimeout(addr, method, path, token, content_type, extra_headers, body, resp_body, status_out, 8000u32)
 }
 
 // HttpLastHeader extracts a named header value (case-insensitive) from the most
@@ -329,6 +429,7 @@ func ServeAgent(
     println("kudlet agent {} listening on http://{} (isolation={})", node_id, listen_addr, isolation)
     var last_hb_ms = (clock.wall_ns() / 1000000u64) as i64
     while true {
+        tick_pending_pulls(agent_dir, server_addr, token)
         let now_hb = (clock.wall_ns() / 1000000u64) as i64
         if server_addr.len > 0 && now_hb - last_hb_ms >= 15000i64 {
             last_hb_ms = now_hb
@@ -357,7 +458,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.7.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.8.0\"}")
             net.close(conn)
             continue
         }
@@ -425,17 +526,34 @@ func ServeAgent(
             let ac = parse_argv_json(req.body, argv_s[0..32])
             var eff_iso = iso
             if eff_iso.len == 0 { eff_iso = isolation }
-            var empty_env: [1]str
-            let started = StartLocalAsync(agent_dir, aid, eff_iso, img, airgap, argv_s[0..ac], empty_env[0..0])
-            if started {
-                let _ = http.SendJSON(conn, 200, b"", b"{\"started\":true}")
+            var need_pull = false
+            if img.len > 0 && !c_eq(img, b"local") && !c_eq(img, b"host") && server_addr.len > 0 {
+                var pre_rf: [512]u8
+                if ResolveTemplateRootfs(agent_dir, img, pre_rf[0..512]) == 0 {
+                    need_pull = true
+                }
+            }
+            if need_pull {
+                if queue_pending_pull(aid, eff_iso, img, airgap, argv_s[0..ac]) {
+                    let _ = http.SendJSON(conn, 200, b"", b"{\"started\":true,\"pulling\":true}")
+                } else {
+                    let _ = http.SendJSON(conn, 503, b"", b"{\"started\":false,\"error\":\"pull queue full\"}")
+                }
             } else {
-                let _ = http.SendJSON(conn, 500, b"", b"{\"started\":false}")
+                var empty_env: [1]str
+                let started = StartLocalAsync(agent_dir, aid, eff_iso, img, airgap, argv_s[0..ac], empty_env[0..0])
+                if started {
+                    let _ = http.SendJSON(conn, 200, b"", b"{\"started\":true}")
+                } else {
+                    let _ = http.SendJSON(conn, 500, b"", b"{\"started\":false}")
+                }
             }
         } else if ps == "/kudlet/v1/poll" && req.method == http.Method.Get {
             let aid = query_param(req.target, b"actor_id")
             if aid.len == 0 {
                 let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+            } else if find_pending_pull(aid) >= 0 {
+                let _ = http.SendJSON(conn, 200, b"", b"{\"done\":false,\"pulling\":true,\"exit_code\":0,\"stdout\":\"\"}")
             } else {
                 var done = false
                 var rc = 0i32
@@ -480,6 +598,11 @@ func ServeAgent(
             var ws_b: [512]u8
             let ws = EnsureActorWorkspace(agent_dir, aid, ws_b[0..512])
 
+            var rf_b: [512]u8
+            var rf_n = 0usize
+            if img.len > 0 && !c_eq(img, b"local") && !c_eq(img, b"host") {
+                rf_n = ResolveTemplateRootfsWithControlPlane(agent_dir, img, server_addr, token.as_bytes(), rf_b[0..512])
+            }
             var argv_s: [32]str
             let ac = parse_argv_json(req.body, argv_s[0..32])
             var eff_iso = iso
@@ -488,12 +611,8 @@ func ServeAgent(
             var empty_env: [1]str
             var rc = 0i32
             if eff_iso == "gvisor" {
-                var rf_b: [512]u8
-                let rf_n = ResolveTemplateRootfs(agent_dir, img, rf_b[0..512])
                 rc = exec_via_runsc_gvisor(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "oci" {
-                var rf_b: [512]u8
-                let rf_n = ResolveTemplateRootfs(agent_dir, img, rf_b[0..512])
                 rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "cell" {
                 rc = ExecViaNativeCell(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)

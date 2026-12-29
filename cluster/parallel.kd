@@ -379,7 +379,7 @@ func PollRemoteAsync(
     var qp = c_copy(qp_b[0..192], b"/kudlet/v1/poll?actor_id=")
     qp = qp + c_copy(qp_b[qp..192], actor_id)
     var st = 0i32
-    let rn = HttpCall(node_addr, b"GET", qp_b[0..qp], g_raft.Token[0..g_raft.TokenLen], b"", b"", g_par_resp[0..g_par_resp.len], &mut st)
+    let rn = HttpCallWithHeadersTimeout(node_addr, b"GET", qp_b[0..qp], g_raft.Token[0..g_raft.TokenLen], b"", b"", b"", g_par_resp[0..g_par_resp.len], &mut st, 150u32)
     if st != 200 || rn == 0 { return false }
     let body = g_par_resp[0..rn]
     let df = j_str(body, b"done")
