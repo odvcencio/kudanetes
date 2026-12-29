@@ -333,9 +333,10 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
 
     var args: [16]str
     let ac = StepArgvStrs(&g_async_jobs[slot_idx].Job.Steps[si], args[0..16])
-    var sec_envs: [8]str
+    var sec_envs: [12]str
     var sec_vals: [8]str
-    let sec_n = ResolveJobSecrets(t, &g_async_jobs[slot_idx].Job, sec_envs[0..8], sec_vals[0..8])
+    var sec_n = ResolveJobSecrets(t, &g_async_jobs[slot_idx].Job, sec_envs[0..8], sec_vals[0..8])
+    AppendJobLimitsEnv(&g_async_jobs[slot_idx].Job.Limits, sec_envs[0..12], &mut sec_n)
     var ok = false
     if ac == 0 {
         ok = true

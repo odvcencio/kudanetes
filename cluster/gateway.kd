@@ -366,14 +366,16 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     var winner_node_b: [128]u8
     var winner_node_n = 0usize
 
-    var sec_envs: [8]str
+    var sec_envs: [12]str
     var sec_vals: [8]str
-    let sec_n = ResolveJobSecrets(t, job, sec_envs[0..8], sec_vals[0..8])
+    let sec_val_n = ResolveJobSecrets(t, job, sec_envs[0..8], sec_vals[0..8])
+    var sec_env_n = sec_val_n
+    AppendJobLimitsEnv(&job.Limits, sec_envs[0..12], &mut sec_env_n)
 
     if job.HasRace {
         var win_idx = -1i32
         var rlen = 0usize
-        let rc = ExecuteClusterRaceWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_n], sec_vals[0..sec_n], now_ms, &mut win_idx, g_gw_out[0..g_gw_out.len], &mut rlen, &mut total_cost)
+        let rc = ExecuteClusterRaceWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_env_n], sec_vals[0..sec_val_n], now_ms, &mut win_idx, g_gw_out[0..g_gw_out.len], &mut rlen, &mut total_cost)
         for si in 0usize..job.StepCount {
             if si < 64 && job.Steps[si].InRace {
                 done[si] = true
@@ -418,7 +420,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         if rcnt >= 2 {
             var olens: [16]usize
             for k in 0usize..16 { olens[k] = 0 }
-            let wrc = ExecuteClusterWaveWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_n], sec_vals[0..sec_n], ready_idxs[0..rcnt], now_ms, olens[0..16], &mut total_cost)
+            let wrc = ExecuteClusterWaveWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_env_n], sec_vals[0..sec_val_n], ready_idxs[0..rcnt], now_ms, olens[0..16], &mut total_cost)
             for b in 0usize..rcnt {
                 let ni = ready_idxs[b]
                 done[ni] = true
@@ -451,7 +453,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         while att <= stp.MaxRetries {
             att = att + 1
             if ac > 0 {
-                rc = InvokeActorWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], stp.CostMicros, b"", sec_envs[0..sec_n], sec_vals[0..sec_n], now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+                rc = InvokeActorWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], stp.CostMicros, b"", sec_envs[0..sec_env_n], sec_vals[0..sec_val_n], now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
             }
             if rc == 0 { break }
         }
@@ -819,7 +821,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.12.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.13.0\"}")
             net.close(conn)
             continue
         }

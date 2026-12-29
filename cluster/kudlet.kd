@@ -605,12 +605,12 @@ func ExecInActorWithSecrets(
 
     // Collect granted plain ENV_VAR secret assignments + job-scoped secrets + actor ID + restricted gateway hint.
     // Header:ENV_VAR bindings are strictly withheld from sandbox env and injected out-of-band by Gateway.
-    var extra_env: [32]str
+    var extra_env: [36]str
     var ec = 0usize
     var ap = c_copy(g_actor_env_buf[0..192], b"EUSOCIA_ACTOR_ID=")
     ap = ap + c_copy(g_actor_env_buf[ap..192], actor_id)
     extra_env[ec] = str.from_bytes(g_actor_env_buf[0..ap]); ec = ec + 1
-    if gw_restricted && gw_len > 0 && ec < 32 {
+    if gw_restricted && gw_len > 0 && ec < 36 {
         var gp = c_copy(g_gw_env_buf[0..192], b"KUDANETES_GATEWAY=")
         gp = gp + c_copy(g_gw_env_buf[gp..192], gw_name[0..gw_len])
         extra_env[ec] = str.from_bytes(g_gw_env_buf[0..gp]); ec = ec + 1
@@ -640,7 +640,7 @@ func ExecInActorWithSecrets(
         sc = se + 1
     }
     for jsi in 0usize..sec_envs.len {
-        if ec < 32 {
+        if ec < 36 {
             extra_env[ec] = sec_envs[jsi]
             ec = ec + 1
         }

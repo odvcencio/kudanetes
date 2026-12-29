@@ -116,7 +116,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.12.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.13.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -279,13 +279,13 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let rgn_len = cluster.RenderClusterShimuPage(reg_req, 27usize, "/ui/registry", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if rgn_len < 100 || !cluster.BytesHasSub(html[0..rgn_len], b"gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"k8d run --image gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"/ui/registry") { return 976 }
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
-    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (18 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") { return 977 }
+    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (20 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") { return 977 }
 
-    // v0.7.0/v0.12.0: 18-tool MCP schema + run_oneshot_job + version 0.12.0.
+    // v0.7.0/v0.13.0: 20-tool MCP schema + run_oneshot_job + version 0.13.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") { return 978 }
+    if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.12.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.13.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -470,6 +470,29 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if ecn == 0 || !cluster.BytesHasSub(ev_chk[0..ecn], b"node.not_ready") || !cluster.BytesHasSub(ev_chk[0..ecn], b"worker-stale") { return 1053 }
     let mut_doc_n = cluster.ProbeDoctorJSON(doc_buf[0..2048])
     if !cluster.BytesHasSub(doc_buf[0..mut_doc_n], b"\"userns_available\"") { return 1054 }
+
+    // v0.13.0: JobSpec limits JSON parsing + AppendJobLimitsEnv + MCP list_secrets/list_cron_jobs + /ui overview counts.
+    let jlim = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"lj\",\"isolation\":\"cell\",\"limits\":{\"cpu_sec\":10,\"mem_mb\":256,\"nofile\":64,\"fsize_mb\":8},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"ulimit -n\"]}]}"
+    if !cluster.ParseJobSpecJSON(jlim, &mut cluster.g_job) { return 1060 }
+    if cluster.g_job.Limits.CpuSec != 10u64 || cluster.g_job.Limits.MemMb != 256u64 || cluster.g_job.Limits.Nofile != 64u64 || cluster.g_job.Limits.FsizeMb != 8u64 { return 1061 }
+    var lim_envs: [4]str
+    var lim_cnt = 0usize
+    cluster.AppendJobLimitsEnv(&cluster.g_job.Limits, lim_envs[0..4], &mut lim_cnt)
+    if lim_cnt != 4 || lim_envs[0] != "KUDANETES_CELL_RLIMIT_CPU=10" || lim_envs[1] != "KUDANETES_CELL_RLIMIT_FSIZE_MB=8" || lim_envs[2] != "KUDANETES_CELL_RLIMIT_NOFILE=64" || lim_envs[3] != "KUDANETES_CELL_RLIMIT_AS_MB=256" { return 1062 }
+    if cluster.UpsertSecret(&mut t, b"MCP_UT_SEC", b"ops", b"never-leak-this-secret", 5000i64) < 0 { return 1063 }
+    var cn2_b: [128]u8
+    var cn2_n = 0usize
+    var civ2_ms = 0i64
+    if !cluster.CreateCronJobFromJSON(&mut t, b"{\"name\":\"mcp-ut-cron\",\"every_seconds\":120,\"argv\":[\"/bin/echo\",\"ok\"]}", cn2_b[0..128], &mut cn2_n, &mut civ2_ms) { return 1064 }
+    let mcp_sec = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"list_secrets\",\"arguments\":{}}}", 5000i64, mcp_resp[0..32768])
+    if mcp_sec == 0 || !cluster.BytesHasSub(mcp_resp[0..mcp_sec], b"MCP_UT_SEC") || !cluster.BytesHasSub(mcp_resp[0..mcp_sec], b"value_sha256") || cluster.BytesHasSub(mcp_resp[0..mcp_sec], b"never-leak-this-secret") || !cluster.BytesHasSub(mcp_resp[0..mcp_sec], b"\"isError\":false") { return 1065 }
+    let mcp_cr = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"list_cron_jobs\",\"arguments\":{}}}", 5000i64, mcp_resp[0..32768])
+    if mcp_cr == 0 || !cluster.BytesHasSub(mcp_resp[0..mcp_cr], b"mcp-ut-cron") || !cluster.BytesHasSub(mcp_resp[0..mcp_cr], b"\"isError\":false") { return 1066 }
+    let ov_req = b"GET /ui HTTP/1.1\r\nHost: x\r\n\r\n"
+    let ov_n = cluster.RenderClusterShimuPage(ov_req, 18usize, "/ui", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if ov_n < 100 || !cluster.BytesHasSub(html[0..ov_n], b"Secrets (metadata only):") || !cluster.BytesHasSub(html[0..ov_n], b"Cron Schedules:") { return 1067 }
+    let _ = cluster.DeleteSecret(&mut t, b"MCP_UT_SEC")
+    let _ = cluster.DeleteCronJob(&mut t, b"mcp-ut-cron")
     return 0
 }
 
