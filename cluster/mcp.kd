@@ -1,5 +1,5 @@
 // Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over POST /mcp.
-// Exposes 16 Kudanetes sandbox, job, artifact, node, service, webhook, registry, and gateway primitives directly to
+// Exposes 18 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, and gateway primitives directly to
 // orchestrator agents with zero external glue code.
 pkg cluster
 
@@ -11,6 +11,8 @@ import (
 
 var g_mcp_inner: [131072]u8
 var g_mcp_exec: [65536]u8
+var g_mcp_argv_b: [31][256]u8
+var g_mcp_argv_l: [31]usize
 
 func mcp_write_id(mut w: &mut json.JsonBuf, mut dst: []mut u8, id_raw: []u8) {
     if id_raw.len >= 2 && id_raw[0] == 34u8 && id_raw[id_raw.len - 1] == 34u8 {
@@ -88,6 +90,8 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"list_webhooks", b"List configured HMAC-SHA256 webhook ingress triggers and trigger counts.", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"list_registry_images", b"List images stored in the built-in OCI v2 container registry.", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"run_oneshot_job", b"Run a one-shot command job and return run_id, status, and stdout.", b"{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"image\":{\"type\":\"string\"},\"allowlist\":{\"type\":\"string\"},\"budget_micros\":{\"type\":\"integer\"}},\"required\":[\"argv\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"get_cluster_events", b"Read typed real-time cluster events from the 128-slot ring buffer.", b"{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}")
+    mcp_add_tool_desc(&mut w, dst, b"exec_in_actor", b"Execute a command argv array inside an actor CoW workspace.", b"{\"type\":\"object\",\"properties\":{\"actor_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"actor_id\",\"argv\"]}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -145,7 +149,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.9.0")
+        json.StrVal(&mut w, resp_out, b"0.10.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -442,6 +446,57 @@ func HandleMCPRequest(
             let rc = SubmitJobJSON(cluster_dir, t, g_mcp_exec[0..jw.pos], now_ms, g_mcp_inner[0..g_mcp_inner.len])
             let plen = cstr_len(g_mcp_inner[0..g_mcp_inner.len])
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..plen], rc != 0)
+            return w.pos
+        }
+        if c_eq(tname, b"get_cluster_events") {
+            let since_raw = j_i64(args, b"since", 0i64)
+            var since_id = 0u64
+            if since_raw > 0 { since_id = since_raw as u64 }
+            let lim_raw = j_i64(args, b"limit", 0i64)
+            var limit = 0usize
+            if lim_raw > 0 { limit = lim_raw as usize }
+            var last_id = since_id
+            let en = WriteClusterEventsJSON(since_id, limit, g_mcp_inner[0..g_mcp_inner.len], &mut last_id)
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..en], false)
+            return w.pos
+        }
+        if c_eq(tname, b"exec_in_actor") {
+            let aid = j_str(args, b"actor_id")
+            var exec_argv_s: [31]str
+            let ac = gw_parse_exec_argv(args, g_mcp_argv_b[0..31], g_mcp_argv_l[0..31], exec_argv_s[0..31])
+            if aid.len == 0 || ac == 0 {
+                mcp_write_tool_result(&mut w, resp_out, id_raw, b"{\"error\":\"actor_id and non-empty argv are required\"}", true)
+                return w.pos
+            }
+            if FindRowByKey(t.Actors, aid) < 0 {
+                var ew = json.JsonInit(512)
+                json.ObjBegin(&mut ew, g_mcp_inner[0..512])
+                json.Key(&mut ew, g_mcp_inner[0..512], b"actor_id")
+                json.StrVal(&mut ew, g_mcp_inner[0..512], aid)
+                json.Key(&mut ew, g_mcp_inner[0..512], b"exit_code")
+                json.I64Val(&mut ew, g_mcp_inner[0..512], 1i64)
+                json.Key(&mut ew, g_mcp_inner[0..512], b"stdout")
+                json.StrVal(&mut ew, g_mcp_inner[0..512], b"")
+                json.Key(&mut ew, g_mcp_inner[0..512], b"stderr")
+                json.StrVal(&mut ew, g_mcp_inner[0..512], b"actor not found")
+                json.ObjEnd(&mut ew, g_mcp_inner[0..512])
+                mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..ew.pos], true)
+                return w.pos
+            }
+            var slen = 0usize
+            let rc = ExecInActor(cluster_dir, t, aid, exec_argv_s[0..ac], 0i64, b"", g_mcp_exec[0..g_mcp_exec.len], &mut slen)
+            var iw = json.JsonInit(g_mcp_inner.len)
+            json.ObjBegin(&mut iw, g_mcp_inner[0..g_mcp_inner.len])
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"actor_id")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], aid)
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"exit_code")
+            json.I64Val(&mut iw, g_mcp_inner[0..g_mcp_inner.len], rc as i64)
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"stdout")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], g_mcp_exec[0..slen])
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"stderr")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"")
+            json.ObjEnd(&mut iw, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..iw.pos], rc != 0)
             return w.pos
         }
 

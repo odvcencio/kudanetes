@@ -500,10 +500,16 @@ func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64
     return SubmitJob(cluster_dir, t, &g_job, now_ms, out_json)
 }
 
+func gw_req_header(req_buf: []u8, hdr_off: usize, name: []u8) -> []u8 {
+    if hdr_off >= req_buf.len { return b"" }
+    let hbuf = req_buf[hdr_off..req_buf.len]
+    return http.RequestHeader(hbuf, hbuf.len, name) ?? b""
+}
+
 func extract_request_token(req_buf: []u8, hdr_off: usize) -> []u8 {
-    let tok = http.Header(req_buf, hdr_off, b"X-Kudanetes-Token")
+    let tok = gw_req_header(req_buf, hdr_off, b"X-Kudanetes-Token")
     if tok.len > 0 { return tok }
-    let auth = http.Header(req_buf, hdr_off, b"Authorization")
+    let auth = gw_req_header(req_buf, hdr_off, b"Authorization")
     if auth.len > 7 && c_eq(auth[0..7], b"Bearer ") {
         return auth[7..auth.len]
     }
@@ -797,7 +803,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.9.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.10.0\"}")
             net.close(conn)
             continue
         }
@@ -806,6 +812,14 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var rhdr_n = 0usize
             let rn = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], rhdr_b[0..1024], &mut rhdr_n)
             let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", rhdr_b[0..rhdr_n], g_http_resp[0..rn])
+            net.close(conn)
+            continue
+        }
+        if ps == "/ui/events" {
+            var ehdr_b: [1024]u8
+            var ehdr_n = 0usize
+            let en = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], ehdr_b[0..1024], &mut ehdr_n)
+            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", ehdr_b[0..ehdr_n], g_http_resp[0..en])
             net.close(conn)
             continue
         }
@@ -827,13 +841,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
         if ps == "/api/v1/doctor" {
             let n = ProbeDoctorJSON(g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+            let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
             net.close(conn)
             continue
         }
         if ps == "/api/v1/raft/status" && req.method == http.Method.Get {
             let n = WriteRaftStatusJSON(&t, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+            let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
             net.close(conn)
             continue
         }
@@ -935,7 +949,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if ps == "/api/v1/events" && req.method == http.Method.Get {
             var sr_b = gw_query_param(req.target, b"since")
             if sr_b.len == 0 {
-                sr_b = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Last-Event-ID")
+                sr_b = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Last-Event-ID")
             }
             var since_id = 0u64
             if sr_b.len > 0 {
@@ -949,7 +963,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 if lv > 0 { limit = lv as usize }
             }
             let stream_q = gw_query_param(req.target, b"stream")
-            let accept_h = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Accept")
+            let accept_h = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"Accept")
             if c_eq(stream_q, b"1") || c_eq(stream_q, b"true") || BytesHasSub(accept_h, b"text/event-stream") {
                 let hdr_p = c_copy(g_sse_hdr[0..128], b"Cache-Control: no-cache\r\nConnection: close\r\n")
                 let sn = WriteClusterEventsSSE(since_id, limit, g_sse_body[0..g_sse_body.len])
@@ -957,7 +971,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             } else {
                 var last_id = since_id
                 let en = WriteClusterEventsJSON(since_id, limit, g_http_resp[0..g_http_resp.len], &mut last_id)
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..en])
+                let _ = http.WriteJSON(conn, 200, g_http_resp[0..en])
             }
             net.close(conn)
             continue
@@ -1059,10 +1073,10 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = Save(cluster_dir)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             }
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..mn])
+            let _ = http.WriteJSON(conn, 200, g_http_resp[0..mn])
         } else if ps == "/api/v1/status" {
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+            let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
         } else if ps == "/api/v1/jobs/logs" && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let sid = query_param(req.target, b"step")
@@ -1092,9 +1106,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..wn])
         } else if str.starts_with(ps, "/api/v1/webhooks/") && req.method == http.Method.Post {
             let wname = str.slice(ps, 17, ps.len)
-            var sig = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Hub-Signature-256")
+            var sig = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Hub-Signature-256")
             if sig.len == 0 {
-                sig = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Signature-256")
+                sig = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Signature-256")
             }
             var wst = 500i32
             let wn = TriggerWebhookHTTP(cluster_dir, &mut t, wname.as_bytes(), sig, req.body, now_ms, g_http_resp[0..g_http_resp.len], &mut wst)

@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.9.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.10.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.9.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.10.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.9.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.10.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -1946,6 +1946,38 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let ex_nz_rc = run_bin(k8d, ex_nz_a[0..10], 15000u32, &mut out_n)
     if ex_nz_rc != 7 {
         kill_all_bg(); eprintln("FAIL: k8d exec non-zero exit expected 7 got {}", ex_nz_rc); return 252
+    }
+
+    // 23. v0.10.0: /ui/events SSR + X-Shimu-Nav: 1 partial, MCP get_cluster_events & exec_in_actor, k8d top text + --json
+    if http_get_st(a_cp, b"/ui/events", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"<!doctype html>") || !b_has(g_e2e_body[0..out_n], b"k8d events --follow") || !b_has(g_e2e_body[0..out_n], b"/api/v1/events?stream=1") || !b_has(g_e2e_body[0..out_n], b"image.pushed") {
+        kill_all_bg(); eprintln("FAIL: /ui/events SSR check"); return 260
+    }
+    var evp_st = 0i32
+    out_n = cluster.HttpCallWithHeaders(a_cp, b"GET", b"/ui/events", b"", b"", b"X-Shimu-Nav: 1\r\n", b"", g_e2e_body[0..g_e2e_body.len], &mut evp_st)
+    if evp_st != 200 || b_has(g_e2e_body[0..out_n], b"<!doctype html>") || !b_has(g_e2e_body[0..out_n], b"Cluster Watch Events") || !b_has(g_e2e_body[0..out_n], b"job.completed") {
+        kill_all_bg(); eprintln("FAIL: /ui/events partial nav check"); return 261
+    }
+
+    if http_post(a_cp, b"/mcp", b"mn-pull-tok", b"", b"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"get_cluster_events\",\"arguments\":{\"limit\":5}}}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"isError\":false") || !b_has(g_e2e_body[0..out_n], b"last_id") {
+        kill_all_bg(); eprintln("FAIL: MCP get_cluster_events: {}", str.from_bytes(g_e2e_body[0..out_n])); return 262
+    }
+    var mcp_ex_req: [512]u8
+    var mep = b_copy(mcp_ex_req[0..512], b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"exec_in_actor\",\"arguments\":{\"actor_id\":\"")
+    mep = mep + b_copy(mcp_ex_req[mep..512], exec_aid.as_bytes())
+    mep = mep + b_copy(mcp_ex_req[mep..512], b"\",\"argv\":[\"/bin/echo\",\"mcp-live-exec\"]}}}")
+    if http_post(a_cp, b"/mcp", b"mn-pull-tok", b"", mcp_ex_req[0..mep], &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"isError\":false") || !b_has(g_e2e_body[0..out_n], b"mcp-live-exec") {
+        kill_all_bg(); eprintln("FAIL: MCP exec_in_actor: {}", str.from_bytes(g_e2e_body[0..out_n])); return 263
+    }
+
+    var top_a: [5]str
+    top_a[0] = "top"; top_a[1] = "--server"; top_a[2] = a_cp; top_a[3] = "--token"; top_a[4] = "mn-pull-tok"
+    if run_bin(k8d, top_a[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"k8d top") || !b_has(g_e2e_out[0..out_n], b"nodes:") || !b_has(g_e2e_out[0..out_n], b"actors:") || !b_has(g_e2e_out[0..out_n], b"images:") {
+        kill_all_bg(); eprintln("FAIL: k8d top text: {}", str.from_bytes(g_e2e_out[0..out_n])); return 264
+    }
+    var top_ja: [6]str
+    top_ja[0] = "top"; top_ja[1] = "--server"; top_ja[2] = a_cp; top_ja[3] = "--token"; top_ja[4] = "mn-pull-tok"; top_ja[5] = "--json"
+    if run_bin(k8d, top_ja[0..6], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"mode\":\"remote\"") || !b_has(g_e2e_out[0..out_n], b"\"registry_images\":") || !b_has(g_e2e_out[0..out_n], b"\"recent_events\":") {
+        kill_all_bg(); eprintln("FAIL: k8d top json: {}", str.from_bytes(g_e2e_out[0..out_n])); return 265
     }
 
     kill_all_bg()

@@ -9,7 +9,7 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.9.0"
+const K8D_VERSION: str = "0.10.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -407,7 +407,7 @@ func try_discover_local_endpoint(dir: str, mut dst: []mut u8) -> usize uses /fs:
 }
 
 func is_autodiscover_cmd(sub: str) -> bool {
-    return sub == "ps" || sub == "run" || sub == "image" || sub == "status" ||
+    return sub == "ps" || sub == "top" || sub == "run" || sub == "image" || sub == "status" ||
         sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
@@ -956,6 +956,172 @@ func run_ps_cmd(cdir: str, t: &cluster.Tables, server_addr: str, token: str) -> 
     return 0
 }
 
+func count_json_arr_field(doc: []u8, field: []u8, target: []u8, mut total_out: &mut i64) -> i64 {
+    *total_out = 0i64
+    var matched = 0i64
+    if doc.len == 0 || doc[0] != 91u8 { return 0i64 }
+    var pos = json.SkipWs(doc, 1)
+    while pos < doc.len && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        *total_out = *total_out + 1i64
+        if target.len > 0 {
+            let ff = json.Field(obj, field)
+            if ff.err == 0 && ff.val.end - ff.val.start >= 2 {
+                if eq_bytes(obj[ff.val.start + 1..ff.val.end - 1], target) {
+                    matched = matched + 1i64
+                }
+            }
+        }
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    return matched
+}
+
+func run_top_cmd(cdir: str, server_addr: str, token: str, as_json: bool) -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var mode = "local"
+    var endpoint = cdir
+    var rev = 0i64
+    var nodes_total = 0i64
+    var nodes_ready = 0i64
+    var actors_total = 0i64
+    var actors_warm = 0i64
+    var actors_active = 0i64
+    var jobs_total = 0i64
+    var jobs_running = 0i64
+    var jobs_ok = 0i64
+    var images_total = 0i64
+    var ev_n = 0usize
+
+    if server_addr.len > 0 {
+        mode = "remote"
+        endpoint = server_addr
+        var st = 0i32
+        var rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/status", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("k8d top: request failed status={}", st)
+            return 1
+        }
+        let rf = json.Field(g_out[0..rn], b"revision")
+        if rf.err == 0 { rev = text.ParseInt(g_out[rf.val.start..rf.val.end]) ?? 0i64 }
+
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/nodes", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        if st >= 200 && st < 300 {
+            nodes_ready = count_json_arr_field(g_out[0..rn], b"status", b"Ready", &mut nodes_total)
+        }
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/actors", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        if st >= 200 && st < 300 {
+            actors_warm = count_json_arr_field(g_out[0..rn], b"state", b"warm", &mut actors_total)
+            var tmp_tot = 0i64
+            actors_active = count_json_arr_field(g_out[0..rn], b"state", b"active", &mut tmp_tot)
+        }
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/runs", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        if st >= 200 && st < 300 {
+            jobs_running = count_json_arr_field(g_out[0..rn], b"status", b"running", &mut jobs_total)
+            var tmp_tot = 0i64
+            jobs_ok = count_json_arr_field(g_out[0..rn], b"status", b"ok", &mut tmp_tot)
+        }
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/images", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        if st >= 200 && st < 300 {
+            let _ = count_json_arr_field(g_out[0..rn], b"", b"", &mut images_total)
+        }
+        ev_n = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/events?limit=5", token.as_bytes(), b"", b"", g_exec_out[0..g_exec_out.len], &mut st)
+        if st < 200 || st >= 300 { ev_n = 0 }
+    } else {
+        var t_top: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_top) {
+            eprintln("k8d top: failed to open state in {}", cdir)
+            return 1
+        }
+        rev = t_top.Revision as i64
+        var rn = cluster.WriteResourceJSON(&t_top, "nodes", g_out[0..g_out.len])
+        nodes_ready = count_json_arr_field(g_out[0..rn], b"status", b"Ready", &mut nodes_total)
+        rn = cluster.WriteResourceJSON(&t_top, "actors", g_out[0..g_out.len])
+        actors_warm = count_json_arr_field(g_out[0..rn], b"state", b"warm", &mut actors_total)
+        var tmp_tot = 0i64
+        actors_active = count_json_arr_field(g_out[0..rn], b"state", b"active", &mut tmp_tot)
+        rn = cluster.WriteResourceJSON(&t_top, "runs", g_out[0..g_out.len])
+        jobs_running = count_json_arr_field(g_out[0..rn], b"status", b"running", &mut jobs_total)
+        jobs_ok = count_json_arr_field(g_out[0..rn], b"status", b"ok", &mut tmp_tot)
+        rn = cluster.WriteResourceJSON(&t_top, "images", g_out[0..g_out.len])
+        let _ = count_json_arr_field(g_out[0..rn], b"", b"", &mut images_total)
+        var last_id = 0u64
+        ev_n = cluster.WriteClusterEventsJSON(0u64, 5usize, g_exec_out[0..g_exec_out.len], &mut last_id)
+    }
+
+    var ev_arr = b"[]"[0..2]
+    if ev_n > 0 {
+        let ef = json.Field(g_exec_out[0..ev_n], b"events")
+        if ef.err == 0 && ef.val.start < ev_n && g_exec_out[ef.val.start] == 91u8 {
+            ev_arr = g_exec_out[ef.val.start..ef.val.end]
+        }
+    }
+
+    if as_json {
+        var w = json.JsonInit(g_req_buf.len)
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"mode")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], mode.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"endpoint")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], endpoint.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"revision")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], rev)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"nodes")
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"total")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], nodes_total)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"ready")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], nodes_ready)
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"actors")
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"total")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], actors_total)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"warm")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], actors_warm)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"active")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], actors_active)
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"jobs")
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"total")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], jobs_total)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"running")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], jobs_running)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"ok")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], jobs_ok)
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"registry_images")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], images_total)
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"recent_events")
+        if w.pos + ev_arr.len < g_req_buf.len {
+            w.pos = w.pos + b_copy(g_req_buf[w.pos..g_req_buf.len], ev_arr)
+        } else {
+            json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+            json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        }
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        println("{}", str.from_bytes(g_req_buf[0..w.pos]))
+        return 0
+    }
+
+    println("k8d top  mode={}  endpoint={}  rev={}", mode, endpoint, rev)
+    println("nodes: {} ({} Ready)  actors: {} ({} warm, {} active)  jobs: {} ({} ok, {} running)  images: {}",
+        nodes_total, nodes_ready, actors_total, actors_warm, actors_active, jobs_total, jobs_ok, jobs_running, images_total)
+    println("recent events:")
+    if ev_n > 0 && ev_arr.len > 2 {
+        let _ = print_events_human(g_exec_out[0..ev_n])
+    } else {
+        println("  (none)")
+    }
+    return 0
+}
+
 func run_image_cmd(
     cdir: str,
     t: &mut cluster.Tables,
@@ -1357,7 +1523,7 @@ func run_remote_exec_cmd(
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -1839,6 +2005,10 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     if sub == "logs" && follow_logs && pos_cnt > 0 {
         return run_logs_follow(cdir, server_addr, token, pos_args[0], step_arg)
+    }
+
+    if sub == "top" {
+        return run_top_cmd(cdir, server_addr, token, format == "json")
     }
 
     if sub == "ps" {
