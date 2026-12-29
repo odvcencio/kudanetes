@@ -522,7 +522,8 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/nodes/drain" ||
         ps == "/api/v1/tokens/mint" ||
         ps == "/api/v1/jobs/approve" ||
-        ps == "/api/v1/jobs/cancel"
+        ps == "/api/v1/jobs/cancel" ||
+        ps == "/api/v1/images/gc"
 }
 
 func is_worker_allowed_route(ps: str) -> bool {
@@ -571,6 +572,21 @@ var g_srv_req: [2162688]u8
 var g_sse_body: [69632]u8
 var g_art_blob: [2097152]u8
 
+func srv_read_http_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw {
+    var have = 0usize
+    while have < buf.len {
+        let rr = net.read_timeout(conn, buf[have..buf.len], timeout_ms)
+        if rr.err != 0 || rr.val == 0 { return none }
+        have = have + rr.val
+        let m = http.ParseWire(buf[0..have])
+        if m.state < 0 { return none }
+        if m.state == 1 {
+            return some(http.ParseRequest(conn, buf[0..m.used], m))
+        }
+    }
+    return none
+}
+
 func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
@@ -597,7 +613,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
 
         let conn = net.accept_timeout(listener.fd, 50u32) ?? -1i32
         if conn < 0 { continue }
-        let req_opt = http.ReadRequest(conn, g_srv_req[0..g_srv_req.len], 8000)
+        let req_opt = srv_read_http_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
         if req_opt.is_none() {
             net.close(conn)
             continue
@@ -607,7 +623,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.6.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.7.0\"}")
+            net.close(conn)
+            continue
+        }
+        if ps == "/ui/registry" {
+            var rhdr_b: [1024]u8
+            var rhdr_n = 0usize
+            let rn = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], rhdr_b[0..1024], &mut rhdr_n)
+            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", rhdr_b[0..rhdr_n], g_http_resp[0..rn])
             net.close(conn)
             continue
         }
@@ -682,6 +706,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 net.close(conn)
                 continue
             }
+        }
+
+        if ps == "/api/v1/images/gc" && req.method == http.Method.Post {
+            let dr_q = query_param(req.target, b"dry_run")
+            let dry_run = c_eq(dr_q, b"1") || c_eq(dr_q, b"true") || c_eq(j_str(req.body, b"dry_run"), b"true")
+            let gn = GarbageCollectRegistry(cluster_dir, &t, dry_run, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..gn])
+            net.close(conn)
+            continue
         }
 
         let prev_rev = t.Revision

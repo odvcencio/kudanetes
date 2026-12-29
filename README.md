@@ -8,8 +8,8 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 
 ## Key Capabilities
 - **14-table DeltaDB state plane** (`ClusterNode`, `WorkerPool`, `ActorTemplate`, `Gateway`, `Actor`, `SandboxClaim`, `WorkflowRun`, `Checkpoint`, `Service`, `JobStep`, `CronJob`, `Artifact`, `Webhook`, `RegistryManifest`) with 11 secondary indexes, 256-slot watch ring, SSE streaming (`GET /api/v1/events?stream=1`), Prometheus metrics (`GET /metrics` incl. `kudanetes_registry_images_total`), and atomic `TBS1` CRC-32C snapshots.
-- **Built-in OCI Distribution Spec v2 Registry (`/v2/`) & Pure-Kuda USTAR Image Packer**: content-addressed blobs under `<cluster_dir>/registry/blobs/sha256/<hex>`, chunked uploads (`POST`/`PATCH`/`PUT` + `400 DIGEST_INVALID`), manifest `PUT`/`GET`/`HEAD`/`DELETE`, `/v2/_catalog`, `/v2/<repo>/tags/list`, zero-network-hop `local://<repo>:<tag>` resolution, and `k8d image <pack|push|ls|rm>` with zero Docker and zero `/usr/bin/tar`.
-- **Headache-free "Anti-K8s" UX**: `k8d up` auto-probes isolation (`cell` > `oci` > `namespace` > `local`), auto-generates a cluster token in `<dir>/.k8d/token` (or `--no-auth`), seeds local defaults, and serves Control Center (`/ui`), OCI Registry (`/v2/`), and MCP (`/mcp`); `k8d ps` prints cluster + registry state; `k8d run -- <cmd...>` runs one-liner jobs with zero YAML.
+- **Built-in OCI Distribution Spec v2 Registry (`/v2/`) & Pure-Kuda USTAR Image Packer**: content-addressed blobs under `<cluster_dir>/registry/blobs/sha256/<hex>`, unbounded streaming `GET` (`32 KiB` chunks) and chunked uploads (`POST`/`PATCH`/`PUT` in `512 KiB` chunks + `400 DIGEST_INVALID`), manifest `PUT`/`GET`/`HEAD`/`DELETE`, `/v2/_catalog`, `/v2/<repo>/tags/list`, registry GC (`k8d image gc [--dry-run] [--format json|text]`), zero-network-hop `local://<repo>:<tag>` resolution, and `k8d image <pack|push|ls|rm|gc>` with zero Docker and zero `/usr/bin/tar`.
+- **Headache-free "Anti-K8s" UX**: `k8d up` auto-probes isolation (`cell` > `oci` > `namespace` > `local`), auto-generates a cluster token in `<dir>/.k8d/token` (or `--no-auth`), writes `<dir>/.k8d/endpoint` for zero-flag client auto-discovery (bypass with `--local`), seeds local defaults, and serves Control Center (`/ui`), Registry UI (`/ui/registry`), OCI Registry (`/v2/`), and MCP (`/mcp`); `k8d init [dir]` scaffolds a starter project; `k8d logs <run_id> --follow|-f` streams step logs; `k8d ps` prints cluster + registry state; `k8d run -- <cmd...>` runs one-liner jobs with zero YAML.
 - **Real host-side `AF_UNIX` L7 egress server & per-exec Landlock confinement**: `egress.sock` serves non-blocking L7 egress requests before falling back to file spool; `k8d _cell-exec` applies irreversible Landlock rules inside the spawned child process only (RW inside `<ws>`, RO+X on system paths).
 - **Autonomous Raft failover & incremental WAL** (`deltadb.raft` + `RaftBallotTerm` / `RaftGrantVote` strict leader-term descent, `250 ms` heartbeats, majority-quorum leader election, incremental JSON row-delta replication via `POST /api/v1/raft/append` with `TBS1` snapshot fallback, follower `307` leader redirects, and constant-time `X-Kudanetes-Token` / `Authorization: Bearer` auth).
 - **6-tier kernel isolation**:
@@ -23,14 +23,14 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 - **Airgapped egress bridge & out-of-band secret injection**: `HeaderName:ENV_VAR` bindings in `Gateway.secrets` are withheld from sandbox env/disk and injected out-of-band by `POST /api/v1/egress/forward` and the container-mounted `/run/k8d/k8d egress-call` bridge (`403 EUS5102`, `402 EUS5101`, pure-Kuda HTTP/1.1 + `std.https` TLS 1.3 forwarding with zero `/usr/bin/curl`).
 - **HMAC-SHA256 webhook ingress**: `POST /api/v1/webhooks/<name>` authenticates `X-Hub-Signature-256` / `X-Kudanetes-Signature-256` in constant time against `os.env(secret_env)` and enqueues async `Job`s (`GET /api/v1/webhooks` lists triggers).
 - **Event-driven async `Job` engine**: non-blocking `net.accept_timeout` control loop running autonomous `ReconcileOnce` ticks, `202 Accepted` async jobs (`POST /api/v1/jobs/submit?async=1`), per-step retries, timeouts, approval gates (`kudanetes approve`), cancellation (`kudanetes cancel`), and step logs (`kudanetes logs`).
-- **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 15 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`, `k8d_put_artifact`, `k8d_get_artifact`, `k8d_drain_node`, `list_webhooks`, `list_registry_images`).
+- **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 16 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`, `k8d_put_artifact`, `k8d_get_artifact`, `k8d_drain_node`, `list_webhooks`, `list_registry_images`, `run_oneshot_job`).
 - **Node maintenance, heartbeats & `Service` autoscaling**: periodic `kudlet` heartbeats (`POST /api/v1/nodes/heartbeat`), zero-downtime `cordon`/`uncordon`/`drain` (`POST /api/v1/nodes/*`), `Service` `min_scale` pre-warming, and remote `--server` CLI mode with automatic `307` Raft follower redirects.
 - **Native `CronJob`s & content-addressed `Artifact` store**: periodic scheduled jobs (`kind: CronJob`) and SHA-256 artifact blobs (`POST/GET /api/v1/artifacts`, `kudanetes artifacts`).
 - **Recursive `EUSB1` workspace bundles & read-only `ConfigMap` sync**: nested subdirectory bundling (depth `<= 4`, traversal-safe unpacking) and symlink-aware `manifests/` auto-sync tracking digests in `<cluster_dir>/manifest_state/`.
 - **Pure-Kuda rootfs cache & OCI v2 puller**: `dir:`, `/`, `tar:` (`.tar` and `.tar.gz` via `std.tar` + `std.flate`), `cell:`, and `oci://`/`http://`/`https://` (`std.https`, `kudanetes images pull|list`, `/kudlet/v1/image/put`).
 - **Drop-in `manifests/` auto-sync**: multi-document YAML/`.k8d`/JSON loader with SHA-256 digest tracking applied automatically on boot and `reconcile`.
 - **Scale-to-zero `Service` mesh & wake-on-request**: transparent checkpoint restore on invoke and live cross-node actor migration.
-- **Shimu SSR + partial-navigation UI**: `/ui`, `/ui/actors`, `/ui/jobs`, `/ui/gateways`, `/ui/mcp`, and `/ui/events` (`X-Shimu-Nav: 1`).
+- **Shimu SSR + partial-navigation UI**: `/ui`, `/ui/actors`, `/ui/jobs`, `/ui/registry`, `/ui/gateways`, `/ui/mcp`, and `/ui/events` (`X-Shimu-Nav: 1`).
 
 ## Quickstart
 
@@ -41,10 +41,13 @@ kuda run build.kd -- build
 ./dist/kudanetes self-check
 
 # Zero-config "anti-k8s" quickstart
-./dist/k8d up --listen 127.0.0.1:6443
-./dist/k8d image push demo:v1 ./my-rootfs-dir
+./dist/k8d init ./my-app
+./dist/k8d up --dir ./my-app --listen 127.0.0.1:6443
+./dist/k8d image push demo:v1 ./my-app/rootfs
 ./dist/k8d image ls
+./dist/k8d image gc --dry-run
 ./dist/k8d run -- /bin/echo hello-anti-k8s
+./dist/k8d logs <run-id> --follow
 ./dist/k8d ps
 
 # Declarative YAML manifests & rootless OCI sandboxes

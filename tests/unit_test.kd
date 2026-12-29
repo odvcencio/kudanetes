@@ -115,7 +115,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.6.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.7.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -249,6 +249,46 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if sock_ok {
         cluster.StopActorEgressSocket(b"a1")
     }
+
+    // v0.7.0: Registry GC (--dry-run keeps orphan + stale upload, real GC deletes only orphans).
+    let gc_dir = "/tmp/k8d_ut_gc"
+    let _ = fs.mkdir_all("/tmp/k8d_ut_gc/registry/blobs/sha256")
+    let _ = fs.mkdir_all("/tmp/k8d_ut_gc/registry/uploads")
+    var gdig: [72]u8
+    if !cluster.PushTarToLocalRegistry(gc_dir, &mut t, b"gcapp", b"v1", "/tmp/k8d_ut_img/hello.txt", 2000i64, gdig[0..72]) { return 970 }
+    // Plant an orphan blob (valid 64-char hex) and a stale upload file.
+    let orphan_p = "/tmp/k8d_ut_gc/registry/blobs/sha256/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let _ = fs.write_file(orphan_p, b"orphan-blob-data")
+    let stale_p = "/tmp/k8d_ut_gc/registry/uploads/stale-upload-1"
+    let _ = fs.write_file(stale_p, b"stale-part")
+    var gc_out: [1024]u8
+    let gcn_dry = cluster.GarbageCollectRegistry(gc_dir, &t, true, gc_out[0..1024])
+    if gcn_dry == 0 || !cluster.BytesHasSub(gc_out[0..gcn_dry], b"\"deleted\":2") || !cluster.BytesHasSub(gc_out[0..gcn_dry], b"\"dry_run\":true") { return 971 }
+    if !fs.exists(orphan_p) || !fs.exists(stale_p) { return 972 }
+    let gcn_real = cluster.GarbageCollectRegistry(gc_dir, &t, false, gc_out[0..1024])
+    if gcn_real == 0 || !cluster.BytesHasSub(gc_out[0..gcn_real], b"\"deleted\":2") || !cluster.BytesHasSub(gc_out[0..gcn_real], b"\"dry_run\":false") { return 973 }
+    if fs.exists(orphan_p) || fs.exists(stale_p) { return 974 }
+    let gcn_zero = cluster.GarbageCollectRegistry(gc_dir, &t, false, gc_out[0..1024])
+    if gcn_zero == 0 || !cluster.BytesHasSub(gc_out[0..gcn_zero], b"\"deleted\":0") { return 975 }
+
+    // v0.7.0: /ui/registry Shimu page + nav link + 16 tools header on /ui/mcp.
+    let reg_req = b"GET /ui/registry HTTP/1.1\r\nHost: x\r\n\r\n"
+    let rgn_len = cluster.RenderClusterShimuPage(reg_req, 27usize, "/ui/registry", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if rgn_len < 100 || !cluster.BytesHasSub(html[0..rgn_len], b"gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"k8d run --image gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"/ui/registry") { return 976 }
+    let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (16 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") { return 977 }
+
+    // v0.7.0: 16th MCP tool run_oneshot_job (missing argv error + valid execution).
+    let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
+    if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") { return 978 }
+    let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.7.0") { return 979 }
+    let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
+    let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
+    if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
+    let ro_ok = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{\"argv\":[\"/bin/echo\",\"mcp-oneshot-ok\"]}}}", 2000i64, mcp_resp[0..32768])
+    if ro_ok == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_ok], b"mcp-oneshot-ok") || !cluster.BytesHasSub(mcp_resp[0..ro_ok], b"run_id") || !cluster.BytesHasSub(mcp_resp[0..ro_ok], b"\"isError\":false") { return 981 }
+    let _ = cluster.DeleteLocalRegistryImage(gc_dir, &mut t, b"gcapp", b"v1")
     return 0
 }
 

@@ -1,10 +1,11 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.6.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.7.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
 import (
     kudanetes.cluster
     std.crypto
+    std.fs as stdfs
     std.http
     std.json
     std.text
@@ -17,6 +18,8 @@ var g_e2e_tar: [65536]u8
 var g_e2e_gz: [65536]u8
 var g_e2e_pids: [32]i32
 var g_e2e_pid_cnt: usize = 0
+var g_e2e_big_blk: [65536]u8
+var g_e2e_dl_chunk: [32768]u8
 
 func sha256_bytes(data: []u8, mut out: []mut u8) -> usize {
     var d: crypto.Sha256Digest
@@ -71,6 +74,15 @@ func read_file_all(path: str, mut dst: []mut u8) -> i64 uses /fs:ro {
     }
     fs.close(fd)
     return n as i64
+}
+
+func wait_pid(pid: i32, mut rc_out: &mut i32) uses /proc:exec, /clock:ro {
+    *rc_out = 1i32
+    for _ in 0usize..500 {
+        let wr = proc.wait_nb(pid, rc_out)
+        if wr.err == 0 && wr.val { return }
+        cluster.WaitPollMs(10u32)
+    }
 }
 
 func run_bin(bin: str, args: []str, timeout_ms: u32, mut out_len: &mut usize) -> i32 uses /proc:exec {
@@ -419,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.6.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.7.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -764,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.6.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.7.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -1374,6 +1386,224 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         if run_bin(k8d, ll_a[0..5], 10000u32, &mut out_n) != 0 || !fs.exists(ll_in_f) || fs.exists(ll_out_f) {
             kill_all_bg(); eprintln("FAIL: _cell-exec Landlock confinement: {}", str.from_bytes(g_e2e_out[0..out_n])); return 185
         }
+    }
+
+    // 15. v0.7.0: Streaming > 2.5 MiB blob push (chunked PATCH) + streaming GET download + exact SHA-256 verification.
+    var big_path_b: [512]u8
+    let big_path = join_p(tmp, "big_layer.bin", big_path_b[0..512])
+    var dl_path_b: [512]u8
+    let dl_path = join_p(tmp, "big_layer.dl", dl_path_b[0..512])
+    fs.unlink(big_path)
+    let big_fd = fs.open_rw(big_path) ?? -1i32
+    if big_fd < 0 { kill_all_bg(); eprintln("FAIL: create big_layer.bin"); return 186 }
+    for bi in 0usize..42 {
+        for bj in 0usize..65536 {
+            g_e2e_big_blk[bj] = (((bi * 37usize) + bj) & 255usize) as u8
+        }
+        let _ = fs.pwrite(big_fd, (bi as u64) * 65536u64, g_e2e_big_blk[0..65536])
+    }
+    fs.close(big_fd)
+    var big_hex: [64]u8
+    let bsh = stdfs.Sha256File(big_path, big_hex[0..64])
+    if bsh.err != 0 || bsh.val != 64 { kill_all_bg(); eprintln("FAIL: sha256 big_layer.bin"); return 187 }
+    var big_mdig: [72]u8
+    if !cluster.PushTarToRemoteRegistry(a_up, b"", b"big", b"v1", big_path, big_mdig[0..72]) {
+        kill_all_bg(); eprintln("FAIL: streaming PushTarToRemoteRegistry >2.5MiB"); return 188
+    }
+    // Stream GET /v2/big/blobs/sha256:<big_hex> directly to dl_path (no 2 MiB HttpCall cap!)
+    var dl_req_b: [512]u8
+    var drp = b_copy(dl_req_b[0..512], b"GET /v2/big/blobs/sha256:")
+    drp = drp + b_copy(dl_req_b[drp..512], big_hex[0..64])
+    drp = drp + b_copy(dl_req_b[drp..512], b" HTTP/1.1\r\nHost: ")
+    drp = drp + b_copy(dl_req_b[drp..512], a_up.as_bytes())
+    drp = drp + b_copy(dl_req_b[drp..512], b"\r\nConnection: close\r\n\r\n")
+    let dl_conn = net.dial_timeout(a_up, 2000u32) ?? -1i32
+    if dl_conn < 0 { kill_all_bg(); eprintln("FAIL: dial for big GET"); return 189 }
+    let _ = net.write_timeout(dl_conn, dl_req_b[0..drp], 5000u32)
+    fs.unlink(dl_path)
+    let dl_fd = fs.open_rw(dl_path) ?? -1i32
+    var hdr_buf: [4096]u8
+    var hdr_len = 0usize
+    var hdr_done = false
+    var dl_off = 0u64
+    while true {
+        let rr = net.read_timeout(dl_conn, g_e2e_dl_chunk[0..32768], 10000u32)
+        if rr.err != 0 || rr.val == 0 { break }
+        if !hdr_done {
+            var k = 0usize
+            while k < rr.val && !hdr_done {
+                if hdr_len < 4096 {
+                    hdr_buf[hdr_len] = g_e2e_dl_chunk[k]
+                    hdr_len = hdr_len + 1
+                }
+                k = k + 1
+                if hdr_len >= 4 && hdr_buf[hdr_len - 4] == 13u8 && hdr_buf[hdr_len - 3] == 10u8 && hdr_buf[hdr_len - 2] == 13u8 && hdr_buf[hdr_len - 1] == 10u8 {
+                    hdr_done = true
+                    if k < rr.val {
+                        let rem = rr.val - k
+                        let _ = fs.pwrite(dl_fd, dl_off, g_e2e_dl_chunk[k..rr.val])
+                        dl_off = dl_off + (rem as u64)
+                    }
+                }
+            }
+        } else {
+            let _ = fs.pwrite(dl_fd, dl_off, g_e2e_dl_chunk[0..rr.val])
+            dl_off = dl_off + (rr.val as u64)
+        }
+    }
+    net.close(dl_conn)
+    fs.close(dl_fd)
+    var dl_hex: [64]u8
+    let dsh = stdfs.Sha256File(dl_path, dl_hex[0..64])
+    if dl_off != 42u64 * 65536u64 || dsh.err != 0 || !b_eq(big_hex[0..64], dl_hex[0..64]) {
+        kill_all_bg(); eprintln("FAIL: streaming GET >2.5MiB size={} sha_match={}", dl_off, b_eq(big_hex[0..64], dl_hex[0..64])); return 190
+    }
+
+    // 16. v0.7.0: k8d image gc (--dry-run keeps orphans, real gc deletes unreferenced blobs & keeps referenced 6 blobs)
+    var gc_orphan_b: [512]u8
+    let gc_orphan = join_p(up_dir, ".eusocia/cluster/registry/blobs/sha256/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", gc_orphan_b[0..512])
+    let _ = fs.write_file(gc_orphan, b"e2e-orphan-data")
+    var gc_dry_a7: [7]str
+    gc_dry_a7[0] = "image"; gc_dry_a7[1] = "gc"; gc_dry_a7[2] = "--dir"; gc_dry_a7[3] = up_dir; gc_dry_a7[4] = "--dry-run"; gc_dry_a7[5] = "--format"; gc_dry_a7[6] = "json"
+    if run_bin(k8d, gc_dry_a7[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"kept\":6") || !b_has(g_e2e_out[0..out_n], b"\"deleted\":3") || !b_has(g_e2e_out[0..out_n], b"\"dry_run\":true") || !fs.exists(gc_orphan) {
+        kill_all_bg(); eprintln("FAIL: k8d image gc --dry-run: {}", str.from_bytes(g_e2e_out[0..out_n])); return 191
+    }
+    var gc_real_a: [6]str
+    gc_real_a[0] = "image"; gc_real_a[1] = "gc"; gc_real_a[2] = "--dir"; gc_real_a[3] = up_dir; gc_real_a[4] = "--format"; gc_real_a[5] = "json"
+    if run_bin(k8d, gc_real_a[0..6], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"kept\":6") || !b_has(g_e2e_out[0..out_n], b"\"deleted\":3") || !b_has(g_e2e_out[0..out_n], b"\"dry_run\":false") || fs.exists(gc_orphan) {
+        kill_all_bg(); eprintln("FAIL: k8d image gc real: {}", str.from_bytes(g_e2e_out[0..out_n])); return 192
+    }
+    if run_bin(k8d, gc_real_a[0..6], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"kept\":6") || !b_has(g_e2e_out[0..out_n], b"\"deleted\":0") {
+        kill_all_bg(); eprintln("FAIL: k8d image gc idempotent: {}", str.from_bytes(g_e2e_out[0..out_n])); return 192
+    }
+    var big_blob_p_b: [512]u8
+    var bbp = b_copy(big_blob_p_b[0..512], up_dir.as_bytes())
+    bbp = bbp + b_copy(big_blob_p_b[bbp..512], b"/.eusocia/cluster/registry/blobs/sha256/")
+    bbp = bbp + b_copy(big_blob_p_b[bbp..512], big_hex[0..64])
+    if !fs.exists(str.from_bytes(big_blob_p_b[0..bbp])) {
+        kill_all_bg(); eprintln("FAIL: k8d image gc deleted referenced >2.5MiB blob!"); return 193
+    }
+
+    // 17. v0.7.0: Dedicated /ui/registry page & 16th MCP tool run_oneshot_job over HTTP
+    if http_get_st(a_up, b"/ui/registry", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"demo:v1") || !b_has(g_e2e_body[0..out_n], b"k8d run --image demo:v1") {
+        kill_all_bg(); eprintln("FAIL: /ui/registry"); return 194
+    }
+    var mcp_st = 0i32
+    let mcp_req_body = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{\"argv\":[\"/bin/echo\",\"http-oneshot-ok\"]}}}"
+    let mcp_n = cluster.HttpCall(a_up, b"POST", b"/mcp", b"", b"application/json", mcp_req_body, g_e2e_body[0..g_e2e_body.len], &mut mcp_st)
+    if mcp_st != 200 || !b_has(g_e2e_body[0..mcp_n], b"http-oneshot-ok") || !b_has(g_e2e_body[0..mcp_n], b"run_id") {
+        kill_all_bg(); eprintln("FAIL: HTTP MCP run_oneshot_job st={} body={}", mcp_st, str.from_bytes(g_e2e_body[0..mcp_n])); return 195
+    }
+
+    // 18. v0.7.0: k8d init starter scaffold
+    var init_dir_b: [512]u8
+    let init_dir = join_p(tmp, "starter", init_dir_b[0..512])
+    var init_a: [2]str
+    init_a[0] = "init"; init_a[1] = init_dir
+    if run_bin(k8d, init_a[0..2], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d init: {}", str.from_bytes(g_e2e_out[0..out_n])); return 196
+    }
+    var ij_b: [512]u8
+    var ir_b: [512]u8
+    var im_b: [512]u8
+    if !fs.exists(join_p(init_dir, "job.json", ij_b[0..512])) ||
+        !fs.exists(join_p(init_dir, "rootfs/hello.txt", ir_b[0..512])) ||
+        !fs.exists(join_p(init_dir, "README.md", im_b[0..512])) {
+        kill_all_bg(); eprintln("FAIL: k8d init missing starter files"); return 197
+    }
+
+    // 19. v0.7.0: Zero-flag auto-discovery (with auth ENABLED!) + k8d logs --follow
+    var auto_dir_b: [512]u8
+    let auto_dir = join_p(tmp, "auto_up", auto_dir_b[0..512])
+    var p_auto = base_port + 22
+    var a_auto_b: [64]u8
+    let a_auto = fmt_addr(p_auto, a_auto_b[0..64])
+    var auto_pf_b: [512]u8
+    let auto_pf = join_p(tmp, "auto.pid", auto_pf_b[0..512])
+    var auto_up_args: [6]str
+    auto_up_args[0] = k8d; auto_up_args[1] = "up"; auto_up_args[2] = "--dir"; auto_up_args[3] = auto_dir; auto_up_args[4] = "--listen"; auto_up_args[5] = a_auto
+    let _ = spawn_bg(auto_pf, auto_up_args[0..6])
+    if !wait_http(a_auto, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: auto k8d up boot"); return 198
+    }
+    var ep_p_b: [512]u8
+    var tk_p_b: [512]u8
+    if !fs.exists(join_p(auto_dir, ".k8d/endpoint", ep_p_b[0..512])) ||
+        !fs.exists(join_p(auto_dir, ".k8d/token", tk_p_b[0..512])) {
+        kill_all_bg(); eprintln("FAIL: k8d up missing .k8d/endpoint or .k8d/token"); return 199
+    }
+    // Run `k8d ps` and `k8d run -- /bin/echo auto-ok` with cwd=auto_dir and ZERO --server/--token flags!
+    var abs_k8d_b: [512]u8
+    var abs_k8d = k8d
+    if k8d.len > 0 && k8d.as_bytes()[0] != 47u8 {
+        let cwd_s = os.env("PWD") ?? ""
+        if cwd_s.len > 0 {
+            abs_k8d = join_p(cwd_s, k8d, abs_k8d_b[0..512])
+        }
+    }
+    var z_out_b: [512]u8
+    let z_out = join_p(tmp, "zps.out", z_out_b[0..512])
+    var z_ps_a: [1]str
+    z_ps_a[0] = "ps"
+    var empty_envs: [0]str
+    let zp1 = proc.start(abs_k8d, z_ps_a[0..1], empty_envs[0..0], auto_dir, "", z_out, z_out)
+    var zrc1 = 1i32
+    if zp1.err == 0 {
+        wait_pid(zp1.val, &mut zrc1)
+    }
+    var zbuf: [16384]u8
+    let zn1 = read_file_all(z_out, zbuf[0..16384])
+    if zrc1 != 0 || zn1 <= 0 || !b_has(zbuf[0..zn1 as usize], b"Nodes") {
+        kill_all_bg(); eprintln("FAIL: zero-flag k8d ps rc={}", zrc1); return 200
+    }
+    var z_run_a: [4]str
+    z_run_a[0] = "run"; z_run_a[1] = "--"; z_run_a[2] = "/bin/echo"; z_run_a[3] = "auto-ok"
+    let z_out2 = join_p(tmp, "zrun.out", z_out_b[0..512])
+    let zp2 = proc.start(abs_k8d, z_run_a[0..4], empty_envs[0..0], auto_dir, "", z_out2, z_out2)
+    var zrc2 = 1i32
+    if zp2.err == 0 {
+        wait_pid(zp2.val, &mut zrc2)
+    }
+    let zn2 = read_file_all(z_out2, zbuf[0..16384])
+    if zrc2 != 0 || zn2 <= 0 || !b_has(zbuf[0..zn2 as usize], b"auto-ok") {
+        kill_all_bg(); eprintln("FAIL: zero-flag k8d run rc={} out={}", zrc2, str.from_bytes(zbuf[0..zn2 as usize])); return 201
+    }
+    // Extract run_id from auto-discovered `k8d get runs -o json` and verify `k8d logs <run_id> --follow`!
+    var z_get_a: [4]str
+    z_get_a[0] = "get"; z_get_a[1] = "runs"; z_get_a[2] = "-o"; z_get_a[3] = "json"
+    let z_out3 = join_p(tmp, "zget.out", z_out_b[0..512])
+    let zp3 = proc.start(abs_k8d, z_get_a[0..4], empty_envs[0..0], auto_dir, "", z_out3, z_out3)
+    var zrc3 = 1i32
+    if zp3.err == 0 {
+        wait_pid(zp3.val, &mut zrc3)
+    }
+    let zn3 = read_file_all(z_out3, zbuf[0..16384])
+    var auto_rid_b: [64]u8
+    var auto_rid_n = 0usize
+    if zn3 > 2 && zbuf[0] == 91u8 {
+        let rv = json.ReadValue(zbuf[0..zn3 as usize], json.SkipWs(zbuf[0..zn3 as usize], 1))
+        if rv.err == 0 {
+            let rf = json.Field(zbuf[rv.val.start..rv.val.end], b"run_id")
+            if rf.err == 0 && rf.val.end - rf.val.start >= 2 {
+                let obj = zbuf[rv.val.start..rv.val.end]
+                auto_rid_n = b_copy(auto_rid_b[0..64], obj[rf.val.start + 1..rf.val.end - 1])
+            }
+        }
+    }
+    if auto_rid_n == 0 {
+        kill_all_bg(); eprintln("FAIL: extract run_id from k8d get runs"); return 202
+    }
+    var z_logs_a: [3]str
+    z_logs_a[0] = "logs"; z_logs_a[1] = str.from_bytes(auto_rid_b[0..auto_rid_n]); z_logs_a[2] = "--follow"
+    let z_out4 = join_p(tmp, "zlogs.out", z_out_b[0..512])
+    let zp4 = proc.start(abs_k8d, z_logs_a[0..3], empty_envs[0..0], auto_dir, "", z_out4, z_out4)
+    var zrc4 = 1i32
+    if zp4.err == 0 {
+        wait_pid(zp4.val, &mut zrc4)
+    }
+    let zn4 = read_file_all(z_out4, zbuf[0..16384])
+    if zrc4 != 0 || zn4 <= 0 || !b_has(zbuf[0..zn4 as usize], b"auto-ok") {
+        kill_all_bg(); eprintln("FAIL: k8d logs --follow rc={} out={}", zrc4, str.from_bytes(zbuf[0..zn4 as usize])); return 203
     }
 
     kill_all_bg()
