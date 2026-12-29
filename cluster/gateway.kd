@@ -571,7 +571,7 @@ var g_srv_req: [2162688]u8
 var g_sse_body: [69632]u8
 var g_art_blob: [2097152]u8
 
-func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
         eprintln("kudanetes server: bind failed on {}", listen_addr)
@@ -607,7 +607,17 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.5.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.6.0\"}")
+            net.close(conn)
+            continue
+        }
+        if ps == "/v2" || str.starts_with(ps, "/v2/") {
+            let prev_reg_rev = t.Revision
+            let _ = HandleRegistryHTTP(cluster_dir, &mut t, conn, &req, g_srv_req[0..g_srv_req.len], now_ms)
+            if t.Revision != prev_reg_rev {
+                let _ = Save(cluster_dir)
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_reg_rev, t.Revision)
+            }
             net.close(conn)
             continue
         }

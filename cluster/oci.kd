@@ -228,7 +228,7 @@ func PrepareCrunBundle(
     mut oci_dir_len: &mut usize,
     mut cid_out: []mut u8,
     mut cid_len: &mut usize,
-) -> bool uses /fs:rw, /proc:exec, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     *oci_dir_len = 0
     *cid_len = 0
     var gid = 1000u64
@@ -261,6 +261,7 @@ func PrepareCrunBundle(
 
     var eg_dir_b: [512]u8
     let eg_dir_n = PrepareActorEgressSpool(cluster_dir, actor_id, eg_dir_b[0..512])
+    let _ = StartActorEgressSocket(cluster_dir, actor_id)
     let eg_abs = abs_path_for_mount(str.from_bytes(eg_dir_b[0..eg_dir_n]), g_oci_eg_abs[0..640])
 
     let ws_abs = abs_path_for_mount(ws, g_oci_ws_abs[0..640])
@@ -511,7 +512,7 @@ func exec_via_crun_oci(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     *out_len = 0
     if !fs.exists("/usr/bin/crun") {
         let msg = b"EUS5201: /usr/bin/crun not found for oci isolation"
@@ -559,7 +560,7 @@ func exec_via_cells(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     let bin = find_cells_bin()
     if bin.len == 0 {
         return exec_via_crun_oci(cluster_dir, actor_id, ws, b"", argv, env_extras, airgap, out_buf, out_len)
@@ -635,7 +636,7 @@ func exec_via_runsc_gvisor(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     *out_len = 0
     let runsc_bin = find_runsc_bin()
     if runsc_bin.len == 0 {
@@ -752,7 +753,8 @@ func deltadb_set_int_rev(t: &mut Tables, row: i32, cid: i32, val: i64) -> i32 {
     return storage.TblSetCell(row, 7, fmt_u64(rev, nb[0..32]))
 }
 
-func StopActorSession(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec {
+func StopActorSession(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec, /net:rw {
+    StopActorEgressSocket(actor_id)
     var cid_path_b: [512]u8
     let cid_path = session_cid_path(cluster_dir, actor_id, cid_path_b[0..512])
     if !fs.exists(cid_path) { return }

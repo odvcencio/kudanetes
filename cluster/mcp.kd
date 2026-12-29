@@ -1,5 +1,5 @@
 // Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over POST /mcp.
-// Exposes 14 Kudanetes sandbox, job, artifact, node, service, webhook, and gateway primitives directly to
+// Exposes 15 Kudanetes sandbox, job, artifact, node, service, webhook, registry, and gateway primitives directly to
 // orchestrator agents with zero external glue code.
 pkg cluster
 
@@ -86,6 +86,7 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"k8d_get_artifact", b"Fetch a stored artifact blob and metadata by key.", b"{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_drain_node", b"Cordon a node and checkpoint+suspend its active actors for safe evacuation.", b"{\"type\":\"object\",\"properties\":{\"node_id\":{\"type\":\"string\"}},\"required\":[\"node_id\"]}")
     mcp_add_tool_desc(&mut w, dst, b"list_webhooks", b"List configured HMAC-SHA256 webhook ingress triggers and trigger counts.", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"list_registry_images", b"List images stored in the built-in OCI v2 container registry.", b"{\"type\":\"object\",\"properties\":{}}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -143,7 +144,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.5.0")
+        json.StrVal(&mut w, resp_out, b"0.6.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -388,6 +389,11 @@ func HandleMCPRequest(
         }
         if c_eq(tname, b"list_webhooks") {
             let n = WriteResourceJSON(t, "webhooks", g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
+            return w.pos
+        }
+        if c_eq(tname, b"list_registry_images") {
+            let n = WriteResourceJSON(t, "images", g_mcp_inner[0..g_mcp_inner.len])
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
             return w.pos
         }

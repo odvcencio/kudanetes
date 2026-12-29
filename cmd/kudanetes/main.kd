@@ -8,7 +8,7 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.5.0"
+const K8D_VERSION: str = "0.6.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -295,13 +295,348 @@ func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> 
     return 0
 }
 
-func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func auto_probe_isolation() -> str uses /fs:ro, /proc:exec {
+    if cluster.CellAvailable() { return "cell" }
+    if fs.exists("/usr/bin/crun") { return "oci" }
+    if fs.exists("/usr/bin/unshare") { return "namespace" }
+    return "local"
+}
+
+func load_or_create_token(dir: str, mut dst: []mut u8) -> usize uses /fs:rw, /rand:ro {
+    var kdir_b: [512]u8
+    let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
+    let _ = fs.mkdir_all(kdir)
+    var tpath_b: [512]u8
+    let tpath = join_dir(kdir, b"token", tpath_b[0..512])
+    if fs.exists(tpath) {
+        let n = read_all(tpath, dst)
+        if n > 0 {
+            var trimmed = n as usize
+            while trimmed > 0 && (dst[trimmed - 1] == 10u8 || dst[trimmed - 1] == 13u8 || dst[trimmed - 1] == 32u8) {
+                trimmed = trimmed - 1
+            }
+            if trimmed > 0 { return trimmed }
+        }
+    }
+    var rnd: [16]u8
+    let _ = os.random(rnd[0..16])
+    let hex = b"0123456789abcdef"
+    var p = 0usize
+    for i in 0usize..16 {
+        if p + 2 <= dst.len {
+            let b = rnd[i]
+            dst[p] = hex[(b >> 4) as usize]
+            dst[p + 1] = hex[(b & 15u8) as usize]
+            p = p + 2
+        }
+    }
+    let _ = fs.write_file(tpath, dst[0..p])
+    return p
+}
+
+func seed_local_defaults(t: &mut cluster.Tables, iso: str, allowlist: str, budget_micros: i64, now_ms: i64) -> bool {
+    var seeded = false
+    if cluster.FindRowByKey(t.Nodes, b"local-node") < 0 {
+        let _ = cluster.UpsertNode(t, b"local-node", b"127.0.0.1", 16, 0, iso.as_bytes(), now_ms, b"Ready")
+        seeded = true
+    }
+    if cluster.FindRowByKey(t.WorkerPools, b"default") < 0 {
+        let _ = cluster.UpsertPool(t, b"default", iso.as_bytes(), 0, 16, b"Ready")
+        seeded = true
+    }
+    if cluster.FindRowByKey(t.Gateways, b"default-egress") < 0 {
+        var al = allowlist.as_bytes()
+        if al.len == 0 { al = b"*" }
+        let _ = cluster.UpsertGateway(t, b"default-egress", al, b"", budget_micros, 0)
+        seeded = true
+    }
+    if cluster.FindRowByKey(t.Templates, b"default") < 0 {
+        let _ = cluster.UpsertTemplate(t, b"default", b"local", b"", b"default-egress", b"default", 60000, b"", b"local,sh")
+        seeded = true
+    }
+    return seeded
+}
+
+func print_ps_section(title: str, json_buf: []u8) uses /io/stdout:wo {
+    println("=== {} ===", title)
+    if json_buf.len < 2 || json_buf[0] != 91u8 {
+        println("  (none)")
+        return
+    }
+    var pos = json.SkipWs(json_buf, 1)
+    var count = 0usize
+    while pos < json_buf.len && json_buf[pos] != 93u8 {
+        if json_buf[pos] == 44u8 { pos = json.SkipWs(json_buf, pos + 1); continue }
+        let rv = json.ReadValue(json_buf, pos)
+        if rv.err != 0 { break }
+        println("  {}", str.from_bytes(json_buf[rv.val.start..rv.val.end]))
+        count = count + 1
+        pos = json.SkipWs(json_buf, rv.val.end)
+    }
+    if count == 0 { println("  (none)") }
+}
+
+func run_ps_cmd(cdir: str, t: &cluster.Tables, server_addr: str, token: str) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
+    let _ = cdir
+    var st = 0i32
+    var rn = 0usize
+    if server_addr.len > 0 {
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/nodes", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        print_ps_section("Nodes", g_out[0..rn])
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/actors", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        print_ps_section("Actors", g_out[0..rn])
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/runs", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        print_ps_section("Jobs", g_out[0..rn])
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/services", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        print_ps_section("Services", g_out[0..rn])
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/images", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        print_ps_section("Registry Images", g_out[0..rn])
+        return 0
+    }
+    rn = cluster.WriteResourceJSON(t, "nodes", g_out[0..g_out.len])
+    print_ps_section("Nodes", g_out[0..rn])
+    rn = cluster.WriteResourceJSON(t, "actors", g_out[0..g_out.len])
+    print_ps_section("Actors", g_out[0..rn])
+    rn = cluster.WriteResourceJSON(t, "runs", g_out[0..g_out.len])
+    print_ps_section("Jobs", g_out[0..rn])
+    rn = cluster.WriteResourceJSON(t, "services", g_out[0..g_out.len])
+    print_ps_section("Services", g_out[0..rn])
+    rn = cluster.WriteResourceJSON(t, "images", g_out[0..g_out.len])
+    print_ps_section("Registry Images", g_out[0..rn])
+    return 0
+}
+
+func run_image_cmd(
+    cdir: str,
+    t: &mut cluster.Tables,
+    server_addr: str,
+    token: str,
+    pos_args: []str,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if pos_args.len == 0 || pos_args[0] == "ls" || pos_args[0] == "list" {
+        if server_addr.len > 0 {
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/images", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st <= 0 { eprintln("k8d image ls: request failed"); return 1 }
+            println("{}", str.from_bytes(g_out[0..rn]))
+            return 0
+        }
+        let n = cluster.WriteResourceJSON(t, "images", g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if pos_args[0] == "pack" {
+        if pos_args.len < 3 {
+            eprintln("usage: k8d image pack <src_dir> <out.tar>")
+            return 2
+        }
+        if !cluster.PackDirToTar(pos_args[1], pos_args[2]) {
+            eprintln("k8d image pack: failed to pack {} -> {}", pos_args[1], pos_args[2])
+            return 1
+        }
+        println("packed {} -> {}", pos_args[1], pos_args[2])
+        return 0
+    }
+    if pos_args[0] == "push" {
+        if pos_args.len < 3 {
+            eprintln("usage: k8d image push <repo>:<tag> <dir-or-tar> [--dir <dir>] [--server <addr>] [--token <tok>]")
+            return 2
+        }
+        var repo_b: [128]u8
+        var repo_n = 0usize
+        var tag_b: [128]u8
+        var tag_n = 0usize
+        if !cluster.ParseImageRepoTag(pos_args[1].as_bytes(), repo_b[0..128], &mut repo_n, tag_b[0..128], &mut tag_n) {
+            eprintln("k8d image push: invalid image ref {}", pos_args[1])
+            return 2
+        }
+        let src = pos_args[2]
+        var probe: [64]u8
+        let lres = fs.list(src, probe[0..64])
+        let is_dir = lres.err == 0 || lres.err == 28 || lres.err == 22
+        var tar_path = src
+        var tmp_tar_b: [512]u8
+        var cleanup_tmp = false
+        if is_dir {
+            let _ = fs.mkdir_all(cdir)
+            tar_path = join_dir(cdir, b".k8d-pack.tmp.tar", tmp_tar_b[0..512])
+            if !cluster.PackDirToTar(src, tar_path) {
+                eprintln("k8d image push: failed to pack directory {}", src)
+                return 1
+            }
+            cleanup_tmp = true
+        }
+        var dig: [72]u8
+        var ok = false
+        if server_addr.len > 0 {
+            ok = cluster.PushTarToRemoteRegistry(server_addr, token.as_bytes(), repo_b[0..repo_n], tag_b[0..tag_n], tar_path, dig[0..72])
+        } else {
+            ok = cluster.PushTarToLocalRegistry(cdir, t, repo_b[0..repo_n], tag_b[0..tag_n], tar_path, now_ms, dig[0..72])
+            if ok { let _ = cluster.Save(cdir) }
+        }
+        if cleanup_tmp { fs.unlink(tar_path) }
+        if !ok {
+            eprintln("k8d image push: failed for {}", pos_args[1])
+            return 1
+        }
+        println("pushed {}:{} {}", str.from_bytes(repo_b[0..repo_n]), str.from_bytes(tag_b[0..tag_n]), str.from_bytes(dig[0..71]))
+        return 0
+    }
+    if pos_args[0] == "rm" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d image rm <repo>:<tag> [--dir <dir>] [--server <addr>] [--token <tok>]")
+            return 2
+        }
+        var repo_b: [128]u8
+        var repo_n = 0usize
+        var tag_b: [128]u8
+        var tag_n = 0usize
+        if !cluster.ParseImageRepoTag(pos_args[1].as_bytes(), repo_b[0..128], &mut repo_n, tag_b[0..128], &mut tag_n) {
+            eprintln("k8d image rm: invalid image ref {}", pos_args[1])
+            return 2
+        }
+        if server_addr.len > 0 {
+            var pb: [320]u8
+            var pp = b_copy(pb[0..320], b"/v2/")
+            pp = pp + b_copy(pb[pp..320], repo_b[0..repo_n])
+            pp = pp + b_copy(pb[pp..320], b"/manifests/")
+            pp = pp + b_copy(pb[pp..320], tag_b[0..tag_n])
+            var st = 0i32
+            let _ = cluster.HttpCallFollowRedirect(server_addr, b"DELETE", pb[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st != 202 && st != 200 {
+                eprintln("k8d image rm: failed status={}", st)
+                return 1
+            }
+            println("removed {}:{}", str.from_bytes(repo_b[0..repo_n]), str.from_bytes(tag_b[0..tag_n]))
+            return 0
+        }
+        if !cluster.DeleteLocalRegistryImage(cdir, t, repo_b[0..repo_n], tag_b[0..tag_n]) {
+            eprintln("k8d image rm: not found {}", pos_args[1])
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        println("removed {}:{}", str.from_bytes(repo_b[0..repo_n]), str.from_bytes(tag_b[0..tag_n]))
+        return 0
+    }
+    eprintln("usage: k8d image <pack|push|ls|rm> [args...]")
+    return 2
+}
+
+func run_quick_job(
+    cdir: str,
+    t: &mut cluster.Tables,
+    server_addr: str,
+    token: str,
+    image_arg: str,
+    isolation: str,
+    allowlist: str,
+    budget_micros: i64,
+    cmd_args: []str,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if cmd_args.len == 0 {
+        eprintln("usage: k8d run [--image <repo:tag>] [--isolation <tier>] [--allowlist <hosts>] [--budget <micros>] -- <cmd...>")
+        return 2
+    }
+    var eff_iso = isolation
+    if eff_iso == "auto" { eff_iso = auto_probe_isolation() }
+    var eff_allow = allowlist
+    if eff_allow.len == 0 { eff_allow = "*" }
+
+    var w = json.JsonInit(g_req_buf.len)
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"apiVersion")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"kudanetes.io/v1alpha1")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"kind")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"Job")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"name")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"quick-run")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"isolation")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_iso.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"allowlist")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_allow.as_bytes())
+    if image_arg.len > 0 {
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"image")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], image_arg.as_bytes())
+    }
+    if budget_micros > 0 {
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"budget_micros")
+        json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], budget_micros)
+    }
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"steps")
+    json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"id")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"run")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"argv")
+    json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    for i in 0usize..cmd_args.len {
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], cmd_args[i].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+
+    var rc = 0i32
+    var rn = 0usize
+    if server_addr.len > 0 {
+        var st = 0i32
+        rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/jobs/submit", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("{}", str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+    } else {
+        let _ = seed_local_defaults(t, eff_iso, eff_allow, budget_micros, now_ms)
+        rc = cluster.SubmitJobJSON(cdir, t, g_req_buf[0..w.pos], now_ms, g_out[0..g_out.len])
+        while rn < g_out.len && g_out[rn] != 0u8 { rn = rn + 1 }
+    }
+    let resp = g_out[0..rn]
+    let sf = json.Field(resp, b"stdout")
+    if sf.err == 0 && sf.val.end - sf.val.start >= 2 {
+        let raw_so = resp[sf.val.start + 1..sf.val.end - 1]
+        var dec: [65536]u8
+        var op = 0usize
+        var k = 0usize
+        while k < raw_so.len && op < dec.len {
+            if raw_so[k] == 92u8 && k + 1 < raw_so.len {
+                let nx = raw_so[k + 1]
+                if nx == 110u8 { dec[op] = 10u8 }
+                else if nx == 114u8 { dec[op] = 13u8 }
+                else if nx == 116u8 { dec[op] = 9u8 }
+                else { dec[op] = nx }
+                op = op + 1
+                k = k + 2
+            } else {
+                dec[op] = raw_so[k]
+                op = op + 1
+                k = k + 1
+            }
+        }
+        print("{}", str.from_bytes(dec[0..op]))
+    }
+    let stf = json.Field(resp, b"status")
+    if stf.err == 0 && stf.val.end - stf.val.start >= 2 {
+        let st_s = resp[stf.val.start + 1..stf.val.end - 1]
+        if eq_bytes(st_s, b"ok") && rc == 0 { return 0 }
+        return 1
+    }
+    if rc == 0 { return 0 }
+    return 1
+}
+
+func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|ps|run|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
+    if sub == "_cell-exec" {
+        return cluster.RunCellExecChild(argc)
+    }
     if sub == "version" || sub == "--version" || sub == "-v" {
         println("kudanetes v{} (k8d, pure-kuda 0.18.0, deltadb v0.6.0)", K8D_VERSION)
         return 0
@@ -320,7 +655,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.6.0, 13 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks verified)")
+        println("kudanetes self-check ok (deltadb-v0.6.0, 14 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests verified)")
         return 0
     }
 
@@ -355,6 +690,12 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var role_arg = "worker"
     var subject_arg = "worker"
     var ttl_sec_arg = 3600i64
+    var no_auth = false
+    var image_arg = ""
+    var allowlist_arg = ""
+    var budget_arg = 0i64
+    var saw_dashdash = false
+    var iso_set = false
     var pos_args: [32]str
     var pos_cnt = 0usize
     var flags = true
@@ -362,6 +703,32 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var i = 2usize
     while i < argc {
         let arg = os.argv(i)
+        if flags && arg == "--no-auth" {
+            no_auth = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--image" {
+            i = i + 1
+            if i >= argc { return 2 }
+            image_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--allowlist" {
+            i = i + 1
+            if i >= argc { return 2 }
+            allowlist_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--budget" {
+            i = i + 1
+            if i >= argc { return 2 }
+            budget_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            i = i + 1
+            continue
+        }
         if flags && arg == "--role" {
             i = i + 1
             if i >= argc { return 2 }
@@ -383,7 +750,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
             i = i + 1
             continue
         }
-        if flags && arg == "--" { flags = false }
+        if flags && arg == "--" { flags = false; saw_dashdash = true }
         else if flags && arg == "--dir" {
             i = i + 1
             if i >= argc { return 2 }
@@ -431,7 +798,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         else if flags && arg == "--isolation" {
             i = i + 1
             if i >= argc { return 2 }
-            isolation = os.argv(i) }
+            isolation = os.argv(i)
+            iso_set = true }
         else if flags && arg == "--capacity" {
             i = i + 1
             if i >= argc { return 2 }
@@ -563,6 +931,85 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
 
     var cdbuf: [512]u8
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
+
+    if sub == "up" {
+        var eff_iso = isolation
+        if !iso_set || eff_iso == "auto" { eff_iso = auto_probe_isolation() }
+        let eff_listen = expand_listen_pod_ip(listen, use_pod_ip)
+        var tok_buf: [64]u8
+        var eff_tok = token
+        var tok_path_disp = "(none - --no-auth)"
+        if !no_auth {
+            if eff_tok.len == 0 {
+                let tn = load_or_create_token(dir, tok_buf[0..64])
+                eff_tok = str.from_bytes(tok_buf[0..tn])
+                tok_path_disp = "<dir>/.k8d/token"
+            } else {
+                tok_path_disp = "(provided via flag/env)"
+            }
+        } else {
+            eff_tok = ""
+        }
+        var t_up: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_up) {
+            eprintln("k8d up: failed to open state in {}", cdir)
+            return 1
+        }
+        let up_ms = (clock.wall_ns() / 1000000u64) as i64
+        if seed_local_defaults(&mut t_up, eff_iso, allowlist_arg, budget_arg, up_ms) {
+            let _ = cluster.Save(cdir)
+        }
+        println("============================================================")
+        println("  k8d v{} — The Anti-K8s Orchestrator", K8D_VERSION)
+        println("  Isolation      : {}", eff_iso)
+        println("  Control Center : http://{}/ui", eff_listen)
+        println("  OCI Registry   : http://{}/v2/", eff_listen)
+        println("  MCP Endpoint   : http://{}/mcp", eff_listen)
+        println("  Cluster Token  : {}", tok_path_disp)
+        println("  Quickstart     : k8d image push demo:v1 ./dir")
+        println("                   k8d run -- /bin/echo hello-anti-k8s")
+        println("                   k8d ps")
+        println("============================================================")
+        cluster.InitRaftWithAddr(node_num, eff_listen, eff_tok, peers[0..peer_cnt])
+        return cluster.ServeHTTP(cdir, eff_listen)
+    }
+
+    if sub == "ps" {
+        var t_ps: cluster.Tables
+        if server_addr.len == 0 {
+            if !cluster.LoadOrInit(cdir, &mut t_ps) {
+                eprintln("k8d ps: failed to open state in {}", cdir)
+                return 1
+            }
+        }
+        return run_ps_cmd(cdir, &t_ps, server_addr, token)
+    }
+
+    if sub == "image" {
+        var t_img: cluster.Tables
+        if server_addr.len == 0 {
+            if !cluster.LoadOrInit(cdir, &mut t_img) {
+                eprintln("k8d image: failed to open state in {}", cdir)
+                return 1
+            }
+        }
+        let img_ms = (clock.wall_ns() / 1000000u64) as i64
+        return run_image_cmd(cdir, &mut t_img, server_addr, token, pos_args[0..pos_cnt], img_ms)
+    }
+
+    if sub == "run" && (saw_dashdash || pos_cnt == 0 || !str.ends_with(pos_args[0], ".json") || !fs.exists(pos_args[0])) {
+        var t_run: cluster.Tables
+        if server_addr.len == 0 {
+            if !cluster.LoadOrInit(cdir, &mut t_run) {
+                eprintln("k8d run: failed to open state in {}", cdir)
+                return 1
+            }
+        }
+        let run_ms = (clock.wall_ns() / 1000000u64) as i64
+        var run_iso = isolation
+        if !iso_set { run_iso = "auto" }
+        return run_quick_job(cdir, &mut t_run, server_addr, token, image_arg, run_iso, allowlist_arg, budget_arg, pos_args[0..pos_cnt], run_ms)
+    }
 
     if sub == "server" || sub == "serve" {
         let eff_listen = expand_listen_pod_ip(listen, use_pod_ip)

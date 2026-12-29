@@ -1,9 +1,10 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.5.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.6.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
 import (
     kudanetes.cluster
+    std.crypto
     std.http
     std.json
     std.text
@@ -16,6 +17,19 @@ var g_e2e_tar: [65536]u8
 var g_e2e_gz: [65536]u8
 var g_e2e_pids: [32]i32
 var g_e2e_pid_cnt: usize = 0
+
+func sha256_bytes(data: []u8, mut out: []mut u8) -> usize {
+    var d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(data, &mut d)
+    let hex = b"0123456789abcdef"
+    if out.len < 64 { return 0 }
+    for i in 0usize..32 {
+        let b = d.bytes[i]
+        out[i * 2] = hex[(b >> 4) as usize]
+        out[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
 
 func b_copy(mut dst: []mut u8, src: []u8) -> usize {
     var n = src.len
@@ -405,7 +419,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.5.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.6.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -415,7 +429,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         return 11
     }
     a1[0] = "self-check"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"13 tables") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"14 tables") {
         eprintln("FAIL: self-check: {}", str.from_bytes(g_e2e_out[0..out_n]))
         return 12
     }
@@ -750,7 +764,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.5.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.6.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -946,8 +960,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     if http_get_st(a_srv, b"/api/v1/artifacts/blob?key=rep1", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"artifact-payload-v4") {
         kill_all_bg(); eprintln("FAIL: artifact get"); return 96
     }
-    if http_post(a_srv, b"/mcp", tok, b"", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"list_webhooks") {
-        kill_all_bg(); eprintln("FAIL: mcp list_webhooks"); return 97
+    if http_post(a_srv, b"/mcp", tok, b"", b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"list_webhooks") || !b_has(g_e2e_body[0..out_n], b"list_registry_images") {
+        kill_all_bg(); eprintln("FAIL: mcp list_registry_images"); return 97
     }
     if http_post(a_srv, b"/mcp", tok, b"", b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_get_artifact\",\"arguments\":{\"key\":\"rep1\"}}}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"artifact-payload-v4") {
         kill_all_bg(); eprintln("FAIL: mcp k8d_get_artifact"); return 98
@@ -1130,6 +1144,236 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     }
     if http_get_st(surv_fol, b"/api/v1/pools", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"post-failover-pool") {
         kill_all_bg(); eprintln("FAIL: post-failover replication"); return 136
+    }
+
+    kill_all_bg()
+
+    // 11. v0.6.0: Built-in OCI v2 Registry (up --no-auth, /v2/, chunked upload, bad digest 400, manifest PUT/GET/HEAD, catalog, tags, DELETE, k8d image push/ls, zero-hop unpack)
+    var up_dir_b: [512]u8
+    let up_dir = join_p(tmp, "k8d_up", up_dir_b[0..512])
+    var p_up = base_port + 20
+    var a_up_b: [64]u8
+    let a_up = fmt_addr(p_up, a_up_b[0..64])
+    var up_pf_b: [512]u8
+    let up_pf = join_p(tmp, "up.pid", up_pf_b[0..512])
+    var up_args: [7]str
+    up_args[0] = k8d; up_args[1] = "up"; up_args[2] = "--no-auth"; up_args[3] = "--dir"; up_args[4] = up_dir; up_args[5] = "--listen"; up_args[6] = a_up
+    let _ = spawn_bg(up_pf, up_args[0..7])
+    if !wait_http(a_up, b"/v2/", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: k8d up /v2/ ping"); return 160
+    }
+    var rg_st = 0i32
+    let _ = cluster.HttpCall(a_up, b"POST", b"/v2/demo/blobs/uploads/", b"", b"application/octet-stream", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 202 {
+        kill_all_bg(); eprintln("FAIL: /v2 chunked upload start status={}", rg_st); return 161
+    }
+    var loc_b: [256]u8
+    let loc_n = cluster.HttpLastHeader(b"Location", loc_b[0..256])
+    if loc_n == 0 {
+        kill_all_bg(); eprintln("FAIL: /v2 chunked upload missing Location"); return 162
+    }
+    let loc = loc_b[0..loc_n]
+    let _ = cluster.HttpCall(a_up, b"PATCH", loc, b"", b"application/octet-stream", b"chunk-A-", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 202 {
+        kill_all_bg(); eprintln("FAIL: /v2 PATCH status={}", rg_st); return 163
+    }
+    // Bad digest must return 400 and discard upload
+    var bad_put_b: [360]u8
+    var bpp = b_copy(bad_put_b[0..360], loc)
+    bpp = bpp + b_copy(bad_put_b[bpp..360], b"?digest=sha256:0000000000000000000000000000000000000000000000000000000000000000")
+    let _ = cluster.HttpCall(a_up, b"PUT", bad_put_b[0..bpp], b"", b"application/octet-stream", b"chunk-B", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 400 {
+        kill_all_bg(); eprintln("FAIL: /v2 bad digest expected 400 got {}", rg_st); return 164
+    }
+    // Valid chunked upload + GET/HEAD blob + PUT/GET/HEAD manifest + catalog + tags + DELETE
+    let _ = cluster.HttpCall(a_up, b"POST", b"/v2/demo/blobs/uploads/", b"", b"application/octet-stream", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    let loc2_n = cluster.HttpLastHeader(b"Location", loc_b[0..256])
+    let loc2 = loc_b[0..loc2_n]
+    let _ = cluster.HttpCall(a_up, b"PATCH", loc2, b"", b"application/octet-stream", b"hello-", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    var blob_hex: [64]u8
+    let _ = sha256_bytes(b"hello-world", blob_hex[0..64])
+    var ok_put_b: [360]u8
+    var opp = b_copy(ok_put_b[0..360], loc2)
+    opp = opp + b_copy(ok_put_b[opp..360], b"?digest=sha256:")
+    opp = opp + b_copy(ok_put_b[opp..360], blob_hex[0..64])
+    let _ = cluster.HttpCall(a_up, b"PUT", ok_put_b[0..opp], b"", b"application/octet-stream", b"world", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 201 {
+        kill_all_bg(); eprintln("FAIL: /v2 valid PUT expected 201 got {}", rg_st); return 165
+    }
+    var bget_b: [160]u8
+    var bgp = b_copy(bget_b[0..160], b"/v2/demo/blobs/sha256:")
+    bgp = bgp + b_copy(bget_b[bgp..160], blob_hex[0..64])
+    let bgn = cluster.HttpCall(a_up, b"GET", bget_b[0..bgp], b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 200 || !b_has(g_e2e_body[0..bgn], b"hello-world") {
+        kill_all_bg(); eprintln("FAIL: /v2 GET blob status={}", rg_st); return 166
+    }
+    let _ = cluster.HttpCall(a_up, b"HEAD", bget_b[0..bgp], b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 200 {
+        kill_all_bg(); eprintln("FAIL: /v2 HEAD blob status={}", rg_st); return 167
+    }
+    let _ = cluster.HttpCall(a_up, b"PUT", b"/v2/demo/manifests/v0", b"", b"application/vnd.oci.image.manifest.v1+json", b"{\"schemaVersion\":2,\"layers\":[]}", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 201 {
+        kill_all_bg(); eprintln("FAIL: /v2 PUT manifest status={}", rg_st); return 168
+    }
+    let mgn = cluster.HttpCall(a_up, b"GET", b"/v2/demo/manifests/v0", b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 200 || !b_has(g_e2e_body[0..mgn], b"schemaVersion") {
+        kill_all_bg(); eprintln("FAIL: /v2 GET manifest status={}", rg_st); return 169
+    }
+    let _ = cluster.HttpCall(a_up, b"HEAD", b"/v2/demo/manifests/v0", b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 200 {
+        kill_all_bg(); eprintln("FAIL: /v2 HEAD manifest status={}", rg_st); return 170
+    }
+    if http_get_st(a_up, b"/v2/_catalog", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"demo\"") {
+        kill_all_bg(); eprintln("FAIL: /v2/_catalog"); return 171
+    }
+    if http_get_st(a_up, b"/v2/demo/tags/list", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"v0\"") {
+        kill_all_bg(); eprintln("FAIL: /v2/demo/tags/list"); return 172
+    }
+    let _ = cluster.HttpCall(a_up, b"DELETE", b"/v2/demo/manifests/v0", b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut rg_st)
+    if rg_st != 202 {
+        kill_all_bg(); eprintln("FAIL: /v2 DELETE manifest status={}", rg_st); return 173
+    }
+
+    // 12. v0.6.0: k8d image push + k8d image ls + zero-hop ResolveTemplateRootfs + k8d ps + k8d run
+    var img_src_b: [512]u8
+    let img_src = join_p(tmp, "img_src", img_src_b[0..512])
+    let _ = fs.mkdir_all(img_src)
+    var img_file_b: [512]u8
+    let _ = fs.write_file(join_p(img_src, "marker.txt", img_file_b[0..512]), b"zero-hop-ok")
+    var push_a: [6]str
+    push_a[0] = "image"; push_a[1] = "push"; push_a[2] = "demo:v1"; push_a[3] = img_src; push_a[4] = "--server"; push_a[5] = a_up
+    if run_bin(k8d, push_a[0..6], 20000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"pushed demo:v1") {
+        kill_all_bg(); eprintln("FAIL: k8d image push: {}", str.from_bytes(g_e2e_out[0..out_n])); return 174
+    }
+    var ls_a: [4]str
+    ls_a[0] = "image"; ls_a[1] = "ls"; ls_a[2] = "--server"; ls_a[3] = a_up
+    if run_bin(k8d, ls_a[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"demo:v1") {
+        kill_all_bg(); eprintln("FAIL: k8d image ls: {}", str.from_bytes(g_e2e_out[0..out_n])); return 175
+    }
+    var pull_a: [5]str
+    pull_a[0] = "images"; pull_a[1] = "pull"; pull_a[2] = "local://demo:v1"; pull_a[3] = "--dir"; pull_a[4] = up_dir
+    if run_bin(k8d, pull_a[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"/rootfs") {
+        kill_all_bg(); eprintln("FAIL: zero-hop local://demo:v1 pull: {}", str.from_bytes(g_e2e_out[0..out_n])); return 176
+    }
+    var ps_a: [3]str
+    ps_a[0] = "ps"; ps_a[1] = "--server"; ps_a[2] = a_up
+    if run_bin(k8d, ps_a[0..3], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"Registry Images") || !b_has(g_e2e_out[0..out_n], b"demo:v1") {
+        kill_all_bg(); eprintln("FAIL: k8d ps: {}", str.from_bytes(g_e2e_out[0..out_n])); return 177
+    }
+    var run_a: [6]str
+    run_a[0] = "run"; run_a[1] = "--server"; run_a[2] = a_up; run_a[3] = "--"; run_a[4] = "/bin/echo"; run_a[5] = "hello-anti-k8s"
+    if run_bin(k8d, run_a[0..6], 15000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"hello-anti-k8s") {
+        kill_all_bg(); eprintln("FAIL: k8d run: {}", str.from_bytes(g_e2e_out[0..out_n])); return 178
+    }
+
+    // 13. v0.6.0: Real host-side AF_UNIX egress.sock roundtrip (200, 403, 402)
+    let p_mock2 = base_port + 21
+    var addr_mock2_b: [64]u8
+    let addr_mock2 = fmt_addr(p_mock2, addr_mock2_b[0..64])
+    var mock2_pf_b: [512]u8
+    let mock2_pf = join_p(tmp, "mock2.pid", mock2_pf_b[0..512])
+    var mock2_args: [4]str
+    mock2_args[0] = self_bin; mock2_args[1] = "--mock-oci"; mock2_args[2] = addr_mock2; mock2_args[3] = gz_path
+    if !spawn_bg(mock2_pf, mock2_args[0..4]) || !wait_http(addr_mock2, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: mock2 boot for AF_UNIX egress"); return 179
+    }
+    var ux_nb: [16]u8
+    let port2_b = text.FormatI64(p_mock2, ux_nb[0..16]) ?? b"0"
+    var ux_dir_b: [128]u8
+    let ux_dir = join_p(tmp, "ux", ux_dir_b[0..128])
+    var ux_t: cluster.Tables
+    if !cluster.Init(&mut ux_t) { kill_all_bg(); eprintln("FAIL: ux init"); return 179 }
+    let _ = cluster.UpsertGateway(&mut ux_t, b"gw-ux", b"127.0.0.1", b"", 1000i64, 0i64)
+    let _ = cluster.UpsertTemplate(&mut ux_t, b"t-ux", b"local", b"", b"gw-ux", b"default", 60000i64, b"", b"local")
+    let _ = cluster.UpsertActor(&mut ux_t, b"a-ux", b"t-ux", b"default", b"active", b"local-node", b"", 1000i64)
+    if !cluster.StartActorEgressSocket(ux_dir, b"a-ux") {
+        kill_all_bg(); eprintln("FAIL: StartActorEgressSocket"); return 180
+    }
+    var ux_sock_b: [128]u8
+    let ux_sock = join_p(ux_dir, "actors/a-ux/egress/egress.sock", ux_sock_b[0..128])
+    var ux_url_b: [128]u8
+    var uup = b_copy(ux_url_b[0..128], b"http://127.0.0.1:")
+    uup = uup + b_copy(ux_url_b[uup..128], port2_b)
+    uup = uup + b_copy(ux_url_b[uup..128], b"/v1")
+    let ux_url = str.from_bytes(ux_url_b[0..uup])
+    var env_sock_b: [160]u8
+    var esp = b_copy(env_sock_b[0..160], b"KUDANETES_EGRESS_SOCK=")
+    esp = esp + b_copy(env_sock_b[esp..160], ux_sock.as_bytes())
+    var ux_envs: [1]str
+    ux_envs[0] = str.from_bytes(env_sock_b[0..esp])
+    var ux_args: [5]str
+    ux_args[0] = "egress-call"; ux_args[1] = "POST"; ux_args[2] = ux_url; ux_args[3] = "600"; ux_args[4] = "ux-ping"
+    var ux_out_b: [512]u8
+    let ux_out_p = join_p(tmp, "ux.out", ux_out_b[0..512])
+    let ux_pid_r = proc.start(k8d, ux_args[0..5], ux_envs[0..1], ".", "", ux_out_p, ux_out_p)
+    if ux_pid_r.err != 0 { kill_all_bg(); eprintln("FAIL: ux spawn 200"); return 181 }
+    var ux_rc = 1i32
+    for _ in 0usize..200 {
+        let _ = cluster.ServiceActorEgressSpool(ux_dir, &mut ux_t, b"a-ux")
+        let wr = proc.wait_nb(ux_pid_r.val, &mut ux_rc)
+        if wr.err == 0 && wr.val { break }
+        cluster.WaitPollMs(10u32)
+    }
+    var ux_res_b: [4096]u8
+    let ux_rn = read_file_all(ux_out_p, ux_res_b[0..4096])
+    if ux_rc != 0 || ux_rn <= 0 || !b_has(ux_res_b[0..ux_rn as usize], b"ux-ping") {
+        cluster.StopActorEgressSocket(b"a-ux")
+        kill_all_bg(); eprintln("FAIL: AF_UNIX egress 200 rc={}", ux_rc); return 182
+    }
+    // 403 denied
+    ux_args[1] = "GET"; ux_args[2] = "https://evil.example.org/x"; ux_args[3] = "100"; ux_args[4] = ""
+    let ux_pid2 = proc.start(k8d, ux_args[0..5], ux_envs[0..1], ".", "", ux_out_p, ux_out_p)
+    var ux_rc2 = 1i32
+    for _ in 0usize..200 {
+        let _ = cluster.ServiceActorEgressSpool(ux_dir, &mut ux_t, b"a-ux")
+        let wr = proc.wait_nb(ux_pid2.val, &mut ux_rc2)
+        if wr.err == 0 && wr.val { break }
+        cluster.WaitPollMs(10u32)
+    }
+    if ux_rc2 != 43 {
+        cluster.StopActorEgressSocket(b"a-ux")
+        kill_all_bg(); eprintln("FAIL: AF_UNIX egress 403 got rc={}", ux_rc2); return 183
+    }
+    // 402 budget exceeded
+    ux_args[1] = "POST"; ux_args[2] = ux_url; ux_args[3] = "600"; ux_args[4] = "over"
+    let ux_pid3 = proc.start(k8d, ux_args[0..5], ux_envs[0..1], ".", "", ux_out_p, ux_out_p)
+    var ux_rc3 = 1i32
+    for _ in 0usize..200 {
+        let _ = cluster.ServiceActorEgressSpool(ux_dir, &mut ux_t, b"a-ux")
+        let wr = proc.wait_nb(ux_pid3.val, &mut ux_rc3)
+        if wr.err == 0 && wr.val { break }
+        cluster.WaitPollMs(10u32)
+    }
+    cluster.StopActorEgressSocket(b"a-ux")
+    if ux_rc3 != 42 {
+        kill_all_bg(); eprintln("FAIL: AF_UNIX egress 402 got rc={}", ux_rc3); return 184
+    }
+
+    // 14. v0.6.0: Real per-exec Landlock child confinement (k8d _cell-exec)
+    if cluster.CellAvailable() {
+        var ll_ws_b: [512]u8
+        let ll_ws = join_p(tmp, "ll_ws", ll_ws_b[0..512])
+        var ll_out_b: [512]u8
+        let ll_out_dir = join_p(tmp, "ll_outside", ll_out_b[0..512])
+        let _ = fs.mkdir_all(ll_ws)
+        let _ = fs.mkdir_all(ll_out_dir)
+        var ll_in_f_b: [512]u8
+        let ll_in_f = join_p(ll_ws, "ok.txt", ll_in_f_b[0..512])
+        var ll_out_f_b: [512]u8
+        let ll_out_f = join_p(ll_out_dir, "blocked.txt", ll_out_f_b[0..512])
+        var ll_cmd_b: [1024]u8
+        var lcp = b_copy(ll_cmd_b[0..1024], b"echo inside > ")
+        lcp = lcp + b_copy(ll_cmd_b[lcp..1024], ll_in_f.as_bytes())
+        lcp = lcp + b_copy(ll_cmd_b[lcp..1024], b" && (echo outside > ")
+        lcp = lcp + b_copy(ll_cmd_b[lcp..1024], ll_out_f.as_bytes())
+        lcp = lcp + b_copy(ll_cmd_b[lcp..1024], b" 2>/dev/null; test ! -e ")
+        lcp = lcp + b_copy(ll_cmd_b[lcp..1024], ll_out_f.as_bytes())
+        lcp = lcp + b_copy(ll_cmd_b[lcp..1024], b")")
+        var ll_a: [5]str
+        ll_a[0] = "_cell-exec"; ll_a[1] = ll_ws; ll_a[2] = "/bin/sh"; ll_a[3] = "-c"; ll_a[4] = str.from_bytes(ll_cmd_b[0..lcp])
+        if run_bin(k8d, ll_a[0..5], 10000u32, &mut out_n) != 0 || !fs.exists(ll_in_f) || fs.exists(ll_out_f) {
+            kill_all_bg(); eprintln("FAIL: _cell-exec Landlock confinement: {}", str.from_bytes(g_e2e_out[0..out_n])); return 185
+        }
     }
 
     kill_all_bg()

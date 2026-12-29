@@ -1,8 +1,20 @@
-// Native in-process Linux `cell` sandbox isolation runner skeleton (v0.5.0).
-// Phase 2 will drop in direct Kuda stdlib primitives:
-//   proc.cell_landlock / proc.cell_spaces / proc.cell_rules /
-//   proc.cell_allow / proc.cell_confine / proc.cell_drop / proc.cell_start
+// Native in-process Linux `cell` sandbox isolation runner with per-exec
+// Landlock confinement via self-reexec (`k8d _cell-exec <ws> <bin> [args...]`).
+// Landlock restrict_self is irreversible, so confinement ALWAYS runs inside
+// the spawned child process and NEVER inside the parent k8d server.
 pkg cluster
+
+const (
+    LL_ALL_V1: usize = 0x1fff
+    LL_ALL_V2: usize = 0x3fff
+    LL_ALL_V3: usize = 0x7fff
+    LL_RO_RX: usize = 13 // EXECUTE (1) | READ_FILE (4) | READ_DIR (8)
+)
+
+var g_cell_p1: [512]u8
+var g_cell_p2: [512]u8
+var g_cell_self: [512]u8
+var g_cell_bin: [512]u8
 
 // CellProbeLandlockABI reports the host kernel Landlock ABI level.
 func CellProbeLandlockABI() -> i32 uses /proc:exec {
@@ -16,9 +28,95 @@ func CellAvailable() -> bool uses /proc:exec {
     return pr.err == 0 && pr.val == 0
 }
 
-// ExecViaNativeCell runs argv inside a native Landlock + namespace cell sandbox
-// via Kuda's in-process proc.cell_* runtime when available, falling back to
-// exec_via_cells (external cells / rootless crun OCI) otherwise.
+func cell_resolve_bin(bin: str, mut dst: []mut u8) -> str uses /fs:ro {
+    let bb = bin.as_bytes()
+    if bb.len == 0 { return bin }
+    for i in 0usize..bb.len {
+        if bb[i] == 47u8 { return bin }
+    }
+    var prefixes: [3]str
+    prefixes[0] = "/usr/local/bin/"
+    prefixes[1] = "/usr/bin/"
+    prefixes[2] = "/bin/"
+    for p in 0usize..3 {
+        var cp = c_copy(dst, prefixes[p].as_bytes())
+        cp = cp + c_copy(dst[cp..dst.len], bb)
+        let cand = str.from_bytes(dst[0..cp])
+        if fs.exists(cand) { return cand }
+    }
+    return bin
+}
+
+// RunCellExecChild executes `k8d _cell-exec <ws> <bin> [args...]` inside a
+// freshly forked child process: applies Landlock FS rules granting RW inside
+// <ws> and RO+X on standard system runtime paths, drops privs via cell_drop,
+// and replaces itself with <bin> via proc.exec (zero /bin/sh).
+func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
+    if argc < 4 {
+        eprintln("usage: k8d _cell-exec <ws> <bin> [args...]")
+        return 2
+    }
+    let ws = os.argv(2)
+    let raw_bin = os.argv(3)
+    var bin_buf: [512]u8
+    let bin = cell_resolve_bin(raw_bin, bin_buf[0..512])
+
+    // Landlock restrict_self requires PR_SET_NO_NEW_PRIVS (cell_drop) FIRST.
+    let _ = proc.cell_drop()
+
+    var llv = proc.cell_landlock()
+    if llv > 0 {
+        var known = LL_ALL_V1
+        if llv == 2 { known = LL_ALL_V2 }
+        else if llv >= 3 { known = LL_ALL_V3 }
+        let rr = proc.cell_rules(known)
+        if rr.err == 0 {
+            let rfd = rr.val
+            if fs.exists(ws) {
+                let wr = proc.cell_allow(rfd, ws, known)
+                if wr.err != 0 {
+                    eprintln("k8d _cell-exec: warning cell_allow(ws) err={}", wr.err)
+                }
+            }
+            var ro_paths: [7]str
+            ro_paths[0] = "/usr"
+            ro_paths[1] = "/bin"
+            ro_paths[2] = "/lib"
+            ro_paths[3] = "/lib64"
+            ro_paths[4] = "/etc"
+            ro_paths[5] = "/dev/null"
+            ro_paths[6] = "/proc/self"
+            for i in 0usize..7 {
+                let p = ro_paths[i]
+                if fs.exists(p) {
+                    let _ = proc.cell_allow(rfd, p, LL_RO_RX)
+                }
+            }
+            let cr = proc.cell_confine(rfd)
+            if cr.err != 0 {
+                eprintln("k8d _cell-exec: warning cell_confine err={}", cr.err)
+            }
+        } else {
+            eprintln("k8d _cell-exec: warning cell_rules err={}", rr.err)
+        }
+    }
+
+    var exec_args: [32]str
+    var ec = 0usize
+    var ai = 4usize
+    while ai < argc && ec < 32 {
+        exec_args[ec] = os.argv(ai)
+        ec = ec + 1
+        ai = ai + 1
+    }
+    let er = proc.exec(bin, exec_args[0..ec])
+    eprintln("k8d _cell-exec: exec {} failed err={}", bin, er.err)
+    return 127
+}
+
+// ExecViaNativeCell runs argv inside a native Landlock-confined child process
+// via self-reexec (`<self_exe> _cell-exec <ws> <resolved_bin> <args...>`) with
+// zero /bin/sh wrapper, falling back to exec_via_cells when unavailable.
 func ExecViaNativeCell(
     cluster_dir: str,
     actor_id: []u8,
@@ -28,8 +126,9 @@ func ExecViaNativeCell(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     if CellAvailable() && argv.len > 0 {
+        let self_exe = os.self_exe(g_cell_self[0..512])
         let base = actor_base_dir(cluster_dir, actor_id, g_cell_p1[0..512])
         let out_path = c_join(base, ".cell.out", g_cell_p2[0..512])
         let err_path = out_path
@@ -41,7 +140,20 @@ func ExecViaNativeCell(
         for i in 0usize..env_extras.len {
             if ec < 16 { env_buf[ec] = env_extras[i]; ec = ec + 1 }
         }
-        let pid_r = proc.start(argv[0], argv[1..argv.len], env_buf[0..ec], ws, "", out_path, err_path)
+        let resolved_bin = cell_resolve_bin(argv[0], g_cell_bin[0..512])
+        var spawn_bin = resolved_bin
+        var spawn_args: [34]str
+        var sc = 0usize
+        if self_exe.len > 0 && fs.exists(self_exe) {
+            spawn_bin = self_exe
+            spawn_args[sc] = "_cell-exec"; sc = sc + 1
+            spawn_args[sc] = ws; sc = sc + 1
+            spawn_args[sc] = resolved_bin; sc = sc + 1
+        }
+        for i in 1usize..argv.len {
+            if sc < 34 { spawn_args[sc] = argv[i]; sc = sc + 1 }
+        }
+        let pid_r = proc.start(spawn_bin, spawn_args[0..sc], env_buf[0..ec], ws, "", out_path, err_path)
         if pid_r.err == 0 && pid_r.val > 0 {
             let pid = pid_r.val
             var exit_code = 1i32
@@ -64,6 +176,3 @@ func ExecViaNativeCell(
     }
     return exec_via_cells(cluster_dir, actor_id, ws, argv, env_extras, airgap, out_buf, out_len)
 }
-
-var g_cell_p1: [512]u8
-var g_cell_p2: [512]u8

@@ -1,0 +1,310 @@
+// Pure-Kuda POSIX USTAR tar writer for zero-Docker image packing.
+// Zero /usr/bin/tar, zero /proc:exec, zero CGO.
+pkg cluster
+
+import (
+    std.fs as stdfs
+)
+
+const (
+    TP_MAX_DEPTH: usize = 16
+    TP_LIST_CAP: usize = 32768
+    TP_PATH_CAP: usize = 512
+)
+
+var g_tp_io: [32768]u8
+var g_tp_hdr: [512]u8
+var g_tp_zero: [512]u8
+var g_tp_lists: [16][32768]u8
+var g_tp_src: [512]u8
+var g_tp_rel: [512]u8
+var g_tp_link: [512]u8
+var g_tp_out_off: u64 = 0
+
+func tp_write_octal(mut dst: []mut u8, val: u64) {
+    if dst.len == 0 { return }
+    let digits = dst.len - 1
+    var v = val
+    var i = digits
+    while i > 0 {
+        i = i - 1
+        dst[i] = 48u8 + ((v & 7u64) as u8)
+        v = v >> 3
+    }
+    dst[digits] = 0u8
+}
+
+func tp_write_all(out_fd: i32, data: []u8) -> bool uses /fs:rw {
+    var pos = 0usize
+    while pos < data.len {
+        let wr = fs.pwrite(out_fd, g_tp_out_off, data[pos..data.len]) ?? 0usize
+        if wr == 0 { return false }
+        g_tp_out_off = g_tp_out_off + (wr as u64)
+        pos = pos + wr
+    }
+    return true
+}
+
+func tp_build_header(rel_path: []u8, typeflag: u8, mode: u64, size: u64, link_target: []u8) {
+    for i in 0usize..512 { g_tp_hdr[i] = 0u8 }
+
+    if rel_path.len <= 100 {
+        let _ = c_copy(g_tp_hdr[0..100], rel_path)
+    } else {
+        // Split at last '/' so name <= 100 and prefix <= 155.
+        var split = -1i64
+        var k = rel_path.len
+        while k > 0 {
+            k = k - 1
+            if rel_path[k] == 47u8 {
+                let name_len = rel_path.len - (k + 1)
+                if name_len <= 100 && k <= 155 {
+                    split = k as i64
+                    break
+                }
+            }
+        }
+        if split > 0 {
+            let sp = split as usize
+            let _ = c_copy(g_tp_hdr[345..500], rel_path[0..sp])
+            let _ = c_copy(g_tp_hdr[0..100], rel_path[sp + 1..rel_path.len])
+        } else {
+            let _ = c_copy(g_tp_hdr[0..100], rel_path[0..100])
+        }
+    }
+
+    tp_write_octal(g_tp_hdr[100..108], mode)
+    tp_write_octal(g_tp_hdr[108..116], 0u64)
+    tp_write_octal(g_tp_hdr[116..124], 0u64)
+    tp_write_octal(g_tp_hdr[124..136], size)
+    tp_write_octal(g_tp_hdr[136..148], 0u64)
+
+    // Checksum field filled with ASCII spaces during computation.
+    for i in 148usize..156 { g_tp_hdr[i] = 32u8 }
+    g_tp_hdr[156] = typeflag
+    if link_target.len > 0 {
+        let _ = c_copy(g_tp_hdr[157..257], link_target)
+    }
+    // POSIX ustar magic + version
+    g_tp_hdr[257] = 117u8 // u
+    g_tp_hdr[258] = 115u8 // s
+    g_tp_hdr[259] = 116u8 // t
+    g_tp_hdr[260] = 97u8  // a
+    g_tp_hdr[261] = 114u8 // r
+    g_tp_hdr[262] = 0u8
+    g_tp_hdr[263] = 48u8  // 0
+    g_tp_hdr[264] = 48u8  // 0
+
+    var sum = 0u64
+    for i in 0usize..512 { sum = sum + (g_tp_hdr[i] as u64) }
+    var cb: [7]u8
+    tp_write_octal(cb[0..7], sum)
+    for i in 0usize..7 { g_tp_hdr[148 + i] = cb[i] }
+    g_tp_hdr[155] = 32u8
+}
+
+func tp_looks_executable(fd: i32, fsz: u64) -> bool uses /fs:ro {
+    if fsz >= 4u64 {
+        var magic: [4]u8
+        let got = fs.pread(fd, 0u64, magic[0..4]) ?? 0usize
+        if got >= 4 && magic[0] == 0x7fu8 && magic[1] == 69u8 && magic[2] == 76u8 && magic[3] == 70u8 {
+            return true
+        }
+        if got >= 2 && magic[0] == 35u8 && magic[1] == 33u8 {
+            return true
+        }
+    }
+    return false
+}
+
+func tp_is_dir(path: str) -> bool uses /fs:ro {
+    var probe: [64]u8
+    let res = fs.list(path, probe[0..64])
+    return res.err == 0 || res.err == 28 || res.err == 22
+}
+
+func tp_write_file_entry(out_fd: i32, full_path: str, rel_path: []u8) -> bool uses /fs:rw {
+    let fd = fs.open_ro(full_path) ?? -1i32
+    if fd < 0 { return false }
+    let fsz = fs.fsize(fd) ?? 0u64
+    var mode = 0o644u64
+    if tp_looks_executable(fd, fsz) { mode = 0o755u64 }
+    tp_build_header(rel_path, 48u8, mode, fsz, b"")
+    if !tp_write_all(out_fd, g_tp_hdr[0..512]) {
+        fs.close(fd)
+        return false
+    }
+    var off = 0u64
+    while off < fsz {
+        var want = g_tp_io.len
+        if fsz - off < (want as u64) { want = (fsz - off) as usize }
+        let got = fs.pread(fd, off, g_tp_io[0..want]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            return false
+        }
+        if !tp_write_all(out_fd, g_tp_io[0..got]) {
+            fs.close(fd)
+            return false
+        }
+        off = off + (got as u64)
+    }
+    fs.close(fd)
+    let rem = (fsz % 512u64) as usize
+    if rem > 0 {
+        if !tp_write_all(out_fd, g_tp_zero[0..512 - rem]) { return false }
+    }
+    return true
+}
+
+func tp_write_dir_entry(out_fd: i32, rel_path: []u8) -> bool uses /fs:rw {
+    var db: [514]u8
+    var dp = c_copy(db[0..512], rel_path)
+    if dp == 0 { return true }
+    if db[dp - 1] != 47u8 { db[dp] = 47u8; dp = dp + 1 }
+    tp_build_header(db[0..dp], 53u8, 0o755u64, 0u64, b"")
+    return tp_write_all(out_fd, g_tp_hdr[0..512])
+}
+
+func tp_write_symlink_entry(out_fd: i32, rel_path: []u8, target: []u8) -> bool uses /fs:rw {
+    tp_build_header(rel_path, 50u8, 0o777u64, 0u64, target)
+    return tp_write_all(out_fd, g_tp_hdr[0..512])
+}
+
+func tp_pop_seg(buf: []u8, root_end: usize, cur_end: usize) -> usize {
+    var p = cur_end
+    while p > root_end && buf[p - 1] != 47u8 { p = p - 1 }
+    if p > root_end && buf[p - 1] == 47u8 { p = p - 1 }
+    if p < root_end { return root_end }
+    return p
+}
+
+// PackDirToTar packs src_dir into a POSIX USTAR tar archive at out_tar.
+func PackDirToTar(src_dir: str, out_tar: str) -> bool uses /fs:rw {
+    let sb = src_dir.as_bytes()
+    if sb.len == 0 || sb.len >= TP_PATH_CAP { return false }
+    var src_end = c_copy(g_tp_src[0..TP_PATH_CAP], sb)
+    while src_end > 1 && g_tp_src[src_end - 1] == 47u8 { src_end = src_end - 1 }
+    let src_root_end = src_end
+    var rel_end = 0usize
+
+    if !tp_is_dir(str.from_bytes(g_tp_src[0..src_end])) { return false }
+
+    fs.unlink(out_tar)
+    let out_fd = fs.open_rw(out_tar) ?? -1i32
+    if out_fd < 0 { return false }
+    let _ = fs.truncate(out_fd, 0u64)
+    g_tp_out_off = 0u64
+
+    var skip: [16]usize
+    var depth = 0usize
+    var need_read = true
+    var raw_len = 0usize
+    skip[0] = 0
+
+    while true {
+        if need_read {
+            let lr = fs.list(str.from_bytes(g_tp_src[0..src_end]), g_tp_lists[depth][0..TP_LIST_CAP])
+            if lr.err != 0 {
+                fs.close(out_fd)
+                fs.unlink(out_tar)
+                return false
+            }
+            raw_len = lr.val
+            need_read = false
+        }
+        var it: stdfs.DirIter
+        stdfs.DirStart(&mut it, g_tp_lists[depth][0..raw_len])
+        var idx = 0usize
+        var descended = false
+        var ok = true
+        while true {
+            let nxt = stdfs.DirNext(&mut it)
+            if nxt.is_none() { break }
+            let ent = nxt.unwrap_or(stdfs.DirEntry.{ name: b"", kind: stdfs.EntryKind.Unknown })
+            if idx < skip[depth] {
+                idx = idx + 1
+                continue
+            }
+            if ent.name.len == 0 {
+                idx = idx + 1
+                continue
+            }
+
+            // Build child full path and relative path.
+            var c_src_end = src_end
+            if c_src_end > 0 && g_tp_src[c_src_end - 1] != 47u8 {
+                if c_src_end >= TP_PATH_CAP { ok = false; break }
+                g_tp_src[c_src_end] = 47u8
+                c_src_end = c_src_end + 1
+            }
+            if c_src_end + ent.name.len >= TP_PATH_CAP { ok = false; break }
+            c_src_end = c_src_end + c_copy(g_tp_src[c_src_end..TP_PATH_CAP], ent.name)
+
+            var c_rel_end = rel_end
+            if c_rel_end > 0 {
+                if c_rel_end >= TP_PATH_CAP { ok = false; break }
+                g_tp_rel[c_rel_end] = 47u8
+                c_rel_end = c_rel_end + 1
+            }
+            if c_rel_end + ent.name.len >= TP_PATH_CAP { ok = false; break }
+            c_rel_end = c_rel_end + c_copy(g_tp_rel[c_rel_end..TP_PATH_CAP], ent.name)
+
+            let child_src = str.from_bytes(g_tp_src[0..c_src_end])
+            let child_rel = g_tp_rel[0..c_rel_end]
+
+            var kind = ent.kind
+            if kind == stdfs.EntryKind.Unknown {
+                let lres = fs.readlink(child_src, g_tp_link[0..TP_PATH_CAP])
+                if lres.err == 0 {
+                    kind = stdfs.EntryKind.Symlink
+                } else if tp_is_dir(child_src) {
+                    kind = stdfs.EntryKind.Dir
+                } else {
+                    kind = stdfs.EntryKind.File
+                }
+            }
+
+            if kind == stdfs.EntryKind.Symlink {
+                let lres = fs.readlink(child_src, g_tp_link[0..TP_PATH_CAP])
+                if lres.err != 0 { ok = false; break }
+                if !tp_write_symlink_entry(out_fd, child_rel, g_tp_link[0..lres.val]) { ok = false; break }
+            } else if kind == stdfs.EntryKind.Dir {
+                if !tp_write_dir_entry(out_fd, child_rel) { ok = false; break }
+                if depth + 1 >= TP_MAX_DEPTH { ok = false; break }
+                skip[depth] = idx + 1
+                depth = depth + 1
+                skip[depth] = 0
+                src_end = c_src_end
+                rel_end = c_rel_end
+                need_read = true
+                descended = true
+                break
+            } else if kind == stdfs.EntryKind.File {
+                if !tp_write_file_entry(out_fd, child_src, child_rel) { ok = false; break }
+            }
+            idx = idx + 1
+        }
+        if !ok {
+            fs.close(out_fd)
+            fs.unlink(out_tar)
+            return false
+        }
+        if descended { continue }
+        if depth == 0 { break }
+        src_end = tp_pop_seg(g_tp_src[0..TP_PATH_CAP], src_root_end, src_end)
+        rel_end = tp_pop_seg(g_tp_rel[0..TP_PATH_CAP], 0usize, rel_end)
+        depth = depth - 1
+        need_read = true
+    }
+
+    // Two 512-byte zero EOF blocks.
+    let eof1 = tp_write_all(out_fd, g_tp_zero[0..512])
+    let eof2 = tp_write_all(out_fd, g_tp_zero[0..512])
+    fs.close(out_fd)
+    if !eof1 || !eof2 {
+        fs.unlink(out_tar)
+        return false
+    }
+    return true
+}

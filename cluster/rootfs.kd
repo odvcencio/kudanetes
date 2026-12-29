@@ -931,8 +931,70 @@ func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut 
         if pull_oci_image(cluster_dir, image, dig[0..64], rf, rdy) {
             return c_copy(rootfs_out, rf.as_bytes())
         }
+        return 0
+    }
+    // Zero-network-hop local registry resolution: local://<repo>:<tag>, registry://<repo>:<tag>,
+    // or bare <repo>:<tag> (no ://, not starting with /, dir:, tar:, cell:).
+    if resolve_local_registry_image(cluster_dir, image, rf, rdy) {
+        return c_copy(rootfs_out, rf.as_bytes())
     }
     return 0
+}
+
+func resolve_local_registry_image(cluster_dir: str, image: []u8, rf: str, rdy: str) -> bool uses /fs:rw {
+    var has_scheme = false
+    if image.len > 8 && c_eq(image[0..8], b"local://") { has_scheme = false }
+    else if image.len > 11 && c_eq(image[0..11], b"registry://") { has_scheme = false }
+    else if image.len >= 3 {
+        for i in 0usize..image.len - 2 {
+            if image[i] == 58u8 && image[i + 1] == 47u8 && image[i + 2] == 47u8 {
+                has_scheme = true
+                break
+            }
+        }
+    }
+    if has_scheme { return false }
+    var repo_b: [128]u8
+    var repo_n = 0usize
+    var tag_b: [128]u8
+    var tag_n = 0usize
+    if !ParseImageRepoTag(image, repo_b[0..128], &mut repo_n, tag_b[0..128], &mut tag_n) {
+        return false
+    }
+    var ref_ptr_b: [512]u8
+    let ref_ptr_path = reg_ref_ptr_path(cluster_dir, repo_b[0..repo_n], tag_b[0..tag_n], ref_ptr_b[0..512])
+    if !fs.exists(ref_ptr_path) { return false }
+    var mdig_b: [80]u8
+    let mdig_n = read_file_bytes(ref_ptr_path, mdig_b[0..80])
+    if mdig_n < 71 || !IsValidRegistryDigest(mdig_b[0..71]) { return false }
+    var mpath_b: [512]u8
+    let mpath = reg_blob_path(cluster_dir, mdig_b[7..71], mpath_b[0..512])
+    let mn = read_file_bytes(mpath, g_rf_manifest[0..g_rf_manifest.len])
+    if mn <= 0 { return false }
+    let mdoc = g_rf_manifest[0..mn as usize]
+    let lf = json.Field(mdoc, b"layers")
+    if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
+    let _ = fs.mkdir_all(rf)
+    var pos = json.SkipWs(mdoc, lf.val.start + 1)
+    var unpacked = 0usize
+    while pos < lf.val.end && mdoc[pos] != 93u8 {
+        if mdoc[pos] == 44u8 { pos = json.SkipWs(mdoc, pos + 1); continue }
+        let rv = json.ReadValue(mdoc, pos)
+        if rv.err != 0 { break }
+        let lobj = mdoc[rv.val.start..rv.val.end]
+        let ldig = j_str(lobj, b"digest")
+        if ldig.len == 71 && IsValidRegistryDigest(ldig) {
+            var lp_b: [512]u8
+            let lpath = reg_blob_path(cluster_dir, ldig[7..71], lp_b[0..512])
+            if !fs.exists(lpath) { return false }
+            if !extract_archive_to_dir(lpath, rf) { return false }
+            unpacked = unpacked + 1
+        }
+        pos = json.SkipWs(mdoc, rv.val.end)
+    }
+    if unpacked == 0 { return false }
+    let _ = fs.write_file(rdy, image)
+    return true
 }
 
 func ListCachedImagesJSON(cluster_dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
