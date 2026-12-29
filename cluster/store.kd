@@ -306,7 +306,7 @@ func max_rev_in_table(tid: i32, rev_cid: i32, cur: u64) -> u64 {
 }
 
 func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
-    let _ = fs.mkdir_all(cluster_dir)
+    let _ = stdfs.EnsureDir(cluster_dir)
     let path = c_join(cluster_dir, "state.tbs1", g_path_buf[0..512])
     if fs.exists(path) {
         let fd = fs.open_ro(path) ?? -1i32
@@ -371,7 +371,7 @@ func RestoreSnapshotLocal(cluster_dir: str, t: &mut Tables, data: []u8) -> bool 
 }
 
 func Save(cluster_dir: str) -> bool uses /fs:rw {
-    let _ = fs.mkdir_all(cluster_dir)
+    let _ = stdfs.EnsureDir(cluster_dir)
     let n = storage.TblSnapshotEncode(g_cluster_snap[0..SNAP_CAP])
     if n == 0 { return false }
     let dst = c_join(cluster_dir, "state.tbs1", g_path_buf[0..512])
@@ -666,6 +666,17 @@ func UpsertCronJob(
     let rev = next_rev(t)
     let _ = storage.TblSetCell(row, 8, fmt_u64(rev, nb[0..32]))
     return row
+}
+
+func DeleteCronJob(t: &mut Tables, name: []u8) -> bool {
+    if !t.Ready || name.len == 0 { return false }
+    let deleted = storage.TblDeleteWhere(t.CronJobs, 0, name)
+    if deleted > 0 {
+        let _ = next_rev(t)
+        RecordWatchEvent(t, b"DELETED", b"CronJob", name, b"")
+        return true
+    }
+    return false
 }
 
 func UpsertArtifact(

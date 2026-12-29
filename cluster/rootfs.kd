@@ -90,7 +90,7 @@ func rf_ensure_parent_dir(path_bytes: []u8) uses /fs:rw {
         }
     }
     if last > 0 {
-        let _ = fs.mkdir_all(str.from_bytes(path_bytes[0..last as usize]))
+        let _ = stdfs.EnsureDir(str.from_bytes(path_bytes[0..last as usize]))
     }
 }
 
@@ -130,7 +130,7 @@ func rf_feed_tar(data: []u8, target_dir: str) -> bool uses /fs:rw {
             var dlen = rf_join_rel(target_dir, rel, g_rf_cur_dest[0..1024])
             let dest_bytes = g_rf_cur_dest[0..dlen]
             if g_rf_tar.kind == tar.Kind.Folder {
-                let _ = fs.mkdir_all(str.from_bytes(dest_bytes))
+                let _ = stdfs.EnsureDir(str.from_bytes(dest_bytes))
             } else if g_rf_tar.kind == tar.Kind.Link {
                 // Defer symlinks until all regular files are extracted to block link-traversal writes.
                 if g_rf_link_count < MAX_DEFERRED_LINKS {
@@ -142,7 +142,7 @@ func rf_feed_tar(data: []u8, target_dir: str) -> bool uses /fs:rw {
             } else if g_rf_tar.kind == tar.Kind.File {
                 rf_ensure_parent_dir(dest_bytes)
                 let dest = str.from_bytes(dest_bytes)
-                fs.unlink(dest)
+                let _ = stdfs.RemoveIfExists(dest)
                 g_rf_cur_dest_len = dlen
                 g_rf_cur_exec = g_rf_tar.executable
                 g_rf_cur_wrote = false
@@ -215,7 +215,7 @@ func rf_feed_tar(data: []u8, target_dir: str) -> bool uses /fs:rw {
 // extract_archive_to_dir unpacks .tar or .tar.gz archives purely in Kuda
 // using std.tar + std.flate with a 512 MiB decompression-bomb cap.
 func extract_archive_to_dir(archive_path: str, target_dir: str) -> bool uses /fs:rw {
-    let _ = fs.mkdir_all(target_dir)
+    let _ = stdfs.EnsureDir(target_dir)
     let fd = fs.open_ro(archive_path) ?? -1i32
     if fd < 0 { return false }
     let fsz = fs.fsize(fd) ?? 0u64
@@ -290,7 +290,7 @@ func extract_archive_to_dir(archive_path: str, target_dir: str) -> bool uses /fs
         let ldest = str.from_bytes(g_rf_link_paths[li][0..g_rf_link_plens[li]])
         let ltgt = str.from_bytes(g_rf_link_targets[li][0..g_rf_link_tlens[li]])
         rf_ensure_parent_dir(g_rf_link_paths[li][0..g_rf_link_plens[li]])
-        fs.unlink(ldest)
+        let _ = stdfs.RemoveIfExists(ldest)
         let _ = fs.symlink(ltgt, ldest)
     }
     return g_rf_saw_end || true
@@ -303,7 +303,7 @@ func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> boo
     if fs.exists(rdy) { return true }
     var tmp_dir_b: [512]u8
     let img_dir = c_join(cluster_dir, "images", tmp_dir_b[0..512])
-    let _ = fs.mkdir_all(img_dir)
+    let _ = stdfs.EnsureDir(img_dir)
     var tp = c_copy(g_rf_p3[0..512], img_dir.as_bytes())
     if tp > 0 && g_rf_p3[tp - 1] != 47u8 && tp < 512 { g_rf_p3[tp] = 47u8; tp = tp + 1 }
     tp = tp + c_copy(g_rf_p3[tp..512], dig)
@@ -312,7 +312,7 @@ func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> boo
     let wrote = fs.write_file(tpath, archive_bytes) ?? 0usize
     if wrote != archive_bytes.len { return false }
     let ok = extract_archive_to_dir(tpath, rf)
-    fs.unlink(tpath)
+    let _ = stdfs.RemoveIfExists(tpath)
     if !ok { return false }
     let _ = fs.write_file(rdy, b"1")
     return true
@@ -467,7 +467,7 @@ func rf_fetch_https_to_file_auth(url: []u8, extra_hdr: []u8, out_path: str, mut 
         https.Close(&mut g_rf_https)
         return false
     }
-    fs.unlink(out_path)
+    let _ = stdfs.RemoveIfExists(out_path)
     let fd = fs.open_rw(out_path) ?? -1i32
     if fd < 0 {
         https.Close(&mut g_rf_https)
@@ -486,7 +486,7 @@ func rf_fetch_https_to_file_auth(url: []u8, extra_hdr: []u8, out_path: str, mut 
     }
     fs.close(fd)
     https.Close(&mut g_rf_https)
-    if !ok { fs.unlink(out_path) }
+    if !ok { let _ = stdfs.RemoveIfExists(out_path) }
     return ok && off > 0u64
 }
 
@@ -731,7 +731,7 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
     let lf = json.Field(mdoc, b"layers")
     if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
 
-    let _ = fs.mkdir_all(rf)
+    let _ = stdfs.EnsureDir(rf)
     var pos = json.SkipWs(mdoc, lf.val.start + 1)
     var pulled = 0usize
     while pos < lf.val.end && mdoc[pos] != 93u8 {
@@ -743,7 +743,7 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
         if ldig.len > 0 {
             var tpath_b: [512]u8
             let img_root = c_join(cluster_dir, "images", tpath_b[0..512])
-            let _ = fs.mkdir_all(img_root)
+            let _ = stdfs.EnsureDir(img_root)
             var lp = c_copy(g_rf_p3[0..512], img_root.as_bytes())
             if lp > 0 && g_rf_p3[lp - 1] != 47u8 && lp < 512 { g_rf_p3[lp] = 47u8; lp = lp + 1 }
             lp = lp + c_copy(g_rf_p3[lp..512], dig)
@@ -796,11 +796,11 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
                 }
             }
             if !dl_ok {
-                fs.unlink(lpath)
+                let _ = stdfs.RemoveIfExists(lpath)
                 return false
             }
             let ok = extract_archive_to_dir(lpath, rf)
-            fs.unlink(lpath)
+            let _ = stdfs.RemoveIfExists(lpath)
             if !ok { return false }
             pulled = pulled + 1
         }
@@ -920,7 +920,7 @@ func rf_http_get_stream_to_file(
     var tp = c_copy(tmp_b[0..528], out_path.as_bytes())
     tp = tp + c_copy(tmp_b[tp..528], b".tmp")
     let tmp_path = str.from_bytes(tmp_b[0..tp])
-    fs.unlink(tmp_path)
+    let _ = stdfs.RemoveIfExists(tmp_path)
 
     var hdr_b: [4096]u8
     var hdr_len = 0usize
@@ -976,13 +976,13 @@ func rf_http_get_stream_to_file(
     net.close(conn)
     if fd >= 0 { fs.close(fd) }
     if !hdr_done || !ok || status != 200 {
-        fs.unlink(tmp_path)
+        let _ = stdfs.RemoveIfExists(tmp_path)
         if status != 200 { return status }
         return 0
     }
     let mv = fs.rename(tmp_path, out_path)
     if mv.err != 0 {
-        fs.unlink(tmp_path)
+        let _ = stdfs.RemoveIfExists(tmp_path)
         return 0
     }
     return 200
@@ -1022,7 +1022,7 @@ func pull_from_control_plane_registry(
     }
 
     var bdir_b: [512]u8
-    let _ = fs.mkdir_all(reg_blobs_dir(cluster_dir, bdir_b[0..512]))
+    let _ = stdfs.EnsureDir(reg_blobs_dir(cluster_dir, bdir_b[0..512]))
     var mpath_b: [512]u8
     let mpath = reg_blob_path(cluster_dir, mdig_b[7..71], mpath_b[0..512])
     let mwr = stdfs.WriteFileAtomic(mpath, g_rf_manifest[0..mn])
@@ -1032,7 +1032,7 @@ func pull_from_control_plane_registry(
     let lf = json.Field(mdoc, b"layers")
     if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
 
-    let _ = fs.mkdir_all(rf)
+    let _ = stdfs.EnsureDir(rf)
     var pos = json.SkipWs(mdoc, lf.val.start + 1)
     var unpacked = 0usize
     while pos < lf.val.end && mdoc[pos] != 93u8 {
@@ -1124,7 +1124,7 @@ func resolve_local_registry_image(cluster_dir: str, image: []u8, rf: str, rdy: s
     let mdoc = g_rf_manifest[0..mn as usize]
     let lf = json.Field(mdoc, b"layers")
     if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
-    let _ = fs.mkdir_all(rf)
+    let _ = stdfs.EnsureDir(rf)
     var pos = json.SkipWs(mdoc, lf.val.start + 1)
     var unpacked = 0usize
     while pos < lf.val.end && mdoc[pos] != 93u8 {
