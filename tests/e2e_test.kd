@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.8.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.9.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.8.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.9.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.8.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.9.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -793,9 +793,16 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         eprintln("FAIL: /ui/events partial nav")
         return 84
     }
-    if http_get_st(a_srv, b"/api/v1/events?stream=1", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"event: watch") {
+    if http_get_st(a_srv, b"/api/v1/events?stream=1", &mut out_n) != 401 {
         kill_all_bg()
-        eprintln("FAIL: SSE watch stream")
+        eprintln("FAIL: /api/v1/events unauth expected 401")
+        return 85
+    }
+    var ev_st = 0i32
+    out_n = cluster.HttpCall(a_srv, b"GET", b"/api/v1/events?stream=1", tok, b"", b"", g_e2e_body[0..g_e2e_body.len], &mut ev_st)
+    if ev_st != 200 || out_n == 0 {
+        kill_all_bg()
+        eprintln("FAIL: SSE event stream st={}", ev_st)
         return 85
     }
 
@@ -1832,6 +1839,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if pull_st != 200 || !b_has(g_e2e_body[0..out_n], b"worker-job-ok") {
         kill_all_bg(); eprintln("FAIL: pull-through job submit st={} n={} body={}", pull_st, out_n, str.from_bytes(g_e2e_body[0..out_n])); return 235
     }
+    var exec_aid_b: [128]u8
+    let exec_aid_n = b_copy(exec_aid_b[0..128], jstr_val(g_e2e_body[0..out_n], b"actor_id"))
 
     // Assert worker B pulled & cached manifest + layer + unpacked rootfs marker from A!
     var wb_dig: [64]u8
@@ -1845,6 +1854,98 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let wmn = read_file_all(str.from_bytes(wb_mk_b[0..wmp]), wb_mk_data[0..64])
     if wmn <= 0 || !b_has(wb_mk_data[0..wmn as usize], b"pulled-from-cp-ok") {
         kill_all_bg(); eprintln("FAIL: worker B missing pulled-through rootfs marker at {}", str.from_bytes(wb_mk_b[0..wmp])); return 236
+    }
+
+    // 22. v0.9.0: fs.mode preservation in image pack/extract, k8d events + --since, k8d exec + RBAC + exit code propagation
+    var mode_src_b: [512]u8
+    let mode_src = join_p(tmp, "mode_img_src", mode_src_b[0..512])
+    let _ = fs.mkdir_all(mode_src)
+    var mode_file_b: [512]u8
+    let mode_file = join_p(mode_src, "plain_exec", mode_file_b[0..512])
+    let _ = fs.write_file(mode_file, b"NON_ELF_NO_SHEBANG")
+    let _ = fs.chmod(mode_file, 0o755u32)
+    var mode_tar_b: [512]u8
+    let mode_tar = join_p(tmp, "mode_img.tar", mode_tar_b[0..512])
+    var pack_a: [4]str
+    pack_a[0] = "image"; pack_a[1] = "pack"; pack_a[2] = mode_src; pack_a[3] = mode_tar
+    if run_bin(k8d, pack_a[0..4], 15000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d image pack mode_img"); return 240
+    }
+    var mode_ext_b: [512]u8
+    let mode_ext = join_p(tmp, "mode_ext_dir", mode_ext_b[0..512])
+    var mode_ref_b: [512]u8
+    var mrp = b_copy(mode_ref_b[0..512], b"tar:")
+    mrp = mrp + b_copy(mode_ref_b[mrp..512], mode_tar.as_bytes())
+    var mode_rf_out: [512]u8
+    let mode_rf_n = cluster.ResolveTemplateRootfs(mode_ext, mode_ref_b[0..mrp], mode_rf_out[0..512])
+    if mode_rf_n == 0 {
+        kill_all_bg(); eprintln("FAIL: ResolveTemplateRootfs mode_tar"); return 241
+    }
+    var mode_chk_b: [512]u8
+    let mode_chk = join_p(str.from_bytes(mode_rf_out[0..mode_rf_n]), "plain_exec", mode_chk_b[0..512])
+    let mmr = fs.mode(mode_chk)
+    if mmr.err != 0 || (mmr.val & 0o7777u32) != 0o755u32 {
+        kill_all_bg(); eprintln("FAIL: extracted non-ELF exec mode err={} val={}", mmr.err, mmr.val & 0o7777u32); return 242
+    }
+
+    // k8d events showing recorded job.submitted, job.completed, and image.pushed
+    var ev_cli_a: [6]str
+    ev_cli_a[0] = "events"; ev_cli_a[1] = "--server"; ev_cli_a[2] = a_cp; ev_cli_a[3] = "--token"; ev_cli_a[4] = "mn-pull-tok"; ev_cli_a[5] = "--json"
+    if run_bin(k8d, ev_cli_a[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d events failed"); return 243
+    }
+    let ev_body = g_e2e_out[0..out_n]
+    if !b_has(ev_body, b"image.pushed") || !b_has(ev_body, b"job.submitted") || !b_has(ev_body, b"job.completed") {
+        kill_all_bg(); eprintln("FAIL: k8d events missing expected kinds: {}", str.from_bytes(ev_body)); return 244
+    }
+    let ev_lf = json.Field(ev_body, b"last_id")
+    var ev_last = 0i64
+    if ev_lf.err == 0 {
+        ev_last = text.ParseInt(ev_body[ev_lf.val.start..ev_lf.val.end]) ?? 0i64
+    }
+    if ev_last <= 0 {
+        kill_all_bg(); eprintln("FAIL: k8d events missing last_id"); return 245
+    }
+    var since_nb: [32]u8
+    let since_s = str.from_bytes(text.FormatI64(ev_last, since_nb[0..32]) ?? b"0")
+    var ev_since_a: [8]str
+    ev_since_a[0] = "events"; ev_since_a[1] = "--server"; ev_since_a[2] = a_cp; ev_since_a[3] = "--token"; ev_since_a[4] = "mn-pull-tok"; ev_since_a[5] = "--json"; ev_since_a[6] = "--since"; ev_since_a[7] = since_s
+    if run_bin(k8d, ev_since_a[0..8], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"events\":[]") {
+        kill_all_bg(); eprintln("FAIL: k8d events --since filter: {}", str.from_bytes(g_e2e_out[0..out_n])); return 246
+    }
+
+    // Worker token allowed on GET /api/v1/events (200), denied on POST /api/v1/actors/exec (403)
+    var w_ev_st = 0i32
+    let _ = cluster.HttpCall(a_cp, b"GET", b"/api/v1/events?limit=5", wp_wtok_b[0..wp_wtok_n], b"", b"", g_e2e_body[0..g_e2e_body.len], &mut w_ev_st)
+    if w_ev_st != 200 {
+        kill_all_bg(); eprintln("FAIL: worker token GET /api/v1/events expected 200 got {}", w_ev_st); return 247
+    }
+    var un_ex_st = 0i32
+    let _ = cluster.HttpCall(a_cp, b"POST", b"/api/v1/actors/exec", b"", b"application/json", b"{\"actor_id\":\"x\",\"argv\":[\"/bin/true\"]}", g_e2e_body[0..g_e2e_body.len], &mut un_ex_st)
+    if un_ex_st != 401 {
+        kill_all_bg(); eprintln("FAIL: unauth POST /api/v1/actors/exec expected 401 got {}", un_ex_st); return 248
+    }
+    var w_ex_st = 0i32
+    let _ = cluster.HttpCall(a_cp, b"POST", b"/api/v1/actors/exec", wp_wtok_b[0..wp_wtok_n], b"application/json", b"{\"actor_id\":\"x\",\"argv\":[\"/bin/true\"]}", g_e2e_body[0..g_e2e_body.len], &mut w_ex_st)
+    if w_ex_st != 403 {
+        kill_all_bg(); eprintln("FAIL: worker POST /api/v1/actors/exec expected 403 got {}", w_ex_st); return 249
+    }
+
+    // Test k8d exec against the active actor created by pull-job!
+    if exec_aid_n == 0 {
+        kill_all_bg(); eprintln("FAIL: no actor found for k8d exec"); return 250
+    }
+    let exec_aid = str.from_bytes(exec_aid_b[0..exec_aid_n])
+    var ex_ok_a: [9]str
+    ex_ok_a[0] = "exec"; ex_ok_a[1] = exec_aid; ex_ok_a[2] = "--server"; ex_ok_a[3] = a_cp; ex_ok_a[4] = "--token"; ex_ok_a[5] = "mn-pull-tok"; ex_ok_a[6] = "--"; ex_ok_a[7] = "/bin/echo"; ex_ok_a[8] = "hello-from-exec"
+    if run_bin(k8d, ex_ok_a[0..9], 15000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"hello-from-exec") {
+        kill_all_bg(); eprintln("FAIL: k8d exec echo: {}", str.from_bytes(g_e2e_out[0..out_n])); return 251
+    }
+    var ex_nz_a: [10]str
+    ex_nz_a[0] = "exec"; ex_nz_a[1] = exec_aid; ex_nz_a[2] = "--server"; ex_nz_a[3] = a_cp; ex_nz_a[4] = "--token"; ex_nz_a[5] = "mn-pull-tok"; ex_nz_a[6] = "--"; ex_nz_a[7] = "/bin/sh"; ex_nz_a[8] = "-c"; ex_nz_a[9] = "exit 7"
+    let ex_nz_rc = run_bin(k8d, ex_nz_a[0..10], 15000u32, &mut out_n)
+    if ex_nz_rc != 7 {
+        kill_all_bg(); eprintln("FAIL: k8d exec non-zero exit expected 7 got {}", ex_nz_rc); return 252
     }
 
     kill_all_bg()

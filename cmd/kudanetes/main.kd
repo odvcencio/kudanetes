@@ -9,7 +9,7 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.8.0"
+const K8D_VERSION: str = "0.9.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -411,7 +411,7 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
-        sub == "backup" || sub == "restore"
+        sub == "backup" || sub == "restore" || sub == "exec"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -725,6 +725,9 @@ func run_restore_cmd(cdir: str, server_addr: str, token: str, in_path: str) -> i
         eprintln("k8d restore: failed to decode/install TBS1 snapshot into {}", cdir)
         return 1
     }
+    let rm_ms = (clock.wall_ns() / 1000000u64) as i64
+    var rnb: [32]u8
+    let _ = cluster.EmitClusterEvent(rm_ms, b"snapshot.restored", b"state.tbs1", text.FormatU64(t_res.Revision, rnb[0..32]) ?? b"0")
     println("restored {} bytes <- {} (revision={})", n, in_path, t_res.Revision)
     return 0
 }
@@ -1062,6 +1065,7 @@ func run_image_cmd(
             eprintln("k8d image rm: not found {}", pos_args[1])
             return 1
         }
+        let _ = cluster.EmitClusterEvent(now_ms, b"image.deleted", pos_args[1].as_bytes(), b"")
         let _ = cluster.Save(cdir)
         println("removed {}:{}", str.from_bytes(repo_b[0..repo_n]), str.from_bytes(tag_b[0..tag_n]))
         return 0
@@ -1174,6 +1178,182 @@ func run_quick_job(
     return 1
 }
 
+func print_events_human(doc: []u8) -> u64 uses /io/stdout:wo {
+    var last_id = 0u64
+    let lf = json.Field(doc, b"last_id")
+    if lf.err == 0 {
+        let lv = text.ParseInt(doc[lf.val.start..lf.val.end]) ?? 0i64
+        if lv > 0 { last_id = lv as u64 }
+    }
+    let ef = json.Field(doc, b"events")
+    if ef.err != 0 || ef.val.start >= doc.len || doc[ef.val.start] != 91u8 {
+        return last_id
+    }
+    var pos = json.SkipWs(doc, ef.val.start + 1)
+    var sb: [1024]u8
+    var db: [1024]u8
+    while pos < ef.val.end && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let ev = doc[rv.val.start..rv.val.end]
+        let id_f = json.Field(ev, b"id")
+        var id_s = b"0"
+        if id_f.err == 0 {
+            id_s = ev[id_f.val.start..id_f.val.end]
+            let iv = text.ParseInt(id_s) ?? 0i64
+            if iv > 0 && (iv as u64) > last_id { last_id = iv as u64 }
+        }
+        let ts_f = json.Field(ev, b"ts_ms")
+        var ts_s = b"0"
+        if ts_f.err == 0 { ts_s = ev[ts_f.val.start..ts_f.val.end] }
+        let kf = json.Field(ev, b"kind")
+        var kind_s = b""
+        if kf.err == 0 && kf.val.end - kf.val.start >= 2 { kind_s = ev[kf.val.start + 1..kf.val.end - 1] }
+        let sf = json.Field(ev, b"subject")
+        var sn = 0usize
+        if sf.err == 0 && sf.val.end - sf.val.start >= 2 {
+            sn = unescape_json_slice(ev[sf.val.start + 1..sf.val.end - 1], sb[0..1024])
+        }
+        let df = json.Field(ev, b"detail")
+        var dn = 0usize
+        if df.err == 0 && df.val.end - df.val.start >= 2 {
+            dn = unescape_json_slice(ev[df.val.start + 1..df.val.end - 1], db[0..1024])
+        }
+        if dn > 0 {
+            println("{}  {}  {}  {}  {}", str.from_bytes(id_s), str.from_bytes(ts_s), str.from_bytes(kind_s), str.from_bytes(sb[0..sn]), str.from_bytes(db[0..dn]))
+        } else {
+            println("{}  {}  {}  {}", str.from_bytes(id_s), str.from_bytes(ts_s), str.from_bytes(kind_s), str.from_bytes(sb[0..sn]))
+        }
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    return last_id
+}
+
+func run_events_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    since_id_init: u64,
+    limit: usize,
+    follow: bool,
+    as_json: bool,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var cursor = since_id_init
+    if server_addr.len == 0 {
+        var t_ev: cluster.Tables
+        let _ = cluster.LoadOrInit(cdir, &mut t_ev)
+        var last_id = cursor
+        let en = cluster.WriteClusterEventsJSON(cursor, limit, g_out[0..g_out.len], &mut last_id)
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..en]))
+        } else {
+            let _ = print_events_human(g_out[0..en])
+        }
+        return 0
+    }
+    var nb: [32]u8
+    var path_b: [256]u8
+    while true {
+        var pp = b_copy(path_b[0..256], b"/api/v1/events?since=")
+        pp = pp + b_copy(path_b[pp..256], text.FormatU64(cursor, nb[0..32]) ?? b"0")
+        if limit > 0 {
+            pp = pp + b_copy(path_b[pp..256], b"&limit=")
+            pp = pp + b_copy(path_b[pp..256], text.FormatU64(limit as u64, nb[0..32]) ?? b"0")
+        }
+        var st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", path_b[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("k8d events: request failed status={}", st)
+            return 1
+        }
+        let doc = g_out[0..rn]
+        if as_json {
+            var next_cursor = cursor
+            let lf = json.Field(doc, b"last_id")
+            if lf.err == 0 {
+                let lv = text.ParseInt(doc[lf.val.start..lf.val.end]) ?? 0i64
+                if lv > 0 && (lv as u64) > next_cursor { next_cursor = lv as u64 }
+            }
+            if !follow || next_cursor > cursor {
+                println("{}", str.from_bytes(doc))
+            }
+            cursor = next_cursor
+        } else {
+            let next_cursor = print_events_human(doc)
+            if next_cursor > cursor { cursor = next_cursor }
+        }
+        if !follow { return 0 }
+        cluster.WaitPollMs(300u32)
+    }
+    return 0
+}
+
+func run_remote_exec_cmd(
+    server_addr: str,
+    token: str,
+    actor_id: str,
+    cmd_args: []str,
+    as_json: bool,
+) -> i32 uses /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var w = json.JsonInit(g_req_buf.len)
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"actor_id")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], actor_id.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"argv")
+    json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    for i in 0usize..cmd_args.len {
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], cmd_args[i].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+
+    var st = 0i32
+    let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/actors/exec", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+    if st <= 0 {
+        eprintln("k8d exec: request to {} failed", server_addr)
+        return 1
+    }
+    let resp = g_out[0..rn]
+    var exit_code = 1i32
+    let ef = json.Field(resp, b"exit_code")
+    if ef.err == 0 {
+        exit_code = (text.ParseInt(resp[ef.val.start..ef.val.end]) ?? 1i64) as i32
+    } else if st >= 200 && st < 300 {
+        exit_code = 0i32
+    }
+    if as_json {
+        println("{}", str.from_bytes(resp))
+        if st < 200 || st >= 300 { return 1 }
+        return exit_code
+    }
+    if st < 200 || st >= 300 {
+        let er_f = json.Field(resp, b"stderr")
+        if er_f.err == 0 && er_f.val.end - er_f.val.start >= 2 {
+            let en = unescape_json_slice(resp[er_f.val.start + 1..er_f.val.end - 1], g_exec_out[0..g_exec_out.len])
+            if en > 0 { eprintln("{}", str.from_bytes(g_exec_out[0..en])) }
+            else { eprintln("{}", str.from_bytes(resp)) }
+        } else {
+            eprintln("{}", str.from_bytes(resp))
+        }
+        return 1
+    }
+    let sf = json.Field(resp, b"stdout")
+    if sf.err == 0 && sf.val.end - sf.val.start >= 2 {
+        let sn = unescape_json_slice(resp[sf.val.start + 1..sf.val.end - 1], g_exec_out[0..g_exec_out.len])
+        if sn > 0 { print("{}", str.from_bytes(g_exec_out[0..sn])) }
+    }
+    let er_f = json.Field(resp, b"stderr")
+    if er_f.err == 0 && er_f.val.end - er_f.val.start >= 2 {
+        let en = unescape_json_slice(resp[er_f.val.start + 1..er_f.val.end - 1], g_exec_out[0..g_exec_out.len])
+        if en > 0 { eprint("{}", str.from_bytes(g_exec_out[0..en])) }
+    }
+    return exit_code
+}
+
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
@@ -1242,6 +1422,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var follow_logs = false
     var dry_run = false
     var detach_mode = false
+    var limit_arg = 0usize
     var image_arg = ""
     var allowlist_arg = ""
     var budget_arg = 0i64
@@ -1264,8 +1445,21 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             i = i + 1
             continue
         }
-        if flags && (arg == "--follow" || (sub == "logs" && arg == "-f")) {
+        if flags && (arg == "--follow" || ((sub == "logs" || sub == "events") && arg == "-f")) {
             follow_logs = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--json" {
+            format = "json"
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--limit" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let lv = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            if lv > 0 { limit_arg = lv as usize }
             i = i + 1
             continue
         }
@@ -1604,6 +1798,10 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
                 return 1
             }
             gn = cluster.GarbageCollectRegistry(cdir, &t_gc, dry_run, g_out[0..g_out.len])
+            if !dry_run {
+                let gc_ms = (clock.wall_ns() / 1000000u64) as i64
+                let _ = cluster.EmitClusterEvent(gc_ms, b"image.gc", b"registry", g_out[0..gn])
+            }
         }
         if format == "json" {
             println("{}", str.from_bytes(g_out[0..gn]))
@@ -1622,6 +1820,21 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
                 str.from_bytes(kept_s), str.from_bytes(del_s), str.from_bytes(rec_s), dry_run)
         }
         return 0
+    }
+
+    if sub == "events" {
+        return run_events_cmd(cdir, server_addr, token, since_rev, limit_arg, follow_logs, format == "json")
+    }
+
+    if sub == "exec" && server_addr.len > 0 {
+        if pos_cnt < 2 {
+            eprintln("usage: k8d exec <actor-id> [--dir <dir>] [--server <addr>] [--token <tok>] [--local] [--json] -- <cmd...>")
+            return 2
+        }
+        var eargs: [31]str
+        var ec = 0usize
+        for k in 1usize..pos_cnt { eargs[ec] = pos_args[k]; ec = ec + 1 }
+        return run_remote_exec_cmd(server_addr, token, pos_args[0], eargs[0..ec], format == "json")
     }
 
     if sub == "logs" && follow_logs && pos_cnt > 0 {
@@ -2057,12 +2270,16 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         if format == "json" {
             var w = json.JsonInit(g_out.len)
             json.ObjBegin(&mut w, g_out[0..g_out.len])
+            json.Key(&mut w, g_out[0..g_out.len], b"actor_id")
+            json.StrVal(&mut w, g_out[0..g_out.len], pos_args[0].as_bytes())
             json.Key(&mut w, g_out[0..g_out.len], b"exit_code")
             json.I64Val(&mut w, g_out[0..g_out.len], rc as i64)
             json.Key(&mut w, g_out[0..g_out.len], b"woke")
             json.BoolVal(&mut w, g_out[0..g_out.len], woke)
             json.Key(&mut w, g_out[0..g_out.len], b"stdout")
             json.StrVal(&mut w, g_out[0..g_out.len], g_exec_out[0..slen])
+            json.Key(&mut w, g_out[0..g_out.len], b"stderr")
+            json.StrVal(&mut w, g_out[0..g_out.len], b"")
             json.ObjEnd(&mut w, g_out[0..g_out.len])
             println("{}", str.from_bytes(g_out[0..w.pos]))
         } else {

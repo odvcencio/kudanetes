@@ -422,12 +422,14 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     g_async_jobs[si_slot].ActorIDLen = aid_n
     if aid_n == 0 {
         let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
+        let _ = EmitClusterEvent(now_ms, b"job.failed", rid_copy[0..rid_n], b"no ready node capacity")
         let _ = Save(cluster_dir)
         let msg = b"{\"error\":\"no ready node capacity\"}"
         let n = c_copy(out_json, msg)
         if n < out_json.len { out_json[n] = 0u8 }
         return -3
     }
+    let _ = EmitClusterEvent(now_ms, b"job.submitted", rid_copy[0..rid_n], pipe_b[0..pipe_n])
 
     g_async_jobs[si_slot].Active = true
     g_async_jobs[si_slot].TotalCost = 0
@@ -690,6 +692,13 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
             if g_async_jobs[s].Cancelled { final_st = b"cancelled" }
             else if g_async_jobs[s].Failed { final_st = b"domain_failed" }
             let _ = UpsertWorkflowRun(t, rid_b[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], final_st, g_async_jobs[s].TotalCost)
+            if g_async_jobs[s].Cancelled {
+                let _ = EmitClusterEvent(now_ms, b"job.failed", rid_b[0..rid_n], b"cancelled")
+            } else if g_async_jobs[s].Failed {
+                let _ = EmitClusterEvent(now_ms, b"job.failed", rid_b[0..rid_n], b"domain_failed")
+            } else {
+                let _ = EmitClusterEvent(now_ms, b"job.completed", rid_b[0..rid_n], pipe_b[0..pipe_n])
+            }
             g_async_jobs[s].Active = false
             changed = true
         }
