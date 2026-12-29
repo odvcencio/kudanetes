@@ -59,7 +59,7 @@ func has_criu() -> bool uses /fs:ro {
     return fs.exists("/usr/sbin/criu") || fs.exists("/usr/bin/criu")
 }
 
-func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro {
+func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exec {
     let has_crun = fs.exists("/usr/bin/crun")
     let has_runsc = find_runsc_bin().len > 0
     let criu_ok = has_criu()
@@ -69,8 +69,7 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro {
     let has_kvm = fs.exists("/dev/kvm")
     let has_cgroup = fs.exists("/sys/fs/cgroup/cgroup.controllers")
     let has_overlay = fs.exists("/usr/bin/fuse-overlayfs") && fs.exists("/usr/bin/fusermount3")
-    // TODO(v0.4-phase2): call proc.cell_landlock() once native backend lowers it (KD2415 in kuda 0.18.0).
-    let landlock_abi = 0i32
+    let landlock_abi = proc.cell_landlock()
     var def_iso = b"local"
     if has_crun { def_iso = b"oci" }
     else if has_unshare { def_iso = b"namespace" }
@@ -313,6 +312,7 @@ func PrepareCrunBundle(
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"HOME=/work")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_ISOLATION=oci")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_DIR=/run/k8d/egress")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_SOCK=/run/k8d/egress/egress.sock")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_CALL=/run/k8d/egress/call")
     if has_self_exe {
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_BIN=/run/k8d/k8d")
@@ -673,7 +673,7 @@ func session_cid_path(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> st
     return c_join(base, ".sess.cid", dst)
 }
 
-func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return -1 }
     var cid_path_b: [512]u8

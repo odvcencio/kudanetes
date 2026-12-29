@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.4.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.5.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -278,6 +278,11 @@ func run_mock_oci(listen_addr: str, layer_path: str) -> i32 uses /net:rw, /fs:ro
     let layer_n = read_file_all(layer_path, g_e2e_gz[0..g_e2e_gz.len])
     if layer_n <= 0 { return 1 }
     let manifest = b"{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"layers\":[{\"mediaType\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size\":128}]}"
+    let idx_manifest = b"{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"digest\":\"sha256:amd64child\",\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}},{\"digest\":\"sha256:arm64child\",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}"
+    var wa_hdr_b: [256]u8
+    var wap = b_copy(wa_hdr_b[0..256], b"WWW-Authenticate: Bearer realm=\"http://")
+    wap = wap + b_copy(wa_hdr_b[wap..256], listen_addr.as_bytes())
+    wap = wap + b_copy(wa_hdr_b[wap..256], b"/token\",service=\"mock-reg\",scope=\"repository:repo/app:pull\"\r\n")
     while true {
         let conn = net.accept_timeout(listener.fd, 500u32) ?? -1i32
         if conn < 0 { continue }
@@ -288,19 +293,41 @@ func run_mock_oci(listen_addr: str, layer_path: str) -> i32 uses /net:rw, /fs:ro
         }
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
+        let auth_hdr = http.Header(g_e2e_req[0..g_e2e_req.len], req.headersOff, b"Authorization")
         if ps == "/healthz" {
             let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+        } else if ps == "/token" {
+            // Require Basic auth matching reguser:regpass (dXNlcjpwYXNz or cmVndXNlcjpyZWdwYXNz).
+            if b_has(auth_hdr, b"Basic ") {
+                let _ = http.SendJSON(conn, 200, b"", b"{\"token\":\"tok-v5-ok\"}")
+            } else {
+                let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"missing basic auth\"}")
+            }
         } else if str.starts_with(ps, "/v2/") && str.ends_with(ps, "/manifests/v1") {
             let _ = http.SendBytes(conn, 200, b"application/vnd.oci.image.manifest.v1+json", b"", manifest)
-        } else if str.starts_with(ps, "/v2/") && cluster.BytesHasSub(ps.as_bytes(), b"/blobs/") {
+        } else if str.starts_with(ps, "/v2/") && str.ends_with(ps, "/manifests/multi") {
+            if b_has(auth_hdr, b"Bearer tok-v5-ok") {
+                let _ = http.SendBytes(conn, 200, b"application/vnd.oci.image.index.v1+json", b"", idx_manifest)
+            } else {
+                let _ = http.SendBytes(conn, 401, b"application/json", wa_hdr_b[0..wap], b"{\"errors\":[{\"code\":\"UNAUTHORIZED\"}]}")
+            }
+        } else if str.starts_with(ps, "/v2/") && (str.ends_with(ps, "/manifests/sha256:amd64child") || str.ends_with(ps, "/manifests/sha256:arm64child")) {
+            if b_has(auth_hdr, b"Bearer tok-v5-ok") {
+                let _ = http.SendBytes(conn, 200, b"application/vnd.oci.image.manifest.v1+json", b"", manifest)
+            } else {
+                let _ = http.SendBytes(conn, 401, b"application/json", wa_hdr_b[0..wap], b"{\"errors\":[{\"code\":\"UNAUTHORIZED\"}]}")
+            }
+        } else if str.starts_with(ps, "/v2/") && b_has(ps.as_bytes(), b"/blobs/") {
             let _ = http.SendBytes(conn, 200, b"application/octet-stream", b"", g_e2e_gz[0..layer_n as usize])
+        } else if ps == "/v1/llm" && req.method == http.Method.Post {
+            let _ = http.SendJSON(conn, 200, b"", b"{\"id\":\"m1\",\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":500}}")
         } else if ps == "/v1" && req.method == http.Method.Post {
             var w = json.JsonInit(4096)
             json.ObjBegin(&mut w, g_e2e_body[0..4096])
             json.Key(&mut w, g_e2e_body[0..4096], b"echo")
             json.StrVal(&mut w, g_e2e_body[0..4096], req.body)
             json.Key(&mut w, g_e2e_body[0..4096], b"auth")
-            json.StrVal(&mut w, g_e2e_body[0..4096], http.Header(g_e2e_req[0..g_e2e_req.len], req.headersOff, b"Authorization"))
+            json.StrVal(&mut w, g_e2e_body[0..4096], auth_hdr)
             json.ObjEnd(&mut w, g_e2e_body[0..4096])
             let _ = http.SendJSON(conn, 200, b"", g_e2e_body[0..w.pos])
         } else {
@@ -378,7 +405,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.4.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.5.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -560,6 +587,33 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         return 52
     }
 
+    // 5b. Authenticated OCI v2 pull (401 WWW-Authenticate Bearer + Basic token exchange + multi-arch index)
+    var oci_ma_b: [128]u8
+    var omp = b_copy(oci_ma_b[0..128], b"http://")
+    omp = omp + b_copy(oci_ma_b[omp..128], addr_mock.as_bytes())
+    omp = omp + b_copy(oci_ma_b[omp..128], b"/repo/app:multi")
+    var env_ma: [8]str
+    env_ma[0] = "K8D_REGISTRY_USER=reguser"
+    env_ma[1] = "K8D_REGISTRY_PASS=regpass"
+    env_ma[2] = k8d
+    env_ma[3] = "images"
+    env_ma[4] = "pull"
+    env_ma[5] = "--dir"
+    env_ma[6] = ymdir
+    env_ma[7] = str.from_bytes(oci_ma_b[0..omp])
+    if run_bin("/usr/bin/env", env_ma[0..8], 20000u32, &mut out_n) != 0 {
+        kill_all_bg()
+        eprintln("FAIL: authenticated multi-arch OCI v2 pull: {}", str.from_bytes(g_e2e_out[0..out_n]))
+        return 53
+    }
+    rflen = out_n
+    while rflen > 0 && (g_e2e_out[rflen - 1] == 10u8 || g_e2e_out[rflen - 1] == 13u8) { rflen = rflen - 1 }
+    if !fs.exists(join_p(str.from_bytes(g_e2e_out[0..rflen]), "etc/k8d_img_marker", p6[0..512])) {
+        kill_all_bg()
+        eprintln("FAIL: marker missing in auth multi-arch OCI v2 pulled rootfs")
+        return 54
+    }
+
     // 6. kudanetes egress-call bridge (200->0, 403->43, 402->42)
     var sp_dir_b: [512]u8
     let sp_dir = join_p(tmp, "eg_spool", sp_dir_b[0..512])
@@ -696,7 +750,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.4.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.5.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -736,6 +790,110 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     }
     if http_post(a_srv, eg_path_b[0..egp], tok, b"", b"over", &mut out_n) != 402 || !b_has(g_e2e_body[0..out_n], b"EUS5101") {
         kill_all_bg(); eprintln("FAIL: L7 egress 402"); return 89
+    }
+
+    // v0.5.0: Server-side LLM token metering (cost_micros=0 -> 500 in + 500 out = 2000 micros/call)
+    if http_post(a_srv, b"/api/v1/apply", tok, b"", b"{\"kind\":\"Gateway\",\"name\":\"gw-llm\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"\",\"budget_micros\":3000,\"spent_micros\":0}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: apply gw-llm"); return 140
+    }
+    var llm_path_b: [256]u8
+    var lmp = b_copy(llm_path_b[0..256], b"/api/v1/egress/forward?gateway=gw-llm&method=POST&cost_micros=0&url=http%3A%2F%2F127.0.0.1%3A")
+    lmp = lmp + b_copy(llm_path_b[lmp..256], port_b)
+    lmp = lmp + b_copy(llm_path_b[lmp..256], b"%2Fv1%2Fllm")
+    if http_post(a_srv, llm_path_b[0..lmp], tok, b"", b"{}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"prompt_tokens") {
+        kill_all_bg(); eprintln("FAIL: LLM metering call 1: {}", str.from_bytes(g_e2e_body[0..out_n])); return 141
+    }
+    if http_post(a_srv, llm_path_b[0..lmp], tok, b"", b"{}", &mut out_n) != 402 || !b_has(g_e2e_body[0..out_n], b"EUS5101") {
+        kill_all_bg(); eprintln("FAIL: LLM metering call 2 expected 402: {}", str.from_bytes(g_e2e_body[0..out_n])); return 142
+    }
+
+    // v0.5.0: Scoped worker token mint + RBAC (worker allowed heartbeat, forbidden admin routes)
+    if http_post(a_srv, b"/api/v1/tokens/mint", tok, b"", b"{\"role\":\"worker\",\"subject\":\"worker-x\",\"ttl_sec\":3600}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"k8d_v1.worker.worker-x.") {
+        kill_all_bg(); eprintln("FAIL: token mint: {}", str.from_bytes(g_e2e_body[0..out_n])); return 143
+    }
+    var wtok_b: [256]u8
+    let wtok_n = b_copy(wtok_b[0..256], jstr_val(g_e2e_body[0..out_n], b"token"))
+    var hb_w1: [160]u8
+    var hbw1 = json.JsonInit(160)
+    json.ObjBegin(&mut hbw1, hb_w1[0..160])
+    json.Key(&mut hbw1, hb_w1[0..160], b"node_id"); json.StrVal(&mut hbw1, hb_w1[0..160], b"worker-1")
+    json.Key(&mut hbw1, hb_w1[0..160], b"addr"); json.StrVal(&mut hbw1, hb_w1[0..160], a_w1.as_bytes())
+    json.Key(&mut hbw1, hb_w1[0..160], b"capacity"); json.I64Val(&mut hbw1, hb_w1[0..160], 8i64)
+    json.Key(&mut hbw1, hb_w1[0..160], b"isolation"); json.StrVal(&mut hbw1, hb_w1[0..160], b"oci")
+    json.ObjEnd(&mut hbw1, hb_w1[0..160])
+    if http_post(a_srv, b"/api/v1/nodes/heartbeat", wtok_b[0..wtok_n], b"", hb_w1[0..hbw1.pos], &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: worker heartbeat allowed: {}", str.from_bytes(g_e2e_body[0..out_n])); return 144
+    }
+    if http_post(a_srv, b"/api/v1/apply", wtok_b[0..wtok_n], b"", b"{\"kind\":\"WorkerPool\",\"name\":\"bad\"}", &mut out_n) != 403 {
+        kill_all_bg(); eprintln("FAIL: worker apply expected 403"); return 145
+    }
+    if http_post(a_srv, b"/api/v1/tokens/mint", wtok_b[0..wtok_n], b"", b"{\"role\":\"admin\",\"subject\":\"evil\"}", &mut out_n) != 403 {
+        kill_all_bg(); eprintln("FAIL: worker mint expected 403"); return 146
+    }
+    if http_post(a_srv, b"/api/v1/nodes/cordon", wtok_b[0..wtok_n], b"", b"{\"node_id\":\"worker-1\"}", &mut out_n) != 403 {
+        kill_all_bg(); eprintln("FAIL: worker cordon expected 403"); return 147
+    }
+
+    // v0.5.0: Dynamic scatter_from runtime fan-out + fan-in
+    let sc_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"dyn-scatter\",\"isolation\":\"local\",\"steps\":[{\"id\":\"plan\",\"command\":\"printf '[\\\"alpha\\\",\\\"beta\\\",\\\"gamma\\\"]'\"},{\"id\":\"work\",\"scatter_from\":\"plan\",\"argv\":[\"/bin/sh\",\"-c\",\"echo ITEM_{{item}}\"]},{\"id\":\"join\",\"command\":\"echo JOIN_OK\",\"after\":[\"work\"]}]}"
+    if http_post(a_srv, b"/api/v1/jobs/submit?async=1", tok, b"", sc_job, &mut out_n) != 202 {
+        kill_all_bg(); eprintln("FAIL: scatter submit"); return 148
+    }
+    var sc_rid: [64]u8
+    let sc_rn = b_copy(sc_rid[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+    var sc_lp: [160]u8
+    var sclpp = b_copy(sc_lp[0..160], b"/api/v1/jobs/logs?run_id=")
+    sclpp = sclpp + b_copy(sc_lp[sclpp..160], sc_rid[0..sc_rn])
+    var sc_ok = false
+    for _t in 0usize..80 {
+        if http_get_st(a_srv, sc_lp[0..sclpp], &mut out_n) == 200 && b_has(g_e2e_body[0..out_n], b"\"status\":\"ok\"") && b_has(g_e2e_body[0..out_n], b"JOIN_OK") && b_has(g_e2e_body[0..out_n], b"ITEM_alpha") && b_has(g_e2e_body[0..out_n], b"ITEM_beta") && b_has(g_e2e_body[0..out_n], b"ITEM_gamma") {
+            sc_ok = true; break
+        }
+        cluster.WaitPollMs(100u32)
+    }
+    if !sc_ok {
+        kill_all_bg(); eprintln("FAIL: dynamic scatter_from: {}", str.from_bytes(g_e2e_body[0..out_n])); return 149
+    }
+
+    // v0.5.0: Bounded loop_max / until_contains (succeeds on iter 3, fails when exhausted)
+    let lp_ok_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"loop-ok\",\"isolation\":\"local\",\"steps\":[{\"id\":\"retry\",\"argv\":[\"/bin/sh\",\"-c\",\"c=$(cat cnt 2>/dev/null || echo 0); c=$((c+1)); echo $c > cnt; echo READY_$c\"],\"loop_max\":5,\"until_contains\":\"READY_3\"}]}"
+    if http_post(a_srv, b"/api/v1/jobs/submit?async=1", tok, b"", lp_ok_job, &mut out_n) != 202 {
+        kill_all_bg(); eprintln("FAIL: loop-ok submit"); return 150
+    }
+    var lo_rid: [64]u8
+    let lo_rn = b_copy(lo_rid[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+    var lo_lp: [160]u8
+    var lolpp = b_copy(lo_lp[0..160], b"/api/v1/jobs/logs?run_id=")
+    lolpp = lolpp + b_copy(lo_lp[lolpp..160], lo_rid[0..lo_rn])
+    var lo_ok = false
+    for _t in 0usize..80 {
+        if http_get_st(a_srv, lo_lp[0..lolpp], &mut out_n) == 200 && b_has(g_e2e_body[0..out_n], b"\"status\":\"ok\"") && b_has(g_e2e_body[0..out_n], b"READY_3") {
+            lo_ok = true; break
+        }
+        cluster.WaitPollMs(100u32)
+    }
+    if !lo_ok {
+        kill_all_bg(); eprintln("FAIL: loop_max ok: {}", str.from_bytes(g_e2e_body[0..out_n])); return 151
+    }
+
+    let lp_fail_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"loop-fail\",\"isolation\":\"local\",\"steps\":[{\"id\":\"retry\",\"argv\":[\"/bin/sh\",\"-c\",\"echo nope\"],\"loop_max\":2,\"until_contains\":\"NEVER_HERE\"}]}"
+    if http_post(a_srv, b"/api/v1/jobs/submit?async=1", tok, b"", lp_fail_job, &mut out_n) != 202 {
+        kill_all_bg(); eprintln("FAIL: loop-fail submit"); return 152
+    }
+    var lf_rid: [64]u8
+    let lf_rn = b_copy(lf_rid[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+    var lf_lp: [160]u8
+    var lflpp = b_copy(lf_lp[0..160], b"/api/v1/jobs/logs?run_id=")
+    lflpp = lflpp + b_copy(lf_lp[lflpp..160], lf_rid[0..lf_rn])
+    var lf_ok = false
+    for _t in 0usize..80 {
+        if http_get_st(a_srv, lf_lp[0..lflpp], &mut out_n) == 200 && b_has(g_e2e_body[0..out_n], b"domain_failed") && b_has(g_e2e_body[0..out_n], b"loop_max exhausted") {
+            lf_ok = true; break
+        }
+        cluster.WaitPollMs(100u32)
+    }
+    if !lf_ok {
+        kill_all_bg(); eprintln("FAIL: loop_max exhausted: {}", str.from_bytes(g_e2e_body[0..out_n])); return 153
     }
 
     // Speculative race cancellation

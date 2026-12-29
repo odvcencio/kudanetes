@@ -1,0 +1,108 @@
+// Scoped HMAC-SHA256 worker tokens for least-privilege RBAC.
+// Format: k8d_v1.<role>.<subject>.<exp_unix>.<hmac_sha256_hex_32>
+pkg cluster
+
+import (
+    std.crypto
+)
+
+func MintScopedToken(
+    master_token: []u8,
+    role: []u8,
+    subject: []u8,
+    exp_unix: i64,
+    mut out: []mut u8,
+) -> usize {
+    if master_token.len == 0 || role.len == 0 || subject.len == 0 {
+        return 0
+    }
+    var payload: [320]u8
+    var p = c_copy(payload[0..320], b"k8d_v1.")
+    p = p + c_copy(payload[p..320], role)
+    if p < 320 { payload[p] = 46u8; p = p + 1 }
+    p = p + c_copy(payload[p..320], subject)
+    if p < 320 { payload[p] = 46u8; p = p + 1 }
+    var nb: [32]u8
+    var eff_exp = exp_unix
+    if eff_exp < 0 { eff_exp = 0 }
+    p = p + c_copy(payload[p..320], fmt_i64(eff_exp, nb[0..32]))
+
+    var mac64: [64]u8
+    if HmacSha256Hex(master_token, payload[0..p], mac64[0..64]) != 64 {
+        return 0
+    }
+    if p + 1 + 32 > out.len {
+        return 0
+    }
+    var op = c_copy(out, payload[0..p])
+    out[op] = 46u8
+    op = op + 1
+    op = op + c_copy(out[op..out.len], mac64[0..32])
+    return op
+}
+
+func VerifyScopedToken(
+    master_token: []u8,
+    bearer: []u8,
+    now_unix: i64,
+    mut role_out: []mut u8,
+    mut role_len: &mut usize,
+) -> bool {
+    *role_len = 0
+    if master_token.len == 0 || bearer.len < 44 {
+        return false
+    }
+    if !c_eq(bearer[0..7], b"k8d_v1.") {
+        return false
+    }
+    // Expect exactly 4 dots: k8d_v1.<role>.<subject>.<exp>.<sig32>
+    var d1 = -1i64
+    var d2 = -1i64
+    var d3 = -1i64
+    var d4 = -1i64
+    var dot_cnt = 0usize
+    for i in 0usize..bearer.len {
+        if bearer[i] == 46u8 {
+            dot_cnt = dot_cnt + 1
+            if dot_cnt == 1 { d1 = i as i64 }
+            else if dot_cnt == 2 { d2 = i as i64 }
+            else if dot_cnt == 3 { d3 = i as i64 }
+            else if dot_cnt == 4 { d4 = i as i64 }
+            else { return false }
+        }
+    }
+    if dot_cnt != 4 || d1 != 6 || d2 <= d1 + 1 || d3 <= d2 + 1 || d4 <= d3 + 1 {
+        return false
+    }
+    let role = bearer[(d1 as usize) + 1..d2 as usize]
+    let subject = bearer[(d2 as usize) + 1..d3 as usize]
+    let exp_slice = bearer[(d3 as usize) + 1..d4 as usize]
+    let sig_raw = bearer[(d4 as usize) + 1..bearer.len]
+    if role.len == 0 || subject.len == 0 || exp_slice.len == 0 || sig_raw.len != 32 {
+        return false
+    }
+    // Validate exp_slice contains only ASCII digits.
+    for i in 0usize..exp_slice.len {
+        let ch = exp_slice[i]
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+    }
+    let exp_unix = parse_i64(exp_slice)
+    if exp_unix > 0 && now_unix > exp_unix {
+        return false
+    }
+    var got_sig: [32]u8
+    for i in 0usize..32 {
+        got_sig[i] = to_lower_ascii(sig_raw[i])
+    }
+    var want_mac: [64]u8
+    if HmacSha256Hex(master_token, bearer[0..d4 as usize], want_mac[0..64]) != 64 {
+        return false
+    }
+    if !crypto.ConstTimeEq(want_mac[0..32], got_sig[0..32]) {
+        return false
+    }
+    *role_len = c_copy(role_out, role)
+    return *role_len > 0
+}

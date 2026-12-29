@@ -40,6 +40,15 @@ var g_rf_cur_wrote: bool = false
 var g_rf_cur_open: bool = false
 var g_rf_total_unpacked: u64 = 0
 var g_rf_saw_end: bool = false
+var g_rf_auth_hdr: [1024]u8
+var g_rf_www_auth: [1024]u8
+var g_rf_tok: [1024]u8
+var g_rf_realm: [512]u8
+var g_rf_service: [256]u8
+var g_rf_scope: [256]u8
+var g_rf_tok_url: [1024]u8
+var g_rf_tok_resp: [16384]u8
+var g_rf_child_dig: [128]u8
 
 // Deferred symlinks materialized via fs.symlink after all regular files are extracted.
 var g_rf_link_paths: [256][512]u8
@@ -304,10 +313,207 @@ func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> boo
     return true
 }
 
-func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /fs:ro, /clock:ro {
-    let hdr = b"Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
-    let dres = https.Do(&mut g_rf_https, b"GET", url, hdr, b"")
-    if dres.err != 0 || dres.val != 200u16 {
+// Base64Encode encodes src using standard RFC 4648 Base64 alphabet with '=' padding.
+func Base64Encode(src: []u8, mut dst: []mut u8) -> usize {
+    let alpha = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var i = 0usize
+    var op = 0usize
+    while i < src.len && op + 4 <= dst.len {
+        let b0 = src[i] as u32
+        var b1 = 0u32
+        var b2 = 0u32
+        let rem = src.len - i
+        if rem > 1 { b1 = src[i + 1] as u32 }
+        if rem > 2 { b2 = src[i + 2] as u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        dst[op] = alpha[((triple >> 18) & 63u32) as usize]
+        dst[op + 1] = alpha[((triple >> 12) & 63u32) as usize]
+        if rem > 1 { dst[op + 2] = alpha[((triple >> 6) & 63u32) as usize] }
+        else { dst[op + 2] = 61u8 }
+        if rem > 2 { dst[op + 3] = alpha[(triple & 63u32) as usize] }
+        else { dst[op + 3] = 61u8 }
+        op = op + 4
+        i = i + 3
+    }
+    return op
+}
+
+func rf_url_encode(src: []u8, mut dst: []mut u8) -> usize {
+    let hex = b"0123456789ABCDEF"
+    var op = 0usize
+    for i in 0usize..src.len {
+        let b = src[i]
+        let unreserved = (b >= 65u8 && b <= 90u8) ||
+            (b >= 97u8 && b <= 122u8) ||
+            (b >= 48u8 && b <= 57u8) ||
+            b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if unreserved {
+            if op < dst.len { dst[op] = b; op = op + 1 }
+        } else {
+            if op + 3 <= dst.len {
+                dst[op] = 37u8
+                dst[op + 1] = hex[(b >> 4) as usize]
+                dst[op + 2] = hex[(b & 15u8) as usize]
+                op = op + 3
+            }
+        }
+    }
+    return op
+}
+
+// ParseWWWAuthHeader parses raw HTTP response headers for a named header line.
+func rf_find_header_in_raw(hdr_bytes: []u8, name: []u8, mut dst: []mut u8) -> usize {
+    var pos = 0usize
+    while pos < hdr_bytes.len {
+        var lend = pos
+        while lend < hdr_bytes.len && hdr_bytes[lend] != 10u8 { lend = lend + 1 }
+        var line = hdr_bytes[pos..lend]
+        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
+        if lend < hdr_bytes.len { pos = lend + 1 } else { pos = hdr_bytes.len }
+        if line.len > name.len + 1 && line[name.len] == 58u8 && ascii_eq_fold(line[0..name.len], name) {
+            return c_copy(dst, trim_ws_slice(line[name.len + 1..line.len]))
+        }
+    }
+    return 0
+}
+
+// ParseWWWAuthBearer parses `Bearer realm="...",service="...",scope="..."`.
+func ParseWWWAuthBearer(
+    hdr: []u8,
+    mut realm_out: []mut u8,
+    mut realm_len: &mut usize,
+    mut service_out: []mut u8,
+    mut service_len: &mut usize,
+    mut scope_out: []mut u8,
+    mut scope_len: &mut usize,
+) -> bool {
+    *realm_len = 0
+    *service_len = 0
+    *scope_len = 0
+    var s = trim_ws_slice(hdr)
+    if s.len < 7 || !ascii_eq_fold(s[0..7], b"bearer ") {
+        return false
+    }
+    var pos = 7usize
+    while pos < s.len {
+        while pos < s.len && (s[pos] == 32u8 || s[pos] == 9u8 || s[pos] == 44u8) { pos = pos + 1 }
+        let kstart = pos
+        while pos < s.len && s[pos] != 61u8 && s[pos] != 44u8 { pos = pos + 1 }
+        if pos >= s.len || s[pos] != 61u8 { break }
+        let key = trim_ws_slice(s[kstart..pos])
+        pos = pos + 1
+        var vstart = pos
+        var vend = pos
+        if pos < s.len && s[pos] == 34u8 {
+            pos = pos + 1
+            vstart = pos
+            while pos < s.len && s[pos] != 34u8 { pos = pos + 1 }
+            vend = pos
+            if pos < s.len && s[pos] == 34u8 { pos = pos + 1 }
+        } else {
+            vstart = pos
+            while pos < s.len && s[pos] != 44u8 && s[pos] != 32u8 { pos = pos + 1 }
+            vend = pos
+        }
+        let val = s[vstart..vend]
+        if ascii_eq_fold(key, b"realm") {
+            *realm_len = c_copy(realm_out, val)
+        } else if ascii_eq_fold(key, b"service") {
+            *service_len = c_copy(service_out, val)
+        } else if ascii_eq_fold(key, b"scope") {
+            *scope_len = c_copy(scope_out, val)
+        }
+    }
+    return *realm_len > 0
+}
+
+// SelectOCIIndexDigest selects the child manifest digest matching Linux target_arch
+// from an OCI Image Index / Docker manifest list JSON document.
+func SelectOCIIndexDigest(index_json: []u8, target_arch: []u8, mut digest_out: []mut u8) -> usize {
+    let mf = json.Field(index_json, b"manifests")
+    if mf.err != 0 || index_json[mf.val.start] != 91u8 {
+        return 0
+    }
+    var pos = json.SkipWs(index_json, mf.val.start + 1)
+    while pos < mf.val.end && index_json[pos] != 93u8 {
+        if index_json[pos] == 44u8 { pos = json.SkipWs(index_json, pos + 1); continue }
+        let rv = json.ReadValue(index_json, pos)
+        if rv.err != 0 { break }
+        let entry = index_json[rv.val.start..rv.val.end]
+        let pf = json.Field(entry, b"platform")
+        if pf.err == 0 {
+            let pobj = entry[pf.val.start..pf.val.end]
+            let os_s = j_str(pobj, b"os")
+            let arch_s = j_str(pobj, b"architecture")
+            if c_eq(os_s, b"linux") && c_eq(arch_s, target_arch) {
+                let dig = j_str(entry, b"digest")
+                if dig.len > 0 {
+                    return c_copy(digest_out, dig)
+                }
+            }
+        }
+        pos = json.SkipWs(index_json, rv.val.end)
+    }
+    return 0
+}
+
+func rf_split_url_host_path(url: []u8, mut is_http_out: &mut bool, mut addr_out: []mut u8, mut addr_len: &mut usize, mut path_out: []mut u8, mut path_len: &mut usize) -> bool {
+    *is_http_out = false
+    *addr_len = 0
+    *path_len = 0
+    var rest = url
+    if url.len >= 7 && c_eq(url[0..7], b"http://") {
+        *is_http_out = true
+        rest = url[7..url.len]
+    } else if url.len >= 8 && c_eq(url[0..8], b"https://") {
+        *is_http_out = false
+        rest = url[8..url.len]
+    } else {
+        return false
+    }
+    var slash = rest.len
+    for i in 0usize..rest.len {
+        if rest[i] == 47u8 || rest[i] == 63u8 { slash = i; break }
+    }
+    if slash == 0 { return false }
+    let host_part = rest[0..slash]
+    if *is_http_out {
+        *addr_len = rf_normalize_http_addr(host_part, addr_out)
+    } else {
+        *addr_len = c_copy(addr_out, host_part)
+    }
+    if slash < rest.len {
+        *path_len = c_copy(path_out, rest[slash..rest.len])
+    } else {
+        *path_len = c_copy(path_out, b"/")
+    }
+    return *addr_len > 0
+}
+
+func rf_fetch_https_ex(url: []u8, extra_hdr: []u8, mut dst: []mut u8, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> i64 uses /net:rw, /fs:ro, /clock:ro {
+    *status_out = 0u16
+    *www_auth_len = 0
+    let dres = https.Do(&mut g_rf_https, b"GET", url, extra_hdr, b"")
+    if dres.err != 0 {
+        https.Close(&mut g_rf_https)
+        return -1
+    }
+    *status_out = dres.val
+    if dres.val == 401u16 {
+        // Inspect raw HTTP response head inside std.https.Client buffer.
+        var hlim = g_rf_https.at
+        if hlim == 0 || hlim > g_rf_https.buf.len { hlim = g_rf_https.end }
+        if hlim > g_rf_https.buf.len { hlim = g_rf_https.buf.len }
+        let hend = find_hdr_end(g_rf_https.buf[0..hlim])
+        if hend > 0 {
+            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hend as usize], b"WWW-Authenticate", www_auth_out)
+        } else if hlim > 0 {
+            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hlim], b"WWW-Authenticate", www_auth_out)
+        }
+        https.Close(&mut g_rf_https)
+        return 0
+    }
+    if dres.val != 200u16 {
         https.Close(&mut g_rf_https)
         return -1
     }
@@ -325,9 +531,40 @@ func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /f
     return total as i64
 }
 
-func rf_fetch_https_to_file(url: []u8, out_path: str) -> bool uses /net:rw, /fs:rw, /clock:ro {
-    let gres = https.Get(&mut g_rf_https, url)
-    if gres.err != 0 { return false }
+func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /fs:ro, /clock:ro {
+    let hdr = b"Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
+    var st = 0u16
+    var wa_n = 0usize
+    var wa_b: [256]u8
+    return rf_fetch_https_ex(url, hdr, dst, &mut st, wa_b[0..256], &mut wa_n)
+}
+
+func rf_fetch_https_to_file_auth(url: []u8, extra_hdr: []u8, out_path: str, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> bool uses /net:rw, /fs:rw, /clock:ro {
+    *status_out = 0u16
+    *www_auth_len = 0
+    let dres = https.Do(&mut g_rf_https, b"GET", url, extra_hdr, b"")
+    if dres.err != 0 {
+        https.Close(&mut g_rf_https)
+        return false
+    }
+    *status_out = dres.val
+    if dres.val == 401u16 {
+        var hlim = g_rf_https.at
+        if hlim == 0 || hlim > g_rf_https.buf.len { hlim = g_rf_https.end }
+        if hlim > g_rf_https.buf.len { hlim = g_rf_https.buf.len }
+        let hend = find_hdr_end(g_rf_https.buf[0..hlim])
+        if hend > 0 {
+            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hend as usize], b"WWW-Authenticate", www_auth_out)
+        } else if hlim > 0 {
+            *www_auth_len = rf_find_header_in_raw(g_rf_https.buf[0..hlim], b"WWW-Authenticate", www_auth_out)
+        }
+        https.Close(&mut g_rf_https)
+        return false
+    }
+    if dres.val != 200u16 {
+        https.Close(&mut g_rf_https)
+        return false
+    }
     fs.unlink(out_path)
     let fd = fs.open_rw(out_path) ?? -1i32
     if fd < 0 {
@@ -349,6 +586,87 @@ func rf_fetch_https_to_file(url: []u8, out_path: str) -> bool uses /net:rw, /fs:
     https.Close(&mut g_rf_https)
     if !ok { fs.unlink(out_path) }
     return ok && off > 0u64
+}
+
+func rf_build_headers(accept_hdr: []u8, bearer_tok: []u8, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, accept_hdr)
+    if bearer_tok.len > 0 {
+        p = p + c_copy(dst[p..dst.len], b"Authorization: Bearer ")
+        p = p + c_copy(dst[p..dst.len], bearer_tok)
+        p = p + c_copy(dst[p..dst.len], b"\r\n")
+    }
+    return p
+}
+
+func rf_exchange_bearer_token(www_auth: []u8, mut tok_out: []mut u8) -> usize uses /net:rw, /fs:ro, /env:ro, /clock:ro {
+    var realm_n = 0usize
+    var svc_n = 0usize
+    var scope_n = 0usize
+    if !ParseWWWAuthBearer(www_auth, g_rf_realm[0..512], &mut realm_n, g_rf_service[0..256], &mut svc_n, g_rf_scope[0..256], &mut scope_n) {
+        return 0
+    }
+    var tp = c_copy(g_rf_tok_url[0..1024], g_rf_realm[0..realm_n])
+    var has_q = false
+    for i in 0usize..realm_n {
+        if g_rf_realm[i] == 63u8 { has_q = true; break }
+    }
+    if svc_n > 0 {
+        if has_q { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"&service=") }
+        else { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"?service="); has_q = true }
+        var enc: [256]u8
+        let en = rf_url_encode(g_rf_service[0..svc_n], enc[0..256])
+        tp = tp + c_copy(g_rf_tok_url[tp..1024], enc[0..en])
+    }
+    if scope_n > 0 {
+        if has_q { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"&scope=") }
+        else { tp = tp + c_copy(g_rf_tok_url[tp..1024], b"?scope="); has_q = true }
+        var enc: [384]u8
+        let en = rf_url_encode(g_rf_scope[0..scope_n], enc[0..384])
+        tp = tp + c_copy(g_rf_tok_url[tp..1024], enc[0..en])
+    }
+
+    var auth_hdr_b: [512]u8
+    var auth_hdr_n = 0usize
+    let user = os.env("K8D_REGISTRY_USER") ?? ""
+    let pass = os.env("K8D_REGISTRY_PASS") ?? ""
+    if user.len > 0 {
+        var creds: [256]u8
+        var cp = c_copy(creds[0..256], user.as_bytes())
+        if cp < 256 { creds[cp] = 58u8; cp = cp + 1 }
+        cp = cp + c_copy(creds[cp..256], pass.as_bytes())
+        var b64: [384]u8
+        let bn = Base64Encode(creds[0..cp], b64[0..384])
+        auth_hdr_n = c_copy(auth_hdr_b[0..512], b"Authorization: Basic ")
+        auth_hdr_n = auth_hdr_n + c_copy(auth_hdr_b[auth_hdr_n..512], b64[0..bn])
+        auth_hdr_n = auth_hdr_n + c_copy(auth_hdr_b[auth_hdr_n..512], b"\r\n")
+    }
+
+    var is_http = false
+    var addr_b: [128]u8
+    var addr_n = 0usize
+    var path_b: [768]u8
+    var path_n = 0usize
+    if !rf_split_url_host_path(g_rf_tok_url[0..tp], &mut is_http, addr_b[0..128], &mut addr_n, path_b[0..768], &mut path_n) {
+        return 0
+    }
+    var got_n = 0usize
+    if is_http {
+        var st = 0i32
+        got_n = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", path_b[0..path_n], b"", b"", auth_hdr_b[0..auth_hdr_n], b"", g_rf_tok_resp[0..g_rf_tok_resp.len], &mut st)
+        if st < 200 || st >= 300 || got_n == 0 { return 0 }
+    } else {
+        var st = 0u16
+        var wa_n = 0usize
+        var wa_b: [64]u8
+        let gn = rf_fetch_https_ex(g_rf_tok_url[0..tp], auth_hdr_b[0..auth_hdr_n], g_rf_tok_resp[0..g_rf_tok_resp.len], &mut st, wa_b[0..64], &mut wa_n)
+        if st < 200u16 || st >= 300u16 || gn <= 0 { return 0 }
+        got_n = gn as usize
+    }
+    let body = g_rf_tok_resp[0..got_n]
+    var tok = j_str(body, b"token")
+    if tok.len == 0 { tok = j_str(body, b"access_token") }
+    if tok.len == 0 { return 0 }
+    return json_unescape_copy(tok, tok_out)
 }
 
 func rf_normalize_http_addr(reg: []u8, mut dst: []mut u8) -> usize {
@@ -374,7 +692,68 @@ func rf_normalize_http_addr(reg: []u8, mut dst: []mut u8) -> usize {
     return n
 }
 
-func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /net:rw, /clock:ro {
+func rf_fetch_oci_manifest(
+    is_http: bool,
+    scheme: []u8,
+    reg: []u8,
+    repo: []u8,
+    ref_s: []u8,
+    mut tok_buf: []mut u8,
+    mut tok_len: &mut usize,
+) -> i64 uses /net:rw, /fs:ro, /env:ro, /clock:ro {
+    let accept_hdr = b"Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
+    var tries = 0usize
+    while tries < 2 {
+        tries = tries + 1
+        let hn = rf_build_headers(accept_hdr, tok_buf[0..*tok_len], g_rf_auth_hdr[0..1024])
+        if is_http {
+            var addr_b: [128]u8
+            let addr_n = rf_normalize_http_addr(reg, addr_b[0..128])
+            var mp = c_copy(g_rf_url[0..512], b"/v2/")
+            mp = mp + c_copy(g_rf_url[mp..512], repo)
+            mp = mp + c_copy(g_rf_url[mp..512], b"/manifests/")
+            mp = mp + c_copy(g_rf_url[mp..512], ref_s)
+            var mst = 0i32
+            let got = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", g_rf_url[0..mp], b"", b"", g_rf_auth_hdr[0..hn], b"", g_rf_manifest[0..g_rf_manifest.len], &mut mst)
+            if mst == 401 && tries == 1 {
+                let wa_n = HttpLastHeader(b"WWW-Authenticate", g_rf_www_auth[0..1024])
+                if wa_n > 0 {
+                    let ntn = rf_exchange_bearer_token(g_rf_www_auth[0..wa_n], tok_buf)
+                    if ntn > 0 { *tok_len = ntn; continue }
+                }
+                return -1
+            }
+            if mst < 200 || mst >= 300 || got == 0 { return -1 }
+            return got as i64
+        } else {
+            var up = c_copy(g_rf_url[0..512], scheme)
+            up = up + c_copy(g_rf_url[up..512], reg)
+            up = up + c_copy(g_rf_url[up..512], b"/v2/")
+            up = up + c_copy(g_rf_url[up..512], repo)
+            up = up + c_copy(g_rf_url[up..512], b"/manifests/")
+            up = up + c_copy(g_rf_url[up..512], ref_s)
+            var hst = 0u16
+            var wa_n = 0usize
+            let mn = rf_fetch_https_ex(g_rf_url[0..up], g_rf_auth_hdr[0..hn], g_rf_manifest[0..g_rf_manifest.len], &mut hst, g_rf_www_auth[0..1024], &mut wa_n)
+            if hst == 401u16 && tries == 1 {
+                if wa_n > 0 {
+                    let ntn = rf_exchange_bearer_token(g_rf_www_auth[0..wa_n], tok_buf)
+                    if ntn > 0 { *tok_len = ntn; continue }
+                }
+                let env_tok = os.env("K8D_REGISTRY_TOKEN") ?? ""
+                if env_tok.len > 0 && *tok_len == 0 {
+                    *tok_len = c_copy(tok_buf, env_tok.as_bytes())
+                    continue
+                }
+                return -1
+            }
+            return mn
+        }
+    }
+    return -1
+}
+
+func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro {
     // Parse scheme://host[:port]/repo:tag
     var is_http = false
     var scheme = b"https://"
@@ -407,27 +786,21 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
         tag = repo_tag[(colon as usize) + 1..repo_tag.len]
     }
 
-    var mn = 0i64
-    if is_http {
-        var addr_b: [128]u8
-        let addr_n = rf_normalize_http_addr(reg, addr_b[0..128])
-        var mp = c_copy(g_rf_url[0..512], b"/v2/")
-        mp = mp + c_copy(g_rf_url[mp..512], repo)
-        mp = mp + c_copy(g_rf_url[mp..512], b"/manifests/")
-        mp = mp + c_copy(g_rf_url[mp..512], tag)
-        var mst = 0i32
-        let hdrs = b"Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
-        let got = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", g_rf_url[0..mp], b"", b"", hdrs, b"", g_rf_manifest[0..g_rf_manifest.len], &mut mst)
-        if mst < 200 || mst >= 300 || got == 0 { return false }
-        mn = got as i64
-    } else {
-        var up = c_copy(g_rf_url[0..512], scheme)
-        up = up + c_copy(g_rf_url[up..512], reg)
-        up = up + c_copy(g_rf_url[up..512], b"/v2/")
-        up = up + c_copy(g_rf_url[up..512], repo)
-        up = up + c_copy(g_rf_url[up..512], b"/manifests/")
-        up = up + c_copy(g_rf_url[up..512], tag)
-        mn = rf_fetch_https_to_buf(g_rf_url[0..up], g_rf_manifest[0..g_rf_manifest.len])
+    var tok_len = 0usize
+    let env_tok = os.env("K8D_REGISTRY_TOKEN") ?? ""
+    if env_tok.len > 0 {
+        tok_len = c_copy(g_rf_tok[0..1024], env_tok.as_bytes())
+    }
+
+    var mn = rf_fetch_oci_manifest(is_http, scheme, reg, repo, tag, g_rf_tok[0..1024], &mut tok_len)
+    if mn <= 0 { return false }
+
+    // Resolve multi-arch OCI Image Index / Docker manifest list if present.
+    var target_arch = b"amd64"
+    if os.arm64() { target_arch = b"arm64" }
+    let cd_n = SelectOCIIndexDigest(g_rf_manifest[0..mn as usize], target_arch, g_rf_child_dig[0..128])
+    if cd_n > 0 {
+        mn = rf_fetch_oci_manifest(is_http, scheme, reg, repo, g_rf_child_dig[0..cd_n], g_rf_tok[0..1024], &mut tok_len)
         if mn <= 0 { return false }
     }
 
@@ -455,27 +828,49 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
             let lpath = str.from_bytes(g_rf_p3[0..lp])
 
             var dl_ok = false
-            if is_http {
-                var addr_b: [128]u8
-                let addr_n = rf_normalize_http_addr(reg, addr_b[0..128])
-                var bp = c_copy(g_rf_url[0..512], b"/v2/")
-                bp = bp + c_copy(g_rf_url[bp..512], repo)
-                bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
-                bp = bp + c_copy(g_rf_url[bp..512], ldig)
-                var bst = 0i32
-                let bn = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", g_rf_url[0..bp], b"", b"", b"", b"", g_rf_blob[0..g_rf_blob.len], &mut bst)
-                if bst >= 200 && bst < 300 && bn > 0 {
-                    let wr = fs.write_file(lpath, g_rf_blob[0..bn]) ?? 0usize
-                    dl_ok = wr == bn
+            var b_tries = 0usize
+            while b_tries < 2 && !dl_ok {
+                b_tries = b_tries + 1
+                let bhn = rf_build_headers(b"", g_rf_tok[0..tok_len], g_rf_auth_hdr[0..1024])
+                if is_http {
+                    var addr_b: [128]u8
+                    let addr_n = rf_normalize_http_addr(reg, addr_b[0..128])
+                    var bp = c_copy(g_rf_url[0..512], b"/v2/")
+                    bp = bp + c_copy(g_rf_url[bp..512], repo)
+                    bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
+                    bp = bp + c_copy(g_rf_url[bp..512], ldig)
+                    var bst = 0i32
+                    let bn = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", g_rf_url[0..bp], b"", b"", g_rf_auth_hdr[0..bhn], b"", g_rf_blob[0..g_rf_blob.len], &mut bst)
+                    if bst == 401 && b_tries == 1 {
+                        let wa_n = HttpLastHeader(b"WWW-Authenticate", g_rf_www_auth[0..1024])
+                        if wa_n > 0 {
+                            let ntn = rf_exchange_bearer_token(g_rf_www_auth[0..wa_n], g_rf_tok[0..1024])
+                            if ntn > 0 { tok_len = ntn; continue }
+                        }
+                        break
+                    }
+                    if bst >= 200 && bst < 300 && bn > 0 {
+                        let wr = fs.write_file(lpath, g_rf_blob[0..bn]) ?? 0usize
+                        dl_ok = wr == bn
+                    }
+                } else {
+                    var bp = c_copy(g_rf_url[0..512], scheme)
+                    bp = bp + c_copy(g_rf_url[bp..512], reg)
+                    bp = bp + c_copy(g_rf_url[bp..512], b"/v2/")
+                    bp = bp + c_copy(g_rf_url[bp..512], repo)
+                    bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
+                    bp = bp + c_copy(g_rf_url[bp..512], ldig)
+                    var bst = 0u16
+                    var wa_n = 0usize
+                    dl_ok = rf_fetch_https_to_file_auth(g_rf_url[0..bp], g_rf_auth_hdr[0..bhn], lpath, &mut bst, g_rf_www_auth[0..1024], &mut wa_n)
+                    if !dl_ok && bst == 401u16 && b_tries == 1 {
+                        if wa_n > 0 {
+                            let ntn = rf_exchange_bearer_token(g_rf_www_auth[0..wa_n], g_rf_tok[0..1024])
+                            if ntn > 0 { tok_len = ntn; continue }
+                        }
+                        break
+                    }
                 }
-            } else {
-                var bp = c_copy(g_rf_url[0..512], scheme)
-                bp = bp + c_copy(g_rf_url[bp..512], reg)
-                bp = bp + c_copy(g_rf_url[bp..512], b"/v2/")
-                bp = bp + c_copy(g_rf_url[bp..512], repo)
-                bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
-                bp = bp + c_copy(g_rf_url[bp..512], ldig)
-                dl_ok = rf_fetch_https_to_file(g_rf_url[0..bp], lpath)
             }
             if !dl_ok {
                 fs.unlink(lpath)
@@ -493,7 +888,7 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
     return true
 }
 
-func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro {
+func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro {
     if image.len == 0 || c_eq(image, b"local") || c_eq(image, b"host") {
         return 0
     }

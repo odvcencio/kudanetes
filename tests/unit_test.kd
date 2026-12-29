@@ -115,7 +115,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.4.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.5.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -141,6 +141,71 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var doc_buf: [2048]u8
     let doc_n = cluster.ProbeDoctorJSON(doc_buf[0..2048])
     if !cluster.BytesHasSub(doc_buf[0..doc_n], b"\"landlock_abi\"") { return 816 }
+
+    // v0.5.0: ParseLLMUsageMicros (OpenAI JSON, Anthropic SSE, Gemini JSON, budget rounding).
+    let oai_json = b"{\"id\":\"chatcmpl-1\",\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}"
+    if cluster.ParseLLMUsageMicros(oai_json, 0i64, 0i64) != 2500i64 { return 901 }
+    if cluster.ParseLLMUsageMicros(oai_json, 2000000i64, 4000000i64) != 4000i64 { return 902 }
+    // Anthropic streaming SSE: max across chunks should win (input=200, output=150 -> 200 + 450 = 650).
+    let ant_sse = b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":10}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":150}}\n\n"
+    if cluster.ParseLLMUsageMicros(ant_sse, 0i64, 0i64) != 650i64 { return 903 }
+    // Gemini JSON (300*1 + 100*3 = 600).
+    let gem_json = b"{\"usageMetadata\":{\"promptTokenCount\":300,\"candidatesTokenCount\":100}}"
+    if cluster.ParseLLMUsageMicros(gem_json, 0i64, 0i64) != 600i64 { return 904 }
+    // Ceiling rounding (1 in_tok @ $1/M -> 1 micro).
+    if cluster.ParseLLMUsageMicros(b"{\"prompt_tokens\":1}", 0i64, 0i64) != 1i64 { return 905 }
+    if cluster.ParseLLMUsageMicros(b"{\"ok\":true}", 0i64, 0i64) != 0i64 { return 906 }
+
+    // v0.5.0: MintScopedToken / VerifyScopedToken (valid, tampered, expired, non-expiring).
+    var stok: [256]u8
+    let stn = cluster.MintScopedToken(b"master-k8d", b"worker", b"node-1", 2000i64, stok[0..256])
+    if stn == 0 || !cluster.BytesHasSub(stok[0..stn], b"k8d_v1.worker.node-1.2000.") { return 910 }
+    var vrole: [32]u8
+    var vrlen = 0usize
+    if !cluster.VerifyScopedToken(b"master-k8d", stok[0..stn], 1500i64, vrole[0..32], &mut vrlen) { return 911 }
+    if str.from_bytes(vrole[0..vrlen]) != "worker" { return 912 }
+    // Expired
+    if cluster.VerifyScopedToken(b"master-k8d", stok[0..stn], 2001i64, vrole[0..32], &mut vrlen) { return 913 }
+    // Wrong master key
+    if cluster.VerifyScopedToken(b"other-key", stok[0..stn], 1500i64, vrole[0..32], &mut vrlen) { return 914 }
+    // Tampered signature byte
+    var bad_tok: [256]u8
+    for bi in 0usize..stn { bad_tok[bi] = stok[bi] }
+    if bad_tok[stn - 1] == 97u8 { bad_tok[stn - 1] = 98u8 } else { bad_tok[stn - 1] = 97u8 }
+    if cluster.VerifyScopedToken(b"master-k8d", bad_tok[0..stn], 1500i64, vrole[0..32], &mut vrlen) { return 915 }
+    // Non-expiring (exp=0)
+    let stn0 = cluster.MintScopedToken(b"master-k8d", b"worker", b"node-2", 0i64, stok[0..256])
+    if !cluster.VerifyScopedToken(b"master-k8d", stok[0..stn0], 9999999999i64, vrole[0..32], &mut vrlen) { return 916 }
+
+    // v0.5.0: JobSpec parsing of scatter_from / loop_max / until_contains.
+    let jv5 = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"v5j\",\"async\":true,\"steps\":[{\"id\":\"gen\",\"command\":\"echo a\"},{\"id\":\"fan\",\"scatter_from\":\"gen\",\"argv\":[\"echo\",\"{{item}}\"]},{\"id\":\"lp\",\"command\":\"echo x\",\"loop_max\":99,\"until_contains\":\"READY\"}]}"
+    if !cluster.ParseJobSpecJSON(jv5, &mut cluster.g_job) { return 920 }
+    if str.from_bytes(cluster.g_job.Steps[1].ScatterFrom[0..cluster.g_job.Steps[1].ScatterFromLen]) != "gen" { return 921 }
+    if cluster.g_job.Steps[2].LoopMax != 32 { return 922 }
+    if str.from_bytes(cluster.g_job.Steps[2].UntilContains[0..cluster.g_job.Steps[2].UntilContainsLen]) != "READY" { return 923 }
+
+    // v0.5.0: Base64Encode, ParseWWWAuthBearer, and multi-arch SelectOCIIndexDigest.
+    var b64_b: [64]u8
+    let b64_n = cluster.Base64Encode(b"user:pass", b64_b[0..64])
+    if str.from_bytes(b64_b[0..b64_n]) != "dXNlcjpwYXNz" { return 930 }
+    var rlm: [256]u8
+    var rlm_n = 0usize
+    var svc: [128]u8
+    var svc_n = 0usize
+    var scp: [128]u8
+    var scp_n = 0usize
+    if !cluster.ParseWWWAuthBearer(b"Bearer realm=\"http://127.0.0.1:9999/token\",service=\"reg\",scope=\"repository:repo/app:pull\"", rlm[0..256], &mut rlm_n, svc[0..128], &mut svc_n, scp[0..128], &mut scp_n) { return 931 }
+    if str.from_bytes(rlm[0..rlm_n]) != "http://127.0.0.1:9999/token" || str.from_bytes(svc[0..svc_n]) != "reg" || str.from_bytes(scp[0..scp_n]) != "repository:repo/app:pull" { return 932 }
+    let idx_json = b"{\"schemaVersion\":2,\"manifests\":[{\"digest\":\"sha256:aaaa\",\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"}},{\"digest\":\"sha256:bbbb\",\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}"
+    var cd: [128]u8
+    let cdn_amd = cluster.SelectOCIIndexDigest(idx_json, b"amd64", cd[0..128])
+    if str.from_bytes(cd[0..cdn_amd]) != "sha256:aaaa" { return 933 }
+    let cdn_arm = cluster.SelectOCIIndexDigest(idx_json, b"arm64", cd[0..128])
+    if str.from_bytes(cd[0..cdn_arm]) != "sha256:bbbb" { return 934 }
+    if cluster.SelectOCIIndexDigest(b"{\"layers\":[]}", b"amd64", cd[0..128]) != 0 { return 935 }
+
+    // v0.5.0: native cell skeleton probe callable.
+    if cluster.CellProbeLandlockABI() < 0 { return 940 }
     return 0
 }
 

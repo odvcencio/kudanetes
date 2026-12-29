@@ -8,7 +8,7 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.4.0"
+const K8D_VERSION: str = "0.5.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -39,6 +39,65 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdo
         eprintln("usage: kudanetes egress-call <METHOD> <URL> [COST_MICROS] [BODY]")
         return 2
     }
+    var w = json.JsonInit(g_req_buf.len)
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"method")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], method.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"url")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], url.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"cost_micros")
+    json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], cost_micros)
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"body")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], body.as_bytes())
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    if w.overflow {
+        eprintln("{\"error\":\"egress request too large\"}")
+        return 1
+    }
+
+    // Fast path: AF_UNIX egress proxy socket when KUDANETES_EGRESS_SOCK is reachable.
+    let egress_sock = os.env("KUDANETES_EGRESS_SOCK") ?? ""
+    if egress_sock.len > 0 && egress_sock.len < 104 {
+        var uaddr: [128]u8
+        var up = 0usize
+        let pfx = b"unix:"
+        for k in 0usize..pfx.len { uaddr[up] = pfx[k]; up = up + 1 }
+        let sb = egress_sock.as_bytes()
+        for k in 0usize..sb.len { uaddr[up] = sb[k]; up = up + 1 }
+        let fd_r = net.dial_timeout(str.from_bytes(uaddr[0..up]), 200u32)
+        if fd_r.err == 0 && fd_r.val >= 0 {
+            let sfd = fd_r.val
+            if w.pos < g_req_buf.len {
+                g_req_buf[w.pos] = 10u8
+                let _ = net.write_timeout(sfd, g_req_buf[0..w.pos + 1], 5000u32)
+            }
+            var total = 0usize
+            while total < g_out.len {
+                let rr = net.read_timeout(sfd, g_out[total..g_out.len], 10000u32)
+                if rr.err != 0 || rr.val == 0 { break }
+                total = total + rr.val
+            }
+            net.close(sfd)
+            if total > 0 {
+                // First line is HTTP status code; remaining bytes are body.
+                var nl = -1i64
+                for k in 0usize..total {
+                    if g_out[k] == 10u8 { nl = k as i64; break }
+                }
+                if nl >= 0 {
+                    let st = text.ParseInt(g_out[0..nl as usize]) ?? 500i64
+                    let bstart = (nl as usize) + 1
+                    if bstart < total {
+                        print("{}", str.from_bytes(g_out[bstart..total]))
+                    }
+                    if st >= 200 && st < 300 { return 0 }
+                    if st == 403 { return 43 }
+                    if st == 402 { return 42 }
+                    return 1
+                }
+            }
+        }
+    }
     var edir = os.env("KUDANETES_EGRESS_DIR") ?? ""
     if edir.len == 0 { edir = "/run/k8d/egress" }
 
@@ -56,22 +115,6 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdo
     fs.unlink(f_body)
     fs.unlink(f_st)
     fs.unlink(f_done)
-
-    var w = json.JsonInit(g_req_buf.len)
-    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
-    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"method")
-    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], method.as_bytes())
-    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"url")
-    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], url.as_bytes())
-    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"cost_micros")
-    json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], cost_micros)
-    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"body")
-    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], body.as_bytes())
-    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
-    if w.overflow {
-        eprintln("{\"error\":\"egress request too large\"}")
-        return 1
-    }
     let wrote = fs.write_file(f_tmp, g_req_buf[0..w.pos]) ?? 0usize
     if wrote != w.pos {
         eprintln("{\"error\":\"failed to write egress request\"}")
@@ -255,7 +298,7 @@ func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> 
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <version|doctor|self-check|status|metrics|server|agent|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -309,6 +352,9 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var async_mode = false
     var run_id_arg = ""
     var ct_arg = ""
+    var role_arg = "worker"
+    var subject_arg = "worker"
+    var ttl_sec_arg = 3600i64
     var pos_args: [32]str
     var pos_cnt = 0usize
     var flags = true
@@ -316,6 +362,27 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var i = 2usize
     while i < argc {
         let arg = os.argv(i)
+        if flags && arg == "--role" {
+            i = i + 1
+            if i >= argc { return 2 }
+            role_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--subject" {
+            i = i + 1
+            if i >= argc { return 2 }
+            subject_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--ttl-sec" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ttl_sec_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 3600i64
+            i = i + 1
+            continue
+        }
         if flags && arg == "--" { flags = false }
         else if flags && arg == "--dir" {
             i = i + 1
@@ -459,6 +526,39 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         let env_node = os.env("NODE_NAME") ?? ""
         if env_node.len > 0 { node_id = env_node }
         else if env_pod.len > 0 { node_id = env_pod }
+    }
+
+    if sub == "token-mint" {
+        if token.len == 0 {
+            eprintln("kudanetes token-mint: master token required (--token or KUDANETES_TOKEN/K8D_CLUSTER_TOKEN)")
+            return 2
+        }
+        let now_unix = ((clock.wall_ns() / 1000000u64) as i64) / 1000i64
+        var exp_unix = 0i64
+        if ttl_sec_arg > 0 { exp_unix = now_unix + ttl_sec_arg }
+        var tok_buf: [384]u8
+        let tn = cluster.MintScopedToken(token.as_bytes(), role_arg.as_bytes(), subject_arg.as_bytes(), exp_unix, tok_buf[0..384])
+        if tn == 0 {
+            eprintln("kudanetes token-mint: failed to mint scoped token")
+            return 1
+        }
+        if format == "json" {
+            var w = json.JsonInit(1024)
+            json.ObjBegin(&mut w, g_out[0..1024])
+            json.Key(&mut w, g_out[0..1024], b"token")
+            json.StrVal(&mut w, g_out[0..1024], tok_buf[0..tn])
+            json.Key(&mut w, g_out[0..1024], b"role")
+            json.StrVal(&mut w, g_out[0..1024], role_arg.as_bytes())
+            json.Key(&mut w, g_out[0..1024], b"subject")
+            json.StrVal(&mut w, g_out[0..1024], subject_arg.as_bytes())
+            json.Key(&mut w, g_out[0..1024], b"expires_unix")
+            json.I64Val(&mut w, g_out[0..1024], exp_unix)
+            json.ObjEnd(&mut w, g_out[0..1024])
+            println("{}", str.from_bytes(g_out[0..w.pos]))
+        } else {
+            println("{}", str.from_bytes(tok_buf[0..tn]))
+        }
+        return 0
     }
 
     var cdbuf: [512]u8

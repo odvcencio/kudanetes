@@ -192,6 +192,62 @@ func BuildGatewaySecretHeaders(secrets_csv: []u8, mut hdr_out: []mut u8) -> usiz
     return pos
 }
 
+func eg_scan_max_json_int(buf: []u8, key: []u8) -> i64 {
+    if key.len == 0 || buf.len < key.len + 4 { return 0i64 }
+    var best = 0i64
+    var i = 0usize
+    while i + key.len + 2 < buf.len {
+        if buf[i] == 34u8 && i + 1 + key.len < buf.len && buf[i + 1 + key.len] == 34u8 {
+            if c_eq(buf[i + 1..i + 1 + key.len], key) {
+                var p = i + 2 + key.len
+                while p < buf.len && (buf[p] == 32u8 || buf[p] == 9u8 || buf[p] == 13u8 || buf[p] == 10u8) { p = p + 1 }
+                if p < buf.len && buf[p] == 58u8 {
+                    p = p + 1
+                    while p < buf.len && (buf[p] == 32u8 || buf[p] == 9u8 || buf[p] == 13u8 || buf[p] == 10u8) { p = p + 1 }
+                    let vs = p
+                    var val = 0i64
+                    while p < buf.len && buf[p] >= 48u8 && buf[p] <= 57u8 {
+                        let d = (buf[p] - 48u8) as i64
+                        if val < 900000000000i64 { val = val * 10i64 + d }
+                        p = p + 1
+                    }
+                    if p > vs && val > best {
+                        best = val
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// ParseLLMUsageMicros extracts exact token counts from JSON or SSE `data:` streams
+// across OpenAI (prompt_tokens/completion_tokens), Anthropic (input_tokens/output_tokens),
+// and Gemini (promptTokenCount/candidatesTokenCount), using the maximum/latest value seen.
+// Defaults to $1.00 / 1M input tokens and $3.00 / 1M output tokens when rates <= 0.
+func ParseLLMUsageMicros(resp_body: []u8, in_per_mtok: i64, out_per_mtok: i64) -> i64 {
+    var in_rate = in_per_mtok
+    if in_rate <= 0 { in_rate = 1000000i64 }
+    var out_rate = out_per_mtok
+    if out_rate <= 0 { out_rate = 3000000i64 }
+
+    var in_tok = eg_scan_max_json_int(resp_body, b"prompt_tokens")
+    let ant_in = eg_scan_max_json_int(resp_body, b"input_tokens")
+    if ant_in > in_tok { in_tok = ant_in }
+    let gem_in = eg_scan_max_json_int(resp_body, b"promptTokenCount")
+    if gem_in > in_tok { in_tok = gem_in }
+
+    var out_tok = eg_scan_max_json_int(resp_body, b"completion_tokens")
+    let ant_out = eg_scan_max_json_int(resp_body, b"output_tokens")
+    if ant_out > out_tok { out_tok = ant_out }
+    let gem_out = eg_scan_max_json_int(resp_body, b"candidatesTokenCount")
+    if gem_out > out_tok { out_tok = gem_out }
+
+    if in_tok == 0 && out_tok == 0 { return 0i64 }
+    return (in_tok * in_rate + out_tok * out_rate + 999999i64) / 1000000i64
+}
+
 func EgressForwardHTTPEx(
     t: &mut Tables,
     gw_name: []u8,
@@ -278,6 +334,20 @@ func EgressForwardHTTPEx(
             *http_status_out = 502
             return c_copy(resp_out, b"{\"error\":\"upstream egress dial failed\"}")
         }
+        if cost_micros == 0 {
+            let metered = ParseLLMUsageMicros(g_egress_resp[0..rn], 0i64, 0i64)
+            if metered > 0 {
+                if budget > 0 && spent + metered > budget {
+                    RecordWatchEvent(t, b"BUDGET_EXCEEDED", b"Gateway", gw_name, host)
+                    *http_status_out = 402
+                    return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
+                }
+                let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, spent + metered)
+                RecordWatchEvent(t, b"EGRESS_METERED", b"Gateway", gw_name, host)
+                *http_status_out = fwd_st
+                return c_copy(resp_out, g_egress_resp[0..rn])
+            }
+        }
         RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
         *http_status_out = fwd_st
         return c_copy(resp_out, g_egress_resp[0..rn])
@@ -303,6 +373,20 @@ func EgressForwardHTTPEx(
         if !read_ok {
             *http_status_out = 502
             return c_copy(resp_out, b"{\"error\":\"upstream https read failed\"}")
+        }
+        if cost_micros == 0 {
+            let metered = ParseLLMUsageMicros(g_egress_resp[0..total], 0i64, 0i64)
+            if metered > 0 {
+                if budget > 0 && spent + metered > budget {
+                    RecordWatchEvent(t, b"BUDGET_EXCEEDED", b"Gateway", gw_name, host)
+                    *http_status_out = 402
+                    return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
+                }
+                let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, spent + metered)
+                RecordWatchEvent(t, b"EGRESS_METERED", b"Gateway", gw_name, host)
+                *http_status_out = status_code
+                return c_copy(resp_out, g_egress_resp[0..total])
+            }
         }
         RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
         *http_status_out = status_code
@@ -360,6 +444,7 @@ func PrepareActorEgressSpool(cluster_dir: str, actor_id: []u8, mut dir_out: []mu
 }
 
 // ServiceActorEgressSpool services one pending request from an actor's /run/k8d/egress spool.
+// TODO(v0.5-phase2): AF_UNIX net.listen/net.dial — serve <edir>/egress.sock directly instead of req.json spool polling.
 func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro {
     let edir = actor_egress_dir(cluster_dir, actor_id, g_egress_p1[0..512])
     let req_path = c_join(edir, "req.json", g_egress_p2[0..512])
