@@ -48,6 +48,9 @@ struct JobSpec {
     BudgetMicros: i64,
     HasRace: bool,
     Async: bool,
+    Secrets: [8][128]u8,
+    SecretLens: [8]usize,
+    SecretCount: usize,
     StepCount: usize,
     Steps: [64]JobStep,
     EdgeCount: usize,
@@ -90,6 +93,7 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     job.AllowlistLen = 0
     job.BudgetMicros = 0
     job.HasRace = false
+    job.SecretCount = 0
     job.StepCount = 0
     job.EdgeCount = 0
 
@@ -115,6 +119,25 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
 
     job.BudgetMicros = j_i64(raw, b"budget_micros", 0i64)
     job.Async = c_eq(j_str(raw, b"async"), b"true")
+    let secf = json.Field(raw, b"secrets")
+    if secf.err == 0 && secf.val.start < raw.len && raw[secf.val.start] == 91u8 {
+        var sp = json.SkipWs(raw, secf.val.start + 1)
+        while sp < secf.val.end && raw[sp] != 93u8 && job.SecretCount < 8 {
+            if raw[sp] == 44u8 {
+                sp = json.SkipWs(raw, sp + 1)
+                continue
+            }
+            let sv = json.ReadValue(raw, sp)
+            if sv.err != 0 { break }
+            let sitem = strip_quotes(raw[sv.val.start..sv.val.end])
+            if sitem.len > 0 {
+                let idx = job.SecretCount
+                job.SecretLens[idx] = json_unescape_copy(sitem, job.Secrets[idx][0..128])
+                job.SecretCount = idx + 1
+            }
+            sp = json.SkipWs(raw, sv.val.end)
+        }
+    }
     let mode = j_str(raw, b"mode")
     let default_race = c_eq(mode, b"race")
 

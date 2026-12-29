@@ -151,12 +151,19 @@ func StartLocalAsync(
     }
 
     // Non-OCI local/namespace/cell native async launch (zero /bin/sh, zero /usr/bin/env).
-    var scrub_env: [2]str
+    var scrub_env: [24]str
+    var sec_ec = 0usize
     var home_b: [544]u8
     var hp = c_copy(home_b[0..544], b"HOME=")
     hp = hp + c_copy(home_b[hp..544], ws.as_bytes())
-    scrub_env[0] = "PATH=/usr/local/bin:/usr/bin:/bin"
-    scrub_env[1] = str.from_bytes(home_b[0..hp])
+    scrub_env[sec_ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; sec_ec = sec_ec + 1
+    scrub_env[sec_ec] = str.from_bytes(home_b[0..hp]); sec_ec = sec_ec + 1
+    for ei in 0usize..extra_env.len {
+        if sec_ec < 24 {
+            scrub_env[sec_ec] = extra_env[ei]
+            sec_ec = sec_ec + 1
+        }
+    }
 
     // Resolve bare argv[0] via fixed PATH dirs since execve does not search PATH.
     var bin_b: [512]u8
@@ -205,7 +212,7 @@ func StartLocalAsync(
             ac = ac + 1
         }
     }
-    let pr = proc.start(exec_bin, cargs[0..ac], scrub_env[0..2], ws, "", eff_out, eff_out)
+    let pr = proc.start(exec_bin, cargs[0..ac], scrub_env[0..sec_ec], ws, "", eff_out, eff_out)
     if pr.err != 0 || pr.val <= 0 {
         return false
     }
@@ -469,11 +476,13 @@ func terminate_branch_actor(cluster_dir: str, t: &mut Tables, actor_id: []u8, no
 // ExecuteClusterRace forks all steps marked InRace onto Ready nodes
 // round-robin (local + remote kudlet agents), executes them simultaneously,
 // and immediately kills every losing branch the instant a winner exits 0.
-func ExecuteClusterRace(
+func ExecuteClusterRaceWithSecrets(
     cluster_dir: str,
     t: &mut Tables,
     base_actor_id: []u8,
     job: &JobSpec,
+    sec_envs: []str,
+    sec_vals: []str,
     now_ms: i64,
     mut winner_step_idx: &mut i32,
     mut out_buf: []mut u8,
@@ -537,7 +546,7 @@ func ExecuteClusterRace(
         if is_rem[b] {
             ok = StartRemoteAsync(cluster_dir, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..cp], eff_iso, b"", true, ckpt[0..64], args[0..ac])
         } else {
-            ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], empty_env[0..0])
+            ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], sec_envs)
         }
         if !ok { done[b] = true }
     }
@@ -567,6 +576,9 @@ func ExecuteClusterRace(
             }
             if b_done {
                 done[b] = true
+                if sec_vals.len > 0 && b_len > 0 {
+                    b_len = ScrubSecretsInPlace(g_par_branch_out[b][0..16384], b_len, sec_vals)
+                }
                 g_par_branch_lens[b] = b_len
                 if b_rc == 0 && winner < 0 {
                     winner = b as i32
@@ -620,13 +632,30 @@ func ExecuteClusterRace(
     return 1
 }
 
-// ExecuteClusterWave runs >=2 independent ready DAG nodes simultaneously across
-// forked sandboxes distributed round-robin over all Ready cluster nodes.
-func ExecuteClusterWave(
+func ExecuteClusterRace(
     cluster_dir: str,
     t: &mut Tables,
     base_actor_id: []u8,
     job: &JobSpec,
+    now_ms: i64,
+    mut winner_step_idx: &mut i32,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+    mut total_cost: &mut i64,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    var empty_s: [1]str
+    return ExecuteClusterRaceWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], now_ms, winner_step_idx, out_buf, out_len, total_cost)
+}
+
+// ExecuteClusterWave runs >=2 independent ready DAG nodes simultaneously across
+// forked sandboxes distributed round-robin over all Ready cluster nodes.
+func ExecuteClusterWaveWithSecrets(
+    cluster_dir: str,
+    t: &mut Tables,
+    base_actor_id: []u8,
+    job: &JobSpec,
+    sec_envs: []str,
+    sec_vals: []str,
     ready_idxs: []usize,
     now_ms: i64,
     mut out_lens: []mut usize,
@@ -677,7 +706,7 @@ func ExecuteClusterWave(
         if is_rem[b] {
             ok = StartRemoteAsync(cluster_dir, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..cp], eff_iso, b"", true, ckpt[0..64], args[0..ac])
         } else {
-            ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], empty_env[0..0])
+            ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], sec_envs)
         }
         if !ok { done[b] = true }
     }
@@ -703,6 +732,9 @@ func ExecuteClusterWave(
             if !polled { done[b] = true; continue }
             if b_done {
                 done[b] = true
+                if sec_vals.len > 0 && b_len > 0 {
+                    b_len = ScrubSecretsInPlace(g_par_branch_out[b][0..16384], b_len, sec_vals)
+                }
                 rcs[b] = b_rc
                 g_par_branch_lens[b] = b_len
                 if b < out_lens.len { out_lens[b] = b_len }
@@ -758,4 +790,18 @@ func ExecuteClusterWave(
     }
     if failed { return 1 }
     return 0
+}
+
+func ExecuteClusterWave(
+    cluster_dir: str,
+    t: &mut Tables,
+    base_actor_id: []u8,
+    job: &JobSpec,
+    ready_idxs: []usize,
+    now_ms: i64,
+    mut out_lens: []mut usize,
+    mut total_cost: &mut i64,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    var empty_s: [1]str
+    return ExecuteClusterWaveWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], ready_idxs, now_ms, out_lens, total_cost)
 }

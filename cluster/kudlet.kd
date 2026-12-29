@@ -474,13 +474,15 @@ func HostAllowedByGateway(allowlist_csv: []u8, host: []u8) -> bool {
     return false
 }
 
-func ExecInActor(
+func ExecInActorWithSecrets(
     cluster_dir: str,
     t: &mut Tables,
     actor_id: []u8,
     argv: []str,
     cost_micros: i64,
     egress_host: []u8,
+    sec_envs: []str,
+    sec_vals: []str,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
 ) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
@@ -579,7 +581,7 @@ func ExecInActor(
     if node_addr_n > 0 && is_remote_node_addr(node_addr_b[0..node_addr_n]) {
         var ckpt_b: [64]u8
         let ckpt_n = deltadb_get(t.Actors, arow, 5, ckpt_b[0..64])
-        return exec_remote_agent(
+        let rrc = exec_remote_agent(
             cluster_dir,
             t,
             str.from_bytes(node_addr_b[0..node_addr_n]),
@@ -589,21 +591,26 @@ func ExecInActor(
             airgap,
             ckpt_b[0..ckpt_n],
             argv,
+            sec_envs,
             out_buf,
             out_len,
         )
+        if sec_vals.len > 0 && *out_len > 0 {
+            *out_len = ScrubSecretsInPlace(out_buf, *out_len, sec_vals)
+        }
+        return rrc
     }
 
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
 
-    // Collect granted plain ENV_VAR secret assignments + actor ID + restricted gateway hint.
+    // Collect granted plain ENV_VAR secret assignments + job-scoped secrets + actor ID + restricted gateway hint.
     // Header:ENV_VAR bindings are strictly withheld from sandbox env and injected out-of-band by Gateway.
-    var extra_env: [24]str
+    var extra_env: [32]str
     var ec = 0usize
     var ap = c_copy(g_actor_env_buf[0..192], b"EUSOCIA_ACTOR_ID=")
     ap = ap + c_copy(g_actor_env_buf[ap..192], actor_id)
     extra_env[ec] = str.from_bytes(g_actor_env_buf[0..ap]); ec = ec + 1
-    if gw_restricted && gw_len > 0 && ec < 24 {
+    if gw_restricted && gw_len > 0 && ec < 32 {
         var gp = c_copy(g_gw_env_buf[0..192], b"KUDANETES_GATEWAY=")
         gp = gp + c_copy(g_gw_env_buf[gp..192], gw_name[0..gw_len])
         extra_env[ec] = str.from_bytes(g_gw_env_buf[0..gp]); ec = ec + 1
@@ -611,7 +618,7 @@ func ExecInActor(
 
     var s_idx = 0usize
     var sc = 0usize
-    while sc < secrets_len && s_idx < 16 && ec < 20 {
+    while sc < secrets_len && s_idx < 16 && ec < 24 {
         while sc < secrets_len && (secrets_csv[sc] == 32u8 || secrets_csv[sc] == 44u8) { sc = sc + 1 }
         var se = sc
         while se < secrets_len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
@@ -632,8 +639,17 @@ func ExecInActor(
         }
         sc = se + 1
     }
+    for jsi in 0usize..sec_envs.len {
+        if ec < 32 {
+            extra_env[ec] = sec_envs[jsi]
+            ec = ec + 1
+        }
+    }
 
+    var eff_rc = 0i32
+    var ran_special = false
     if eff_iso == "gvisor" {
+        ran_special = true
         var rf_buf: [512]u8
         let rf_n = ResolveTemplateRootfs(cluster_dir, img_name[0..img_len], rf_buf[0..512])
         if find_runsc_bin().len == 0 {
@@ -644,71 +660,103 @@ func ExecInActor(
             var done = false
             var rc = 1i32
             var attempts = 0usize
+            var finished = false
             while attempts < 6000 {
                 let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
                 if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
-                    return rc
+                    eff_rc = rc
+                    finished = true
+                    break
                 }
                 WaitPollMs(10u32)
                 attempts = attempts + 1
             }
-            KillLocalAsync(cluster_dir, actor_id)
-            *out_len = c_copy(out_buf, b"gvisor exec timeout")
-            return 124
+            if !finished {
+                KillLocalAsync(cluster_dir, actor_id)
+                *out_len = c_copy(out_buf, b"gvisor exec timeout")
+                return 124
+            }
+        } else {
+            eff_rc = exec_via_runsc_gvisor(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
         }
-        return exec_via_runsc_gvisor(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
-    }
-    if eff_iso == "oci" {
+    } else if eff_iso == "oci" {
+        ran_special = true
         var rf_buf: [512]u8
         let rf_n = ResolveTemplateRootfs(cluster_dir, img_name[0..img_len], rf_buf[0..512])
         if fs.exists("/usr/bin/crun") && StartLocalAsync(cluster_dir, actor_id, eff_iso, img_name[0..img_len], airgap, argv, extra_env[0..ec]) {
             var done = false
             var rc = 1i32
             var attempts = 0usize
+            var finished = false
             while attempts < 6000 {
                 let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
                 if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
-                    return rc
+                    eff_rc = rc
+                    finished = true
+                    break
                 }
                 WaitPollMs(10u32)
                 attempts = attempts + 1
             }
-            KillLocalAsync(cluster_dir, actor_id)
-            *out_len = c_copy(out_buf, b"oci exec timeout")
-            return 124
+            if !finished {
+                KillLocalAsync(cluster_dir, actor_id)
+                *out_len = c_copy(out_buf, b"oci exec timeout")
+                return 124
+            }
+        } else {
+            eff_rc = exec_via_crun_oci(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
         }
-        return exec_via_crun_oci(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
-    }
-    if eff_iso == "cell" {
-        return ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
-    }
-    if eff_iso == "cells" {
-        return exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
-    }
-    if eff_iso == "namespace" {
-        return exec_via_namespace(ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    } else if eff_iso == "cell" {
+        ran_special = true
+        eff_rc = ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    } else if eff_iso == "cells" {
+        ran_special = true
+        eff_rc = exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    } else if eff_iso == "namespace" {
+        ran_special = true
+        eff_rc = exec_via_namespace(ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
     }
 
-    // Default "local": scrubbed /usr/bin/env -i -C workspace sandbox.
-    var wrap: [64]str
-    var wn = 0usize
-    wrap[wn] = "-i"; wn = wn + 1
-    wrap[wn] = "-C"; wn = wn + 1
-    wrap[wn] = ws; wn = wn + 1
-    wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
-    var hp = c_copy(g_home_env_buf[0..544], b"HOME=")
-    hp = hp + c_copy(g_home_env_buf[hp..544], ws.as_bytes())
-    wrap[wn] = str.from_bytes(g_home_env_buf[0..hp]); wn = wn + 1
-    for i in 0usize..ec {
-        if wn < 40 { wrap[wn] = extra_env[i]; wn = wn + 1 }
+    if !ran_special {
+        // Default "local": scrubbed /usr/bin/env -i -C workspace sandbox.
+        var wrap: [64]str
+        var wn = 0usize
+        wrap[wn] = "-i"; wn = wn + 1
+        wrap[wn] = "-C"; wn = wn + 1
+        wrap[wn] = ws; wn = wn + 1
+        wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
+        var hp = c_copy(g_home_env_buf[0..544], b"HOME=")
+        hp = hp + c_copy(g_home_env_buf[hp..544], ws.as_bytes())
+        wrap[wn] = str.from_bytes(g_home_env_buf[0..hp]); wn = wn + 1
+        for i in 0usize..ec {
+            if wn < 48 { wrap[wn] = extra_env[i]; wn = wn + 1 }
+        }
+        for i in 0usize..argv.len {
+            if wn < 64 { wrap[wn] = argv[i]; wn = wn + 1 }
+        }
+        var n = 0usize
+        eff_rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_exec_out[0..g_exec_out.len], &mut n, 60000) ?? -1i32
+        *out_len = c_copy(out_buf, g_exec_out[0..n])
     }
-    for i in 0usize..argv.len {
-        if wn < 64 { wrap[wn] = argv[i]; wn = wn + 1 }
+
+    if sec_vals.len > 0 && *out_len > 0 {
+        *out_len = ScrubSecretsInPlace(out_buf, *out_len, sec_vals)
     }
-    var n = 0usize
-    let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_exec_out[0..g_exec_out.len], &mut n, 60000) ?? -1i32
-    *out_len = c_copy(out_buf, g_exec_out[0..n])
-    return rc
+    return eff_rc
+}
+
+func ExecInActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    argv: []str,
+    cost_micros: i64,
+    egress_host: []u8,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    var empty_s: [1]str
+    return ExecInActorWithSecrets(cluster_dir, t, actor_id, argv, cost_micros, egress_host, empty_s[0..0], empty_s[0..0], out_buf, out_len)
 }
 
 var g_rem_req: [16384]u8
@@ -725,6 +773,7 @@ func exec_remote_agent(
     airgap: bool,
     ckpt: []u8,
     argv: []str,
+    env_extras: []str,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
 ) -> i32 uses /fs:ro, /net:rw, /clock:ro {
@@ -784,6 +833,14 @@ func exec_remote_agent(
         json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], argv[i].as_bytes())
     }
     json.ArrEnd(&mut w, g_rem_req[0..g_rem_req.len])
+    if env_extras.len > 0 {
+        json.Key(&mut w, g_rem_req[0..g_rem_req.len], b"env")
+        json.ArrBegin(&mut w, g_rem_req[0..g_rem_req.len])
+        for i in 0usize..env_extras.len {
+            json.StrVal(&mut w, g_rem_req[0..g_rem_req.len], env_extras[i].as_bytes())
+        }
+        json.ArrEnd(&mut w, g_rem_req[0..g_rem_req.len])
+    }
     json.ObjEnd(&mut w, g_rem_req[0..g_rem_req.len])
 
     var status = 0i32

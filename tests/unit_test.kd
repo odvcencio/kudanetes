@@ -116,7 +116,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.11.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.12.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -281,11 +281,11 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (18 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") { return 977 }
 
-    // v0.7.0/v0.11.0: 18-tool MCP schema + run_oneshot_job + version 0.11.0.
+    // v0.7.0/v0.12.0: 18-tool MCP schema + run_oneshot_job + version 0.12.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.11.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.12.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -428,6 +428,48 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var ablob: [128]u8
     let abn = cluster.GetArtifactBlobByDigest("/tmp/k8d_ut_art", adig[0..64], ablob[0..128])
     if abn < 0 || str.from_bytes(ablob[0..abn as usize]) != "hello-art-v11" { return 1039 }
+
+    // v0.12.0: 15th table `secrets` CRUD + metadata-never-exposes-value + ScrubSecretsInPlace.
+    if cluster.UpsertSecret(&mut t, b"UT_API_KEY", b"prod", b"super-secret-value-99", 4000i64) < 0 { return 1040 }
+    if cluster.UpsertSecret(&mut t, b"bad name!", b"prod", b"x", 4000i64) >= 0 { return 1041 }
+    var sec_val_out: [128]u8
+    let svn = cluster.GetSecretValue(&t, b"UT_API_KEY", sec_val_out[0..128])
+    if str.from_bytes(sec_val_out[0..svn]) != "super-secret-value-99" { return 1042 }
+    var sec_meta: [4096]u8
+    let smn = cluster.WriteSecretsMetadataJSON(&t, sec_meta[0..4096])
+    if smn == 0 || !cluster.BytesHasSub(sec_meta[0..smn], b"UT_API_KEY") || !cluster.BytesHasSub(sec_meta[0..smn], b"prod") || !cluster.BytesHasSub(sec_meta[0..smn], b"value_sha256") { return 1043 }
+    if cluster.BytesHasSub(sec_meta[0..smn], b"super-secret-value-99") { return 1044 }
+    var scrub_buf: [256]u8
+    let orig_txt = b"a=super-secret-value-99 b=super-secret-value-99 short=abc"
+    for si in 0usize..orig_txt.len { scrub_buf[si] = orig_txt[si] }
+    var svals: [2]str
+    svals[0] = "super-secret-value-99"
+    svals[1] = "abc"
+    let sln = cluster.ScrubSecretsInPlace(scrub_buf[0..256], orig_txt.len, svals[0..2])
+    if str.from_bytes(scrub_buf[0..sln]) != "a=[REDACTED] b=[REDACTED] short=abc" { return 1045 }
+    if !cluster.DeleteSecret(&mut t, b"UT_API_KEY") { return 1046 }
+    if cluster.FindRowByKey(t.Secrets, b"UT_API_KEY") >= 0 { return 1047 }
+
+    // v0.12.0: JobSpec secrets array parsing.
+    let jsec = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"sj\",\"secrets\":[\"DEMO_API_KEY\",\"OTHER_KEY\"],\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"hi\"]}]}"
+    if !cluster.ParseJobSpecJSON(jsec, &mut cluster.g_job) { return 1048 }
+    if cluster.g_job.SecretCount != 2 || str.from_bytes(cluster.g_job.Secrets[0][0..cluster.g_job.SecretLens[0]]) != "DEMO_API_KEY" { return 1049 }
+
+    // v0.12.0: stale non-local worker node -> NotReady + node.not_ready event; local node stays Ready.
+    cluster.ResetClusterEvents()
+    var t_evict: cluster.Tables
+    if !cluster.Init(&mut t_evict) { return 1050 }
+    let _ = cluster.UpsertNode(&mut t_evict, b"local-node", b"127.0.0.1", 8, 0, b"local", 1000i64, b"Ready")
+    let _ = cluster.UpsertNode(&mut t_evict, b"worker-stale", b"10.0.0.2:7896", 8, 0, b"local", 1000i64, b"Ready")
+    var estats: cluster.ReconcileStats
+    if !cluster.ReconcileOnce("/tmp/k8d_ut_evict", &mut t_evict, 50000i64, 30000i64, &mut estats) { return 1051 }
+    if estats.EvictedNodes != 1u32 { return 1052 }
+    var ev_chk: [4096]u8
+    var ev_last = 0u64
+    let ecn = cluster.WriteClusterEventsJSON(0u64, 16usize, ev_chk[0..4096], &mut ev_last)
+    if ecn == 0 || !cluster.BytesHasSub(ev_chk[0..ecn], b"node.not_ready") || !cluster.BytesHasSub(ev_chk[0..ecn], b"worker-stale") { return 1053 }
+    let mut_doc_n = cluster.ProbeDoctorJSON(doc_buf[0..2048])
+    if !cluster.BytesHasSub(doc_buf[0..mut_doc_n], b"\"userns_available\"") { return 1054 }
     return 0
 }
 

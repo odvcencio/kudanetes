@@ -19,7 +19,7 @@ spec:
     spec:
       containers:
         - name: kudlet
-          image: ghcr.io/odvcencio/kudanetes:v0.11.0
+          image: ghcr.io/odvcencio/kudanetes:v0.12.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/kudanetes"]
           args:

@@ -16,6 +16,8 @@ var g_agent_req: [2162688]u8
 var g_agent_resp: [2162688]u8
 var g_agent_out: [65536]u8
 var g_agent_argv_buf: [32][512]u8
+var g_agent_env_buf: [16][640]u8
+var g_agent_val_buf: [16][512]u8
 
 struct PendingPullJob {
     Active: bool,
@@ -379,6 +381,39 @@ func parse_argv_json(body: []u8, mut argv_s: []mut str) -> usize {
     return ac
 }
 
+func parse_env_json(body: []u8, mut env_s: []mut str, mut val_s: []mut str, mut val_cnt_out: &mut usize) -> usize {
+    var ec = 0usize
+    var vc = 0usize
+    let ef = json.Field(body, b"env")
+    if ef.err == 0 && ef.val.start < body.len && body[ef.val.start] == 91u8 {
+        var pos = json.SkipWs(body, ef.val.start + 1)
+        while pos < ef.val.end && body[pos] != 93u8 && ec < env_s.len && ec < 16 {
+            if body[pos] == 44u8 { pos = json.SkipWs(body, pos + 1); continue }
+            let rv = json.ReadValue(body, pos)
+            if rv.err != 0 { break }
+            var raw = body[rv.val.start..rv.val.end]
+            if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                raw = raw[1..raw.len - 1]
+            }
+            let un = json_unescape_copy(raw, g_agent_env_buf[ec][0..640])
+            env_s[ec] = str.from_bytes(g_agent_env_buf[ec][0..un])
+            var eq = -1i64
+            for k in 0usize..un {
+                if g_agent_env_buf[ec][k] == 61u8 { eq = k as i64; break }
+            }
+            if eq >= 0 && ((eq as usize) + 1) < un && vc < val_s.len && vc < 16 {
+                let vn = c_copy(g_agent_val_buf[vc][0..512], g_agent_env_buf[ec][(eq as usize) + 1..un])
+                val_s[vc] = str.from_bytes(g_agent_val_buf[vc][0..vn])
+                vc = vc + 1
+            }
+            ec = ec + 1
+            pos = json.SkipWs(body, rv.val.end)
+        }
+    }
+    *val_cnt_out = vc
+    return ec
+}
+
 // ServeAgent runs the lightweight remote kudlet worker daemon.
 // It registers with the Kudanetes control plane and serves authenticated
 // bundle/image upload, sync & async isolated container execution
@@ -458,7 +493,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.11.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.12.0\"}")
             net.close(conn)
             continue
         }
@@ -605,34 +640,43 @@ func ServeAgent(
             }
             var argv_s: [32]str
             let ac = parse_argv_json(req.body, argv_s[0..32])
+            var env_s: [16]str
+            var val_s: [16]str
+            var vc = 0usize
+            let ec = parse_env_json(req.body, env_s[0..16], val_s[0..16], &mut vc)
             var eff_iso = iso
             if eff_iso.len == 0 { eff_iso = isolation }
             var slen = 0usize
-            var empty_env: [1]str
             var rc = 0i32
             if eff_iso == "gvisor" {
-                rc = exec_via_runsc_gvisor(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+                rc = exec_via_runsc_gvisor(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "oci" {
-                rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+                rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "cell" {
-                rc = ExecViaNativeCell(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+                rc = ExecViaNativeCell(agent_dir, aid, ws, argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "cells" {
-                rc = exec_via_cells(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+                rc = exec_via_cells(agent_dir, aid, ws, argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "namespace" {
-                rc = exec_via_namespace(ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+                rc = exec_via_namespace(ws, argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else {
-                var wrap: [40]str
+                var wrap: [56]str
                 var wn = 0usize
                 wrap[wn] = "-i"; wn = wn + 1
                 wrap[wn] = "-C"; wn = wn + 1
                 wrap[wn] = ws; wn = wn + 1
                 wrap[wn] = "PATH=/usr/local/bin:/usr/bin:/bin"; wn = wn + 1
+                for k in 0usize..ec {
+                    if wn < 24 { wrap[wn] = env_s[k]; wn = wn + 1 }
+                }
                 for k in 0usize..ac {
-                    if wn < 40 { wrap[wn] = argv_s[k]; wn = wn + 1 }
+                    if wn < 56 { wrap[wn] = argv_s[k]; wn = wn + 1 }
                 }
                 var n = 0usize
                 rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_agent_out[0..g_agent_out.len], &mut n, 60000) ?? -1i32
                 slen = n
+            }
+            if vc > 0 && slen > 0 {
+                slen = ScrubSecretsInPlace(g_agent_out[0..g_agent_out.len], slen, val_s[0..vc])
             }
 
             var w = json.JsonInit(g_agent_resp.len)

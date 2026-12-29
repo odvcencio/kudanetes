@@ -96,15 +96,18 @@ func ReconcileOnce(cluster_dir: str, t: &mut Tables, now_ms: i64, lease_ttl_ms: 
         let _ = UpsertNode(t, b"local-0", b"127.0.0.1", 16, 0, b"local", now_ms, b"Ready")
     }
 
-    // 1. Expired node lease detection & actor eviction.
+    // 1. Expired non-local worker node lease detection & actor eviction.
     let ncnt = storage.TblScan(t.Nodes, g_ctrl_rows[0..256])
     for i in 0usize..ncnt {
         let nrow = g_ctrl_rows[i] as i32
         var st_b: [32]u8
         let st_n = storage.TblGetCell(nrow, 6, st_b[0..32])
         if c_eq(st_b[0..st_n], b"Ready") && lease_ttl_ms > 0 {
+            var addr_b: [128]u8
+            let addr_n = storage.TblGetCell(nrow, 1, addr_b[0..128])
+            if !is_remote_node_addr(addr_b[0..addr_n]) { continue }
             let hb = GetCellInt(nrow, 5)
-            if now_ms > hb && now_ms - hb > lease_ttl_ms {
+            if hb > 0 && now_ms > hb && now_ms - hb > lease_ttl_ms {
                 var nid_b: [128]u8
                 let nid_n = storage.TblGetCell(nrow, 0, nid_b[0..128])
                 var nb: [32]u8
@@ -112,6 +115,8 @@ func ReconcileOnce(cluster_dir: str, t: &mut Tables, now_ms: i64, lease_ttl_ms: 
                 let _ = storage.TblSetCell(nrow, 3, b"0")
                 let rev = next_rev(t)
                 let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+                RecordWatchEvent(t, b"NOT_READY", b"Node", nid_b[0..nid_n], b"heartbeat_timeout")
+                let _ = EmitClusterEvent(now_ms, b"node.not_ready", nid_b[0..nid_n], addr_b[0..addr_n])
                 stats.EvictedNodes = stats.EvictedNodes + 1u32
 
                 let acnt = storage.TblSelectEq(t.Actors, 4, nid_b[0..nid_n], g_ctrl_rows2[0..256])

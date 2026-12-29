@@ -4,6 +4,10 @@
 // the spawned child process and NEVER inside the parent k8d server.
 pkg cluster
 
+import (
+    std.env
+)
+
 const (
     LL_ALL_V1: usize = 0x1fff
     LL_ALL_V2: usize = 0x3fff
@@ -21,11 +25,16 @@ func CellProbeLandlockABI() -> i32 uses /proc:exec {
     return proc.cell_landlock()
 }
 
+// CellProbeUserNS reports whether unprivileged user namespaces are available.
+func CellProbeUserNS() -> bool uses /proc:exec {
+    let pr = proc.cell_probe(false)
+    return pr.err == 0 && pr.val == 0
+}
+
 // CellAvailable reports whether native in-process cell confinement is available.
 func CellAvailable() -> bool uses /proc:exec {
     if proc.cell_landlock() <= 0 { return false }
-    let pr = proc.cell_probe(false)
-    return pr.err == 0 && pr.val == 0
+    return CellProbeUserNS()
 }
 
 func cell_resolve_bin(bin: str, mut dst: []mut u8) -> str uses /fs:ro {
@@ -51,7 +60,7 @@ func cell_resolve_bin(bin: str, mut dst: []mut u8) -> str uses /fs:ro {
 // freshly forked child process: applies Landlock FS rules granting RW inside
 // <ws> and RO+X on standard system runtime paths, drops privs via cell_drop,
 // and replaces itself with <bin> via proc.exec (zero /bin/sh).
-func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo {
+func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stderr:wo {
     if argc < 4 {
         eprintln("usage: k8d _cell-exec <ws> <bin> [args...]")
         return 2
@@ -60,6 +69,17 @@ func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /io/stderr:wo
     let raw_bin = os.argv(3)
     var bin_buf: [512]u8
     let bin = cell_resolve_bin(raw_bin, bin_buf[0..512])
+
+    // When KUDANETES_CELL_UNSHARE=1, attempt real Linux namespace isolation
+    // BEFORE cell_drop() + Landlock confinement, falling back gracefully when
+    // the host disables unprivileged user namespaces.
+    if env.Bool("KUDANETES_CELL_UNSHARE", false) {
+        let airgap = env.Bool("KUDANETES_CELL_AIRGAP", false)
+        let sr = proc.cell_spaces(airgap)
+        if sr.err != 0 {
+            eprintln("k8d _cell-exec: warning cell_spaces err={} (falling back to Landlock-only)", sr.err)
+        }
+    }
 
     // Landlock restrict_self requires PR_SET_NO_NEW_PRIVS (cell_drop) FIRST.
     let _ = proc.cell_drop()
@@ -126,19 +146,25 @@ func ExecViaNativeCell(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     if CellAvailable() && argv.len > 0 {
         let self_exe = os.self_exe(g_cell_self[0..512])
         let base = actor_base_dir(cluster_dir, actor_id, g_cell_p1[0..512])
         let out_path = c_join(base, ".cell.out", g_cell_p2[0..512])
         let err_path = out_path
         fs.unlink(out_path)
-        var env_buf: [16]str
+        var env_buf: [28]str
         var ec = 0usize
         env_buf[ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; ec = ec + 1
         env_buf[ec] = "KUDANETES_ISOLATION=cell"; ec = ec + 1
+        if env.Bool("KUDANETES_CELL_UNSHARE", false) && ec < 28 {
+            env_buf[ec] = "KUDANETES_CELL_UNSHARE=1"; ec = ec + 1
+        }
+        if airgap && ec < 28 {
+            env_buf[ec] = "KUDANETES_CELL_AIRGAP=1"; ec = ec + 1
+        }
         for i in 0usize..env_extras.len {
-            if ec < 16 { env_buf[ec] = env_extras[i]; ec = ec + 1 }
+            if ec < 28 { env_buf[ec] = env_extras[i]; ec = ec + 1 }
         }
         let resolved_bin = cell_resolve_bin(argv[0], g_cell_bin[0..512])
         var spawn_bin = resolved_bin

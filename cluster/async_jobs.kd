@@ -333,14 +333,16 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
 
     var args: [16]str
     let ac = StepArgvStrs(&g_async_jobs[slot_idx].Job.Steps[si], args[0..16])
-    var empty_env: [1]str
+    var sec_envs: [8]str
+    var sec_vals: [8]str
+    let sec_n = ResolveJobSecrets(t, &g_async_jobs[slot_idx].Job, sec_envs[0..8], sec_vals[0..8])
     var ok = false
     if ac == 0 {
         ok = true
     } else if is_rem {
         ok = StartRemoteAsync(cluster_dir, str.from_bytes(naddr_b[0..naddr_n]), child_copy[0..child_n], eff_iso, b"", airgap, ckpt[0..64], args[0..ac])
     } else {
-        ok = StartLocalAsync(cluster_dir, child_copy[0..child_n], eff_iso, b"", airgap, args[0..ac], empty_env[0..0])
+        ok = StartLocalAsync(cluster_dir, child_copy[0..child_n], eff_iso, b"", airgap, args[0..ac], sec_envs[0..sec_n])
     }
     if !ok {
         terminate_branch_actor(cluster_dir, t, child_copy[0..child_n], nid_b[0..nid_n], naddr_b[0..naddr_n], is_rem, false)
@@ -552,6 +554,13 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
                 rc = 1
             }
             if !done { continue }
+
+            var scrub_envs: [8]str
+            var scrub_vals: [8]str
+            let scrub_n = ResolveJobSecrets(t, &g_async_jobs[s].Job, scrub_envs[0..8], scrub_vals[0..8])
+            if scrub_n > 0 && olen > 0 {
+                olen = ScrubSecretsInPlace(g_aj_out[0..g_aj_out.len], olen, scrub_vals[0..scrub_n])
+            }
 
             changed = true
             var ckpt_n = 0usize
