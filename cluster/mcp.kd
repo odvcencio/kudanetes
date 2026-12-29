@@ -1,5 +1,5 @@
 // Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over POST /mcp.
-// Exposes 18 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, and gateway primitives directly to
+// Exposes 20 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, secret, cron, and gateway primitives directly to
 // orchestrator agents with zero external glue code.
 pkg cluster
 
@@ -92,6 +92,8 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"run_oneshot_job", b"Run a one-shot command job and return run_id, status, and stdout.", b"{\"type\":\"object\",\"properties\":{\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"image\":{\"type\":\"string\"},\"allowlist\":{\"type\":\"string\"},\"budget_micros\":{\"type\":\"integer\"}},\"required\":[\"argv\"]}")
     mcp_add_tool_desc(&mut w, dst, b"get_cluster_events", b"Read typed real-time cluster events from the 128-slot ring buffer.", b"{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}}}")
     mcp_add_tool_desc(&mut w, dst, b"exec_in_actor", b"Execute a command argv array inside an actor CoW workspace.", b"{\"type\":\"object\",\"properties\":{\"actor_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"actor_id\",\"argv\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"list_secrets", b"List scoped workload secret metadata (names, namespaces, SHA-256 digests; never exposes raw values).", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"list_cron_jobs", b"List scheduled CronJobs and their intervals, images, and last run status.", b"{\"type\":\"object\",\"properties\":{}}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -149,7 +151,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.12.0")
+        json.StrVal(&mut w, resp_out, b"0.13.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -399,6 +401,16 @@ func HandleMCPRequest(
         }
         if c_eq(tname, b"list_registry_images") {
             let n = WriteResourceJSON(t, "images", g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
+            return w.pos
+        }
+        if c_eq(tname, b"list_secrets") {
+            let n = WriteSecretsMetadataJSON(t, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
+            return w.pos
+        }
+        if c_eq(tname, b"list_cron_jobs") {
+            let n = WriteResourceJSON(t, "crons", g_mcp_inner[0..g_mcp_inner.len])
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
             return w.pos
         }

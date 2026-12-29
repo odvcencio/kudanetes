@@ -13,12 +13,34 @@ const (
     LL_ALL_V2: usize = 0x3fff
     LL_ALL_V3: usize = 0x7fff
     LL_RO_RX: usize = 13 // EXECUTE (1) | READ_FILE (4) | READ_DIR (8)
+    RLIMIT_CPU: i32 = 0
+    RLIMIT_FSIZE: i32 = 1
+    RLIMIT_NOFILE: i32 = 7
+    RLIMIT_AS: i32 = 9
 )
 
 var g_cell_p1: [512]u8
 var g_cell_p2: [512]u8
 var g_cell_self: [512]u8
 var g_cell_bin: [512]u8
+var g_cell_lim_env: [4][64]u8
+
+func append_lim_env(key: []u8, val: u64, slot: usize, mut env_strs: []mut str, mut count: &mut usize) {
+    if val == 0u64 || slot >= 4 || *count >= env_strs.len { return }
+    var nb: [32]u8
+    var p = c_copy(g_cell_lim_env[slot][0..64], key)
+    p = p + c_copy(g_cell_lim_env[slot][p..64], fmt_u64(val, nb[0..32]))
+    env_strs[*count] = str.from_bytes(g_cell_lim_env[slot][0..p])
+    *count = *count + 1
+}
+
+// AppendJobLimitsEnv forwards non-zero JobLimits fields into KUDANETES_CELL_RLIMIT_* env vars.
+func AppendJobLimitsEnv(limits: &JobLimits, mut env_strs: []mut str, mut count: &mut usize) {
+    append_lim_env(b"KUDANETES_CELL_RLIMIT_CPU=", limits.CpuSec, 0usize, env_strs, count)
+    append_lim_env(b"KUDANETES_CELL_RLIMIT_FSIZE_MB=", limits.FsizeMb, 1usize, env_strs, count)
+    append_lim_env(b"KUDANETES_CELL_RLIMIT_NOFILE=", limits.Nofile, 2usize, env_strs, count)
+    append_lim_env(b"KUDANETES_CELL_RLIMIT_AS_MB=", limits.MemMb, 3usize, env_strs, count)
+}
 
 // CellProbeLandlockABI reports the host kernel Landlock ABI level.
 func CellProbeLandlockABI() -> i32 uses /proc:exec {
@@ -33,8 +55,16 @@ func CellProbeUserNS() -> bool uses /proc:exec {
 
 // CellAvailable reports whether native in-process cell confinement is available.
 func CellAvailable() -> bool uses /proc:exec {
-    if proc.cell_landlock() <= 0 { return false }
-    return CellProbeUserNS()
+    return proc.cell_landlock() > 0
+}
+
+func cell_has_rlimit_env(env_extras: []str) -> bool {
+    for i in 0usize..env_extras.len {
+        if str.starts_with(env_extras[i], "KUDANETES_CELL_RLIMIT_") {
+            return true
+        }
+    }
+    return false
 }
 
 func cell_resolve_bin(bin: str, mut dst: []mut u8) -> str uses /fs:ro {
@@ -78,6 +108,36 @@ func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/
         let sr = proc.cell_spaces(airgap)
         if sr.err != 0 {
             eprintln("k8d _cell-exec: warning cell_spaces err={} (falling back to Landlock-only)", sr.err)
+        }
+    }
+
+    // Apply optional kernel resource ceilings (setrlimit) BEFORE cell_drop() + Landlock.
+    let lim_cpu = env.Int("KUDANETES_CELL_RLIMIT_CPU", 0i64)
+    if lim_cpu > 0 {
+        let lr = proc.cell_limit(RLIMIT_CPU, lim_cpu as u64)
+        if lr.err != 0 {
+            eprintln("k8d _cell-exec: warning cell_limit(RLIMIT_CPU) err={}", lr.err)
+        }
+    }
+    let lim_fsize = env.Int("KUDANETES_CELL_RLIMIT_FSIZE_MB", 0i64)
+    if lim_fsize > 0 {
+        let lr = proc.cell_limit(RLIMIT_FSIZE, (lim_fsize as u64) * 1048576u64)
+        if lr.err != 0 {
+            eprintln("k8d _cell-exec: warning cell_limit(RLIMIT_FSIZE) err={}", lr.err)
+        }
+    }
+    let lim_nofile = env.Int("KUDANETES_CELL_RLIMIT_NOFILE", 0i64)
+    if lim_nofile >= 16 {
+        let lr = proc.cell_limit(RLIMIT_NOFILE, lim_nofile as u64)
+        if lr.err != 0 {
+            eprintln("k8d _cell-exec: warning cell_limit(RLIMIT_NOFILE) err={}", lr.err)
+        }
+    }
+    let lim_as = env.Int("KUDANETES_CELL_RLIMIT_AS_MB", 0i64)
+    if lim_as >= 16 {
+        let lr = proc.cell_limit(RLIMIT_AS, (lim_as as u64) * 1048576u64)
+        if lr.err != 0 {
+            eprintln("k8d _cell-exec: warning cell_limit(RLIMIT_AS) err={}", lr.err)
         }
     }
 
@@ -147,24 +207,24 @@ func ExecViaNativeCell(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
 ) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
-    if CellAvailable() && argv.len > 0 {
+    if (CellAvailable() || cell_has_rlimit_env(env_extras)) && argv.len > 0 {
         let self_exe = os.self_exe(g_cell_self[0..512])
         let base = actor_base_dir(cluster_dir, actor_id, g_cell_p1[0..512])
         let out_path = c_join(base, ".cell.out", g_cell_p2[0..512])
         let err_path = out_path
         fs.unlink(out_path)
-        var env_buf: [28]str
+        var env_buf: [36]str
         var ec = 0usize
         env_buf[ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; ec = ec + 1
         env_buf[ec] = "KUDANETES_ISOLATION=cell"; ec = ec + 1
-        if env.Bool("KUDANETES_CELL_UNSHARE", false) && ec < 28 {
+        if env.Bool("KUDANETES_CELL_UNSHARE", false) && ec < 36 {
             env_buf[ec] = "KUDANETES_CELL_UNSHARE=1"; ec = ec + 1
         }
-        if airgap && ec < 28 {
+        if airgap && ec < 36 {
             env_buf[ec] = "KUDANETES_CELL_AIRGAP=1"; ec = ec + 1
         }
         for i in 0usize..env_extras.len {
-            if ec < 28 { env_buf[ec] = env_extras[i]; ec = ec + 1 }
+            if ec < 36 { env_buf[ec] = env_extras[i]; ec = ec + 1 }
         }
         let resolved_bin = cell_resolve_bin(argv[0], g_cell_bin[0..512])
         var spawn_bin = resolved_bin

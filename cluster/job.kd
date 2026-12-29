@@ -34,6 +34,13 @@ struct JobEdge {
     ToLen: usize,
 }
 
+struct JobLimits {
+    CpuSec: u64,
+    MemMb: u64,
+    Nofile: u64,
+    FsizeMb: u64,
+}
+
 struct JobSpec {
     Name: [128]u8,
     NameLen: usize,
@@ -48,6 +55,7 @@ struct JobSpec {
     BudgetMicros: i64,
     HasRace: bool,
     Async: bool,
+    Limits: JobLimits,
     Secrets: [8][128]u8,
     SecretLens: [8]usize,
     SecretCount: usize,
@@ -119,6 +127,22 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
 
     job.BudgetMicros = j_i64(raw, b"budget_micros", 0i64)
     job.Async = c_eq(j_str(raw, b"async"), b"true")
+    job.Limits.CpuSec = 0u64
+    job.Limits.MemMb = 0u64
+    job.Limits.Nofile = 0u64
+    job.Limits.FsizeMb = 0u64
+    let limf = json.Field(raw, b"limits")
+    if limf.err == 0 && limf.val.start < raw.len && raw[limf.val.start] == 123u8 {
+        let lobj = raw[limf.val.start..limf.val.end]
+        let cpu = j_i64(lobj, b"cpu_sec", 0i64)
+        if cpu > 0 { job.Limits.CpuSec = cpu as u64 }
+        let mem = j_i64(lobj, b"mem_mb", 0i64)
+        if mem > 0 { job.Limits.MemMb = mem as u64 }
+        let nf = j_i64(lobj, b"nofile", 0i64)
+        if nf > 0 { job.Limits.Nofile = nf as u64 }
+        let fs_mb = j_i64(lobj, b"fsize_mb", 0i64)
+        if fs_mb > 0 { job.Limits.FsizeMb = fs_mb as u64 }
+    }
     let secf = json.Field(raw, b"secrets")
     if secf.err == 0 && secf.val.start < raw.len && raw[secf.val.start] == 91u8 {
         var sp = json.SkipWs(raw, secf.val.start + 1)

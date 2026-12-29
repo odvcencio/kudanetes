@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.12.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.13.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.12.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.13.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.12.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.13.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -1819,7 +1819,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     wb_args[0] = k8d; wb_args[1] = "agent"; wb_args[2] = "--dir"; wb_args[3] = d_wb
     wb_args[4] = "--server"; wb_args[5] = a_cp; wb_args[6] = "--listen"; wb_args[7] = a_wb
     wb_args[8] = "--node-id"; wb_args[9] = "worker-pull-1"; wb_args[10] = "--isolation"; wb_args[11] = "local"
-    wb_args[12] = "--capacity"; wb_args[13] = "4"; wb_args[14] = "--token"; wb_args[15] = "mn-pull-tok"
+    wb_args[12] = "--capacity"; wb_args[13] = "16"; wb_args[14] = "--token"; wb_args[15] = "mn-pull-tok"
     let _ = spawn_bg(mn_pf, wb_args[0..16])
     var wb_reg = false
     for _t in 0usize..50 {
@@ -2107,6 +2107,47 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if run_bin(k8d, sl_args[0..7], 10000u32, &mut out_n) != 0 || b_has(g_e2e_out[0..out_n], b"DEMO_API_KEY") {
         kill_all_bg(); eprintln("FAIL: DEMO_API_KEY still present after delete"); return 289
     }
+
+    // 26. v0.13.0: kernel setrlimit enforcement in _cell-exec (nofile=64) + MCP list_secrets & list_cron_jobs + /ui overview
+    let lim_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"rlimit-job\",\"isolation\":\"cell\",\"limits\":{\"nofile\":64},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"ulimit -n\"]}]}"
+    if http_post(a_cp, b"/api/v1/jobs/submit", b"mn-pull-tok", b"", lim_job, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: rlimit job submit: {}", str.from_bytes(g_e2e_body[0..out_n])); return 290
+    }
+    if !b_has(g_e2e_body[0..out_n], b"64") {
+        kill_all_bg(); eprintln("FAIL: expected ulimit -n output 64, got: {}", str.from_bytes(g_e2e_body[0..out_n])); return 291
+    }
+    var ms_set_args: [8]str
+    ms_set_args[0] = "secret"; ms_set_args[1] = "set"; ms_set_args[2] = "MCP_E2E_SEC"; ms_set_args[3] = "mcp-top-secret-42"
+    ms_set_args[4] = "--server"; ms_set_args[5] = a_cp; ms_set_args[6] = "--token"; ms_set_args[7] = "mn-pull-tok"
+    if run_bin(k8d, ms_set_args[0..8], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: MCP_E2E_SEC set"); return 292
+    }
+    var mc_add_args: [11]str
+    mc_add_args[0] = "cron"; mc_add_args[1] = "add"; mc_add_args[2] = "mcp-e2e-cron"; mc_add_args[3] = "--every"; mc_add_args[4] = "3600"
+    mc_add_args[5] = "--server"; mc_add_args[6] = a_cp; mc_add_args[7] = "--token"; mc_add_args[8] = "mn-pull-tok"; mc_add_args[9] = "--"; mc_add_args[10] = "/bin/true"
+    if run_bin(k8d, mc_add_args[0..11], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: mcp-e2e-cron add: {}", str.from_bytes(g_e2e_out[0..out_n])); return 293
+    }
+    if http_post(a_cp, b"/mcp", b"mn-pull-tok", b"", b"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"list_secrets\",\"arguments\":{}}}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"MCP_E2E_SEC") || !b_has(g_e2e_body[0..out_n], b"value_sha256") || b_has(g_e2e_body[0..out_n], b"mcp-top-secret-42") {
+        kill_all_bg(); eprintln("FAIL: MCP list_secrets: {}", str.from_bytes(g_e2e_body[0..out_n])); return 294
+    }
+    if http_post(a_cp, b"/mcp", b"mn-pull-tok", b"", b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"list_cron_jobs\",\"arguments\":{}}}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"mcp-e2e-cron") {
+        kill_all_bg(); eprintln("FAIL: MCP list_cron_jobs: {}", str.from_bytes(g_e2e_body[0..out_n])); return 295
+    }
+    if http_get_st(a_cp, b"/ui", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Secrets (metadata only):") || !b_has(g_e2e_body[0..out_n], b"Cron Schedules:") {
+        kill_all_bg(); eprintln("FAIL: /ui overview missing secrets/cron counts"); return 296
+    }
+    if http_get_st(a_cp, b"/ui/mcp", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Tool Catalog (20 tools)") {
+        kill_all_bg(); eprintln("FAIL: /ui/mcp missing 20 tools heading"); return 297
+    }
+    var ms_del_args: [7]str
+    ms_del_args[0] = "secret"; ms_del_args[1] = "delete"; ms_del_args[2] = "MCP_E2E_SEC"
+    ms_del_args[3] = "--server"; ms_del_args[4] = a_cp; ms_del_args[5] = "--token"; ms_del_args[6] = "mn-pull-tok"
+    let _ = run_bin(k8d, ms_del_args[0..7], 10000u32, &mut out_n)
+    var mc_del_args: [7]str
+    mc_del_args[0] = "cron"; mc_del_args[1] = "delete"; mc_del_args[2] = "mcp-e2e-cron"
+    mc_del_args[3] = "--server"; mc_del_args[4] = a_cp; mc_del_args[5] = "--token"; mc_del_args[6] = "mn-pull-tok"
+    let _ = run_bin(k8d, mc_del_args[0..7], 10000u32, &mut out_n)
 
     kill_all_bg()
     println("ALL KUDANETES E2E TESTS PASSED")

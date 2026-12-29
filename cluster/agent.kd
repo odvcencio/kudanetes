@@ -6,10 +6,9 @@ pkg cluster
 import (
     std.http
     std.json
-    std.text
 )
 
-var g_cli_req: [2162688]u8
+var g_cli_hdrs: [4096]u8
 var g_cli_resp: [2162688]u8
 var g_cli_resp_hdr_len: usize = 0
 var g_agent_req: [2162688]u8
@@ -104,27 +103,8 @@ func tick_pending_pulls(agent_dir: str, server_addr: str, token: str) uses /fs:r
     }
 }
 
-func find_hdr_end(buf: []u8) -> i64 {
-    if buf.len < 4 { return -1 }
-    for i in 0usize..(buf.len - 3) {
-        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
-            return i as i64
-        }
-    }
-    return -1
-}
-
-func parse_http_status(buf: []u8) -> i32 {
-    if buf.len < 12 { return 0 }
-    var i = 0usize
-    while i < buf.len && buf[i] != 32u8 { i = i + 1 }
-    while i < buf.len && buf[i] == 32u8 { i = i + 1 }
-    if i + 3 > buf.len { return 0 }
-    return (text.ParseInt(buf[i..i + 3]) ?? 0i64) as i32
-}
-
-// HttpCallWithHeaders performs a single HTTP/1.1 request with Connection: close,
-// optional X-Kudanetes-Token auth, and extra CRLF-terminated headers.
+// HttpCallWithHeadersTimeout performs a single HTTP/1.1 request via std.http.Do
+// with Connection: close, optional X-Kudanetes-Token auth, and extra CRLF-terminated headers.
 func HttpCallWithHeadersTimeout(
     addr: str,
     method: []u8,
@@ -139,67 +119,27 @@ func HttpCallWithHeadersTimeout(
 ) -> usize uses /net:rw, /clock:ro {
     *status_out = 0
     g_cli_resp_hdr_len = 0
-    var p = c_copy(g_cli_req[0..g_cli_req.len], method)
-    if p < g_cli_req.len { g_cli_req[p] = 32u8; p = p + 1 }
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], path)
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], b" HTTP/1.1\r\nHost: ")
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], addr.as_bytes())
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\nConnection: close\r\n")
+    var p = 0usize
     if token.len > 0 {
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"X-Kudanetes-Token: ")
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], token)
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\n")
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], b"X-Kudanetes-Token: ")
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], token)
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], b"\r\n")
     }
     if content_type.len > 0 {
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"Content-Type: ")
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], content_type)
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\n")
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], b"Content-Type: ")
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], content_type)
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], b"\r\n")
     }
     if extra_headers.len > 0 {
-        p = p + c_copy(g_cli_req[p..g_cli_req.len], extra_headers)
+        p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], extra_headers)
     }
-    var nb: [32]u8
-    let cl = fmt_u64(body.len as u64, nb[0..32])
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], b"Content-Length: ")
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], cl)
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], b"\r\n\r\n")
-    if p + body.len > g_cli_req.len {
+    let res = http.Do(addr, method, path, g_cli_hdrs[0..p], body, g_cli_resp[0..g_cli_resp.len], timeout_ms)
+    if res.err != 0 {
         return 0
     }
-    p = p + c_copy(g_cli_req[p..g_cli_req.len], body)
-
-    let fd = net.dial_timeout(addr, 2000) ?? -1i32
-    if fd < 0 {
-        return 0
-    }
-    var sent = 0usize
-    while sent < p {
-        let wn = net.write_timeout(fd, g_cli_req[sent..p], 4000) ?? 0usize
-        if wn == 0 {
-            net.close(fd)
-            return 0
-        }
-        sent = sent + wn
-    }
-    var rlen = 0usize
-    while rlen < g_cli_resp.len {
-        let rn = net.read_timeout(fd, g_cli_resp[rlen..g_cli_resp.len], timeout_ms) ?? 0usize
-        if rn == 0 { break }
-        rlen = rlen + rn
-    }
-    net.close(fd)
-
-    let hend = find_hdr_end(g_cli_resp[0..rlen])
-    if hend < 0 {
-        return 0
-    }
-    g_cli_resp_hdr_len = hend as usize
-    *status_out = parse_http_status(g_cli_resp[0..hend as usize])
-    let bstart = (hend as usize) + 4
-    if bstart >= rlen {
-        return 0
-    }
-    return c_copy(resp_body, g_cli_resp[bstart..rlen])
+    g_cli_resp_hdr_len = res.val.headerEnd as usize
+    *status_out = res.val.status as i32
+    return c_copy(resp_body, res.val.body)
 }
 
 func HttpCallWithHeaders(
@@ -217,23 +157,12 @@ func HttpCallWithHeaders(
 }
 
 // HttpLastHeader extracts a named header value (case-insensitive) from the most
-// recent HttpCallWithHeaders response headers.
+// recent HttpCallWithHeaders response headers via std.http.ResponseHeader.
 func HttpLastHeader(name: []u8, mut dst: []mut u8) -> usize {
     if g_cli_resp_hdr_len == 0 || name.len == 0 { return 0 }
-    let hdr_bytes = g_cli_resp[0..g_cli_resp_hdr_len]
-    var pos = 0usize
-    while pos < hdr_bytes.len {
-        var lend = pos
-        while lend < hdr_bytes.len && hdr_bytes[lend] != 10u8 { lend = lend + 1 }
-        var line = hdr_bytes[pos..lend]
-        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
-        if lend < hdr_bytes.len { pos = lend + 1 } else { pos = hdr_bytes.len }
-        if line.len > name.len + 1 && line[name.len] == 58u8 && ascii_eq_fold(line[0..name.len], name) {
-            let val = trim_ws_slice(line[name.len + 1..line.len])
-            return c_copy(dst, val)
-        }
-    }
-    return 0
+    let val = http.ResponseHeader(g_cli_resp[0..g_cli_resp.len], g_cli_resp_hdr_len as u64, name) ?? b""
+    if val.len == 0 { return 0 }
+    return c_copy(dst, val)
 }
 
 // HttpCall performs a single HTTP/1.1 request with Connection: close and optional
@@ -251,35 +180,25 @@ func HttpCall(
     return HttpCallWithHeaders(addr, method, path, token, content_type, b"", body, resp_body, status_out)
 }
 
-func parse_redirect_location(hdr_bytes: []u8, mut addr_out: []mut u8, mut addr_len: &mut usize, mut path_out: []mut u8, mut path_len: &mut usize) -> bool {
+func parse_redirect_url(raw_val: []u8, mut addr_out: []mut u8, mut addr_len: &mut usize, mut path_out: []mut u8, mut path_len: &mut usize) -> bool {
     *addr_len = 0
     *path_len = 0
-    var pos = 0usize
-    while pos < hdr_bytes.len {
-        var lend = pos
-        while lend < hdr_bytes.len && hdr_bytes[lend] != 10u8 { lend = lend + 1 }
-        var line = hdr_bytes[pos..lend]
-        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
-        if lend < hdr_bytes.len { pos = lend + 1 } else { pos = hdr_bytes.len }
-        if line.len > 10 && (ascii_eq_fold(line[0..9], b"location:")) {
-            var val = trim_ws_slice(line[9..line.len])
-            if val.len >= 7 && c_eq(val[0..7], b"http://") {
-                val = val[7..val.len]
-            }
-            var slash = val.len
-            for i in 0usize..val.len {
-                if val[i] == 47u8 { slash = i; break }
-            }
-            *addr_len = c_copy(addr_out, val[0..slash])
-            if slash < val.len {
-                *path_len = c_copy(path_out, val[slash..val.len])
-            } else {
-                *path_len = c_copy(path_out, b"/")
-            }
-            return *addr_len > 0
-        }
+    var val = trim_ws_slice(raw_val)
+    if val.len == 0 { return false }
+    if val.len >= 7 && c_eq(val[0..7], b"http://") {
+        val = val[7..val.len]
     }
-    return false
+    var slash = val.len
+    for i in 0usize..val.len {
+        if val[i] == 47u8 { slash = i; break }
+    }
+    *addr_len = c_copy(addr_out, val[0..slash])
+    if slash < val.len {
+        *path_len = c_copy(path_out, val[slash..val.len])
+    } else {
+        *path_len = c_copy(path_out, b"/")
+    }
+    return *addr_len > 0
 }
 
 // HttpCallFollowRedirect performs an HTTP/1.1 call and follows a single 307
@@ -296,12 +215,13 @@ func HttpCallFollowRedirect(
 ) -> usize uses /net:rw, /clock:ro {
     let rn = HttpCallWithHeaders(addr, method, path, token, content_type, b"", body, resp_body, status_out)
     if *status_out == 307 {
+        var loc: [640]u8
+        let loc_n = HttpLastHeader(b"Location", loc[0..640])
         var naddr: [128]u8
         var naddr_len = 0usize
         var npath: [512]u8
         var npath_len = 0usize
-        let hend = find_hdr_end(g_cli_resp[0..g_cli_resp.len])
-        if hend > 0 && parse_redirect_location(g_cli_resp[0..hend as usize], naddr[0..128], &mut naddr_len, npath[0..512], &mut npath_len) {
+        if loc_n > 0 && parse_redirect_url(loc[0..loc_n], naddr[0..128], &mut naddr_len, npath[0..512], &mut npath_len) {
             return HttpCallWithHeaders(
                 str.from_bytes(naddr[0..naddr_len]),
                 method,
@@ -401,7 +321,7 @@ func parse_env_json(body: []u8, mut env_s: []mut str, mut val_s: []mut str, mut 
             for k in 0usize..un {
                 if g_agent_env_buf[ec][k] == 61u8 { eq = k as i64; break }
             }
-            if eq >= 0 && ((eq as usize) + 1) < un && vc < val_s.len && vc < 16 {
+            if eq >= 0 && ((eq as usize) + 1) < un && vc < val_s.len && vc < 16 && !str.starts_with(env_s[ec], "KUDANETES_CELL_RLIMIT_") {
                 let vn = c_copy(g_agent_val_buf[vc][0..512], g_agent_env_buf[ec][(eq as usize) + 1..un])
                 val_s[vc] = str.from_bytes(g_agent_val_buf[vc][0..vn])
                 vc = vc + 1
@@ -493,7 +413,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.12.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.13.0\"}")
             net.close(conn)
             continue
         }

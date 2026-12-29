@@ -11,6 +11,7 @@ import (
     std.base64
     std.flate
     std.fs as stdfs
+    std.http
     std.https
     std.json
     std.tar
@@ -28,6 +29,7 @@ var g_rf_tar: tar.Reader
 var g_rf_dir_buf: [65536]u8
 var g_rf_in: [16384]u8
 var g_rf_chunk: [32768]u8
+var g_rf_http_hdr: [16384]u8
 var g_rf_blob: [1048576]u8
 var g_rf_manifest: [65536]u8
 var g_rf_p1: [512]u8
@@ -891,29 +893,12 @@ func rf_http_get_stream_to_file(
     token: []u8,
     out_path: str,
 ) -> i32 uses /net:rw, /fs:rw, /clock:ro {
-    var req_b: [1024]u8
-    var rp = c_copy(req_b[0..1024], b"GET ")
-    rp = rp + c_copy(req_b[rp..1024], path)
-    rp = rp + c_copy(req_b[rp..1024], b" HTTP/1.1\r\nHost: ")
-    rp = rp + c_copy(req_b[rp..1024], addr.as_bytes())
-    rp = rp + c_copy(req_b[rp..1024], b"\r\nConnection: close\r\n")
+    var hdr_b: [512]u8
+    var hp = 0usize
     if token.len > 0 {
-        rp = rp + c_copy(req_b[rp..1024], b"X-Kudanetes-Token: ")
-        rp = rp + c_copy(req_b[rp..1024], token)
-        rp = rp + c_copy(req_b[rp..1024], b"\r\n")
-    }
-    rp = rp + c_copy(req_b[rp..1024], b"\r\n")
-
-    let conn = net.dial_timeout(addr, 3000u32) ?? -1i32
-    if conn < 0 { return 0 }
-    var sent = 0usize
-    while sent < rp {
-        let wn = net.write_timeout(conn, req_b[sent..rp], 5000u32) ?? 0usize
-        if wn == 0 {
-            net.close(conn)
-            return 0
-        }
-        sent = sent + wn
+        hp = hp + c_copy(hdr_b[hp..512], b"X-Kudanetes-Token: ")
+        hp = hp + c_copy(hdr_b[hp..512], token)
+        hp = hp + c_copy(hdr_b[hp..512], b"\r\n")
     }
 
     var tmp_b: [528]u8
@@ -922,63 +907,15 @@ func rf_http_get_stream_to_file(
     let tmp_path = str.from_bytes(tmp_b[0..tp])
     let _ = stdfs.RemoveIfExists(tmp_path)
 
-    var hdr_b: [4096]u8
-    var hdr_len = 0usize
-    var hdr_done = false
-    var status = 0i32
-    var fd = -1i32
-    var off = 0u64
-    var ok = true
-
-    while ok {
-        let rr = net.read_timeout(conn, g_rf_chunk[0..g_rf_chunk.len], 10000u32)
-        if rr.err != 0 {
-            ok = false
-            break
-        }
-        if rr.val == 0 { break }
-        if !hdr_done {
-            var k = 0usize
-            while k < rr.val && !hdr_done {
-                if hdr_len < 4096 {
-                    hdr_b[hdr_len] = g_rf_chunk[k]
-                    hdr_len = hdr_len + 1
-                }
-                k = k + 1
-                if hdr_len >= 4 && hdr_b[hdr_len - 4] == 13u8 && hdr_b[hdr_len - 3] == 10u8 && hdr_b[hdr_len - 2] == 13u8 && hdr_b[hdr_len - 1] == 10u8 {
-                    hdr_done = true
-                    status = parse_http_status(hdr_b[0..hdr_len])
-                    if status != 200 {
-                        net.close(conn)
-                        return status
-                    }
-                    fd = fs.open_rw(tmp_path) ?? -1i32
-                    if fd < 0 {
-                        net.close(conn)
-                        return 0
-                    }
-                    let _ = fs.truncate(fd, 0u64)
-                    if k < rr.val {
-                        let rem = rr.val - k
-                        let wr = fs.pwrite(fd, off, g_rf_chunk[k..rr.val]) ?? 0usize
-                        if wr != rem { ok = false; break }
-                        off = off + (rem as u64)
-                    }
-                }
-            }
-        } else {
-            if off + (rr.val as u64) > MAX_UNPACKED_BYTES { ok = false; break }
-            let wr = fs.pwrite(fd, off, g_rf_chunk[0..rr.val]) ?? 0usize
-            if wr != rr.val { ok = false; break }
-            off = off + (rr.val as u64)
-        }
-    }
-    net.close(conn)
-    if fd >= 0 { fs.close(fd) }
-    if !hdr_done || !ok || status != 200 {
+    let res = http.DoToFile(addr, b"GET", path, hdr_b[0..hp], b"", tmp_path, g_rf_http_hdr[0..g_rf_http_hdr.len], 10000u32)
+    if res.err != 0 {
         let _ = stdfs.RemoveIfExists(tmp_path)
-        if status != 200 { return status }
         return 0
+    }
+    let status = res.val.status as i32
+    if status != 200 {
+        let _ = stdfs.RemoveIfExists(tmp_path)
+        return status
     }
     let mv = fs.rename(tmp_path, out_path)
     if mv.err != 0 {
