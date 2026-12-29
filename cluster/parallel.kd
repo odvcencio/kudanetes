@@ -82,7 +82,7 @@ func StartLocalAsync(
     airgap: bool,
     argv: []str,
     extra_env: []str,
-) -> bool uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     if argv.len == 0 { return false }
     let base = actor_base_dir(cluster_dir, actor_id, g_par_p6[0..512])
     let _ = fs.mkdir_all(base)

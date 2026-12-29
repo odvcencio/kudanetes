@@ -1,0 +1,131 @@
+// Native HMAC-SHA256 webhook ingress (13th DeltaDB table: webhooks).
+// Verifies X-Hub-Signature-256 / X-Kudanetes-Signature-256 against os.env(secret_env)
+// in constant time and enqueues the configured async Job on match.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.crypto
+)
+
+var g_wh_target: [65536]u8
+var g_wh_job_out: [16384]u8
+
+// HmacSha256 computes RFC 2104 HMAC-SHA256 into out32.
+func HmacSha256(key: []u8, msg: []u8, mut out32: []mut u8) {
+    var kpad: [64]u8
+    for i in 0usize..64 { kpad[i] = 0u8 }
+    if key.len > 64 {
+        var kd: crypto.Sha256Digest
+        crypto.Sha256Oneshot(key, &mut kd)
+        for i in 0usize..32 { kpad[i] = kd.bytes[i] }
+    } else {
+        for i in 0usize..key.len { kpad[i] = key[i] }
+    }
+    var ipad: [64]u8
+    var opad: [64]u8
+    for i in 0usize..64 {
+        ipad[i] = kpad[i] ^ 0x36u8
+        opad[i] = kpad[i] ^ 0x5cu8
+    }
+    var st_in: crypto.Sha256State
+    crypto.Sha256Init(&mut st_in)
+    crypto.Sha256Update(&mut st_in, ipad[0..64])
+    crypto.Sha256Update(&mut st_in, msg)
+    var dig_in: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st_in, &mut dig_in)
+
+    var st_out: crypto.Sha256State
+    crypto.Sha256Init(&mut st_out)
+    crypto.Sha256Update(&mut st_out, opad[0..64])
+    crypto.Sha256Update(&mut st_out, dig_in.bytes[0..32])
+    var dig_out: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st_out, &mut dig_out)
+
+    var n = 32usize
+    if out32.len < n { n = out32.len }
+    for i in 0usize..n { out32[i] = dig_out.bytes[i] }
+}
+
+func HmacSha256Hex(key: []u8, msg: []u8, mut out64: []mut u8) -> usize {
+    if out64.len < 64 { return 0 }
+    var dig: [32]u8
+    HmacSha256(key, msg, dig[0..32])
+    let hex = b"0123456789abcdef"
+    for i in 0usize..32 {
+        let b = dig[i]
+        out64[i * 2] = hex[(b >> 4) as usize]
+        out64[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return 64
+}
+
+func VerifyWebhookSignature(secret: []u8, sig_header: []u8, body: []u8) -> bool {
+    if secret.len == 0 || sig_header.len == 0 { return false }
+    var sig = sig_header
+    if sig.len > 7 && ascii_eq_fold(sig[0..7], b"sha256=") {
+        sig = sig[7..sig.len]
+    }
+    if sig.len != 64 { return false }
+    var got_hex: [64]u8
+    for i in 0usize..64 {
+        got_hex[i] = to_lower_ascii(sig[i])
+    }
+    var want_hex: [64]u8
+    let wn = HmacSha256Hex(secret, body, want_hex[0..64])
+    if wn != 64 { return false }
+    return crypto.ConstTimeEq(want_hex[0..64], got_hex[0..64])
+}
+
+func TriggerWebhookHTTP(
+    cluster_dir: str,
+    t: &mut Tables,
+    name: []u8,
+    sig_header: []u8,
+    body: []u8,
+    now_ms: i64,
+    mut resp_out: []mut u8,
+    mut status_out: &mut i32,
+) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *status_out = 500
+    let row = FindRowByKey(t.Webhooks, name)
+    if row < 0 {
+        *status_out = 404
+        return c_copy(resp_out, b"{\"error\":\"webhook not found\"}")
+    }
+    var sec_env_b: [128]u8
+    let sec_env_n = storage.TblGetCell(row, 1, sec_env_b[0..128])
+    var kind_b: [64]u8
+    let kind_n = storage.TblGetCell(row, 2, kind_b[0..64])
+    let tgt_n = storage.TblGetCell(row, 3, g_wh_target[0..g_wh_target.len])
+    let count = GetCellInt(row, 4)
+
+    let sec_env = str.from_bytes(sec_env_b[0..sec_env_n])
+    let secret = os.env(sec_env) ?? ""
+    if secret.len == 0 {
+        RecordWatchEvent(t, b"WEBHOOK_DENIED", b"Webhook", name, b"missing_secret")
+        *status_out = 401
+        return c_copy(resp_out, b"{\"error\":\"webhook secret env not set\"}")
+    }
+    if !VerifyWebhookSignature(secret.as_bytes(), sig_header, body) {
+        RecordWatchEvent(t, b"WEBHOOK_DENIED", b"Webhook", name, b"bad_signature")
+        *status_out = 401
+        return c_copy(resp_out, b"{\"error\":\"invalid webhook signature\"}")
+    }
+
+    let _ = UpsertWebhook(t, name, sec_env_b[0..sec_env_n], kind_b[0..kind_n], g_wh_target[0..tgt_n], count + 1i64)
+    RecordWatchEvent(t, b"WEBHOOK_TRIGGERED", b"Webhook", name, kind_b[0..kind_n])
+
+    var job_raw = body
+    if tgt_n > 0 {
+        job_raw = g_wh_target[0..tgt_n]
+    }
+    let arc = EnqueueAsyncJob(cluster_dir, t, job_raw, now_ms, g_wh_job_out[0..g_wh_job_out.len])
+    let jlen = cstr_len(g_wh_job_out[0..g_wh_job_out.len])
+    if arc < 0 {
+        *status_out = 400
+        return c_copy(resp_out, g_wh_job_out[0..jlen])
+    }
+    *status_out = 202
+    return c_copy(resp_out, g_wh_job_out[0..jlen])
+}

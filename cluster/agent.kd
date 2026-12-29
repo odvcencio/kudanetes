@@ -332,7 +332,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.3.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.4.0\"}")
             net.close(conn)
             continue
         }
@@ -470,7 +470,7 @@ func ServeAgent(
                 var rf_b: [512]u8
                 let rf_n = ResolveTemplateRootfs(agent_dir, img, rf_b[0..512])
                 rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
-            } else if eff_iso == "cells" {
+            } else if eff_iso == "cells" || eff_iso == "cell" {
                 rc = exec_via_cells(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "namespace" {
                 rc = exec_via_namespace(ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)

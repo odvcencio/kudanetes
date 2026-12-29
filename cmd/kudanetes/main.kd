@@ -1,5 +1,5 @@
 // Kudanetes (k8d): tiny, zero-GC, agent-native sandbox and job orchestrator
-// in pure Kuda 0.16.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
+// in pure Kuda 0.18.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
 pkg main
 
 import (
@@ -8,13 +8,189 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.3.0"
+const K8D_VERSION: str = "0.4.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
 var g_out: [262144]u8
 var g_exec_out: [262144]u8
 var g_req_buf: [262144]u8
+var g_ss_peer_bufs: [8][128]u8
+var g_ss_peer_lens: [8]usize
+var g_listen_buf: [128]u8
+
+func b_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    var method = "GET"
+    var url = ""
+    var cost_micros = 0i64
+    var body = ""
+    if argc > 2 { method = os.argv(2) }
+    if argc > 3 { url = os.argv(3) }
+    if argc > 4 { cost_micros = text.ParseInt(os.argv(4).as_bytes()) ?? 0i64 }
+    if argc > 5 { body = os.argv(5) }
+    if url.len == 0 {
+        eprintln("usage: kudanetes egress-call <METHOD> <URL> [COST_MICROS] [BODY]")
+        return 2
+    }
+    var edir = os.env("KUDANETES_EGRESS_DIR") ?? ""
+    if edir.len == 0 { edir = "/run/k8d/egress" }
+
+    var p_body: [512]u8
+    var p_st: [512]u8
+    var p_done: [512]u8
+    var p_tmp: [512]u8
+    var p_req: [512]u8
+    let f_body = join_dir(edir, b"resp.body", p_body[0..512])
+    let f_st = join_dir(edir, b"resp.status", p_st[0..512])
+    let f_done = join_dir(edir, b"resp.done", p_done[0..512])
+    let f_tmp = join_dir(edir, b"req.tmp", p_tmp[0..512])
+    let f_req = join_dir(edir, b"req.json", p_req[0..512])
+
+    fs.unlink(f_body)
+    fs.unlink(f_st)
+    fs.unlink(f_done)
+
+    var w = json.JsonInit(g_req_buf.len)
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"method")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], method.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"url")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], url.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"cost_micros")
+    json.I64Val(&mut w, g_req_buf[0..g_req_buf.len], cost_micros)
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"body")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], body.as_bytes())
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    if w.overflow {
+        eprintln("{\"error\":\"egress request too large\"}")
+        return 1
+    }
+    let wrote = fs.write_file(f_tmp, g_req_buf[0..w.pos]) ?? 0usize
+    if wrote != w.pos {
+        eprintln("{\"error\":\"failed to write egress request\"}")
+        return 1
+    }
+    let _ = fs.rename(f_tmp, f_req)
+
+    var tries = 0usize
+    while tries < 1000 {
+        if fs.exists(f_done) {
+            let bn = read_all(f_body, g_out[0..g_out.len])
+            if bn > 0 {
+                print("{}", str.from_bytes(g_out[0..bn as usize]))
+            }
+            var sb: [32]u8
+            let sn = read_all(f_st, sb[0..32])
+            var st = 500i64
+            if sn > 0 {
+                st = text.ParseInt(sb[0..sn as usize]) ?? 500i64
+            }
+            fs.unlink(f_body)
+            fs.unlink(f_st)
+            fs.unlink(f_done)
+            if st >= 200 && st < 300 { return 0 }
+            if st == 403 { return 43 }
+            if st == 402 { return 42 }
+            return 1
+        }
+        clock.sleep_ms(10u32)
+        tries = tries + 1
+    }
+    eprintln("{\"error\":\"egress timeout\"}")
+    return 124
+}
+
+func expand_listen_pod_ip(raw_listen: str, use_pod_ip: bool) -> str uses /env:ro {
+    let lb = raw_listen.as_bytes()
+    if lb.len == 0 { return raw_listen }
+    let starts_colon = lb[0] == 58u8
+    if !use_pod_ip && !starts_colon {
+        return raw_listen
+    }
+    var pod_ip = os.env("POD_IP") ?? ""
+    if pod_ip.len == 0 { pod_ip = "0.0.0.0" }
+    var port_slice = lb
+    if !starts_colon {
+        var col = -1i64
+        for k in 0usize..lb.len {
+            if lb[k] == 58u8 { col = k as i64 }
+        }
+        if col >= 0 { port_slice = lb[col as usize..lb.len] }
+        else { return raw_listen }
+    }
+    var p = b_copy(g_listen_buf[0..128], pod_ip.as_bytes())
+    p = p + b_copy(g_listen_buf[p..128], port_slice)
+    return str.from_bytes(g_listen_buf[0..p])
+}
+
+// Parses "<pod_prefix>:<headless_svc_fqdn>:<replicas>:<port>" using pod_name's trailing "-<ordinal>".
+func parse_statefulset_peers(
+    spec: str,
+    pod_name: str,
+    mut node_num_out: &mut u64,
+    mut peers: []mut str,
+    mut peer_cnt_out: &mut usize,
+) -> bool {
+    let sb = spec.as_bytes()
+    var c1 = -1i64
+    var c2 = -1i64
+    var c3 = -1i64
+    for k in 0usize..sb.len {
+        if sb[k] == 58u8 {
+            if c1 < 0 { c1 = k as i64 }
+            else if c2 < 0 { c2 = k as i64 }
+            else if c3 < 0 { c3 = k as i64; break }
+        }
+    }
+    if c1 <= 0 || c2 <= c1 + 1 || c3 <= c2 + 1 || (c3 as usize) + 1 >= sb.len {
+        return false
+    }
+    let prefix = sb[0..c1 as usize]
+    let fqdn = sb[(c1 as usize) + 1..c2 as usize]
+    let rep_b = sb[(c2 as usize) + 1..c3 as usize]
+    let port_b = sb[(c3 as usize) + 1..sb.len]
+    let replicas = text.ParseInt(rep_b) ?? 0i64
+    if replicas <= 0 { return false }
+
+    let pb = pod_name.as_bytes()
+    var dash = -1i64
+    for k in 0usize..pb.len {
+        if pb[k] == 45u8 { dash = k as i64 }
+    }
+    var ordinal = 0i64
+    if dash >= 0 && (dash as usize) + 1 < pb.len {
+        ordinal = text.ParseInt(pb[(dash as usize) + 1..pb.len]) ?? 0i64
+    }
+    if ordinal < 0 { ordinal = 0 }
+    *node_num_out = (ordinal as u64) + 1u64
+
+    var cnt = *peer_cnt_out
+    for idx in 0i64..replicas {
+        if idx == ordinal { continue }
+        if cnt >= 8 || cnt >= peers.len { break }
+        var p = b_copy(g_ss_peer_bufs[cnt][0..128], prefix)
+        if p < 128 { g_ss_peer_bufs[cnt][p] = 45u8; p = p + 1 }
+        var nb: [16]u8
+        let ib = text.FormatI64(idx, nb[0..16]) ?? b"0"
+        p = p + b_copy(g_ss_peer_bufs[cnt][p..128], ib)
+        if p < 128 { g_ss_peer_bufs[cnt][p] = 46u8; p = p + 1 }
+        p = p + b_copy(g_ss_peer_bufs[cnt][p..128], fqdn)
+        if p < 128 { g_ss_peer_bufs[cnt][p] = 58u8; p = p + 1 }
+        p = p + b_copy(g_ss_peer_bufs[cnt][p..128], port_b)
+        g_ss_peer_lens[cnt] = p
+        peers[cnt] = str.from_bytes(g_ss_peer_bufs[cnt][0..p])
+        cnt = cnt + 1
+    }
+    *peer_cnt_out = cnt
+    return true
+}
 
 func join_dir(dir: str, suf: []u8, mut buf: []mut u8) -> str {
     var pos = 0usize
@@ -79,13 +255,16 @@ func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> 
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <version|doctor|self-check|status|metrics|server|agent|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <version|doctor|self-check|status|metrics|server|agent|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
     if sub == "version" || sub == "--version" || sub == "-v" {
-        println("kudanetes v{} (k8d, pure-kuda 0.16.0, deltadb v0.6.0)", K8D_VERSION)
+        println("kudanetes v{} (k8d, pure-kuda 0.18.0, deltadb v0.6.0)", K8D_VERSION)
         return 0
+    }
+    if sub == "egress-call" {
+        return run_egress_call(argc)
     }
     if sub == "doctor" {
         let n = cluster.ProbeDoctorJSON(g_out[0..g_out.len])
@@ -98,15 +277,19 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.6.0, 9 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm verified)")
+        println("kudanetes self-check ok (deltadb-v0.6.0, 13 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks verified)")
         return 0
     }
 
     var dir = "."
     var format = "text"
     var listen = "127.0.0.1:6443"
+    var use_pod_ip = false
+    var pod_name = ""
+    var ss_peers_spec = ""
     var server_addr = ""
     var node_id = "worker-1"
+    var node_id_set = false
     var node_num = 1u64
     var token = ""
     var isolation = "oci"
@@ -148,6 +331,17 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
             i = i + 1
             if i >= argc { return 2 }
             listen = os.argv(i) }
+        else if flags && arg == "--use-pod-ip" {
+            use_pod_ip = true
+        }
+        else if flags && arg == "--pod-name" {
+            i = i + 1
+            if i >= argc { return 2 }
+            pod_name = os.argv(i) }
+        else if flags && arg == "--statefulset-peers" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ss_peers_spec = os.argv(i) }
         else if flags && arg == "--server" {
             i = i + 1
             if i >= argc { return 2 }
@@ -155,7 +349,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         else if flags && arg == "--node-id" {
             i = i + 1
             if i >= argc { return 2 }
-            node_id = os.argv(i) }
+            node_id = os.argv(i)
+            node_id_set = true }
         else if flags && arg == "--node-num" {
             i = i + 1
             if i >= argc { return 2 }
@@ -250,19 +445,40 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     if token.len == 0 {
         let env_tok = os.env("KUDANETES_TOKEN") ?? ""
         if env_tok.len > 0 { token = env_tok }
+        else {
+            let env_tok2 = os.env("K8D_CLUSTER_TOKEN") ?? ""
+            if env_tok2.len > 0 { token = env_tok2 }
+        }
+    }
+    if pod_name.len == 0 {
+        let env_pod = os.env("POD_NAME") ?? ""
+        if env_pod.len > 0 { pod_name = env_pod }
+    }
+    if !node_id_set {
+        let env_pod = os.env("POD_NAME") ?? ""
+        let env_node = os.env("NODE_NAME") ?? ""
+        if env_node.len > 0 { node_id = env_node }
+        else if env_pod.len > 0 { node_id = env_pod }
     }
 
     var cdbuf: [512]u8
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
 
     if sub == "server" || sub == "serve" {
-        cluster.InitRaftWithAddr(node_num, listen, token, peers[0..peer_cnt])
-        return cluster.ServeHTTP(cdir, listen)
+        let eff_listen = expand_listen_pod_ip(listen, use_pod_ip)
+        if ss_peers_spec.len > 0 {
+            var eff_pod = pod_name
+            if eff_pod.len == 0 { eff_pod = "k8d-server-0" }
+            let _ = parse_statefulset_peers(ss_peers_spec, eff_pod, &mut node_num, peers[0..8], &mut peer_cnt)
+        }
+        cluster.InitRaftWithAddr(node_num, eff_listen, token, peers[0..peer_cnt])
+        return cluster.ServeHTTP(cdir, eff_listen)
     }
     if sub == "agent" {
         var al = listen
         if al == "127.0.0.1:6443" { al = "127.0.0.1:7896" }
-        return cluster.ServeAgent(cdir, al, server_addr, node_id, isolation, capacity, token)
+        let eff_al = expand_listen_pod_ip(al, use_pod_ip)
+        return cluster.ServeAgent(cdir, eff_al, server_addr, node_id, isolation, capacity, token)
     }
 
     // Remote HTTP client mode (--server or KUDANETES_SERVER) with automatic 307 Raft leader redirect.

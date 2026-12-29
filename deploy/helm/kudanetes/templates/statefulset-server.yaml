@@ -32,23 +32,15 @@ spec:
         - name: k8d-server
           image: {{ include "kudanetes.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/bin/sh", "-c"]
+          command: ["/usr/local/bin/kudanetes"]
           args:
-            - |
-              ORDINAL="${POD_NAME##*-}"
-              NODE_NUM="$((ORDINAL + 1))"
-              PEERS=""
-              for i in $(seq 0 {{ sub (int .Values.controlPlane.replicas) 1 }}); do
-                if [ "$i" != "$ORDINAL" ]; then
-                  PEERS="$PEERS --peer {{ include "kudanetes.fullname" . }}-server-${i}.{{ include "kudanetes.fullname" . }}-raft.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.controlPlane.port }}"
-                fi
-              done
-              exec /usr/local/bin/kudanetes server \
-                --dir /var/lib/kudanetes \
-                --listen 0.0.0.0:{{ .Values.controlPlane.port }} \
-                --node-num "${NODE_NUM}" \
-                --token "${K8D_CLUSTER_TOKEN}" \
-                ${PEERS}
+            - "server"
+            - "--dir"
+            - "/var/lib/kudanetes"
+            - "--listen"
+            - "0.0.0.0:{{ .Values.controlPlane.port }}"
+            - "--statefulset-peers"
+            - "{{ include "kudanetes.fullname" . }}-server:{{ include "kudanetes.fullname" . }}-raft.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.controlPlane.replicas }}:{{ .Values.controlPlane.port }}"
           env:
             - name: POD_NAME
               valueFrom:

@@ -1,0 +1,288 @@
+#!/usr/bin/env -S kuda run
+// Pure-Kuda build, test, e2e, and multi-arch release script for Kudanetes (k8d).
+// Zero .sh, zero .py, zero external sha256sum/cp tools.
+// Usage: kuda run build.kd -- <build|test|e2e|release|all|clean>
+pkg main
+
+import (
+    std.crypto
+)
+
+var g_out: [65536]u8
+var g_io: [65536]u8
+var g_bin: [4194304]u8
+var g_sums: [4096]u8
+
+func b_put(mut dst: []mut u8, pos: usize, src: []u8) -> usize {
+    var n = src.len
+    if pos + n > dst.len {
+        if pos >= dst.len { return dst.len }
+        n = dst.len - pos
+    }
+    for i in 0usize..n { dst[pos + i] = src[i] }
+    return pos + n
+}
+
+var g_kuda_path: [512]u8
+
+func kuda_bin() -> str uses /env:ro, /fs:ro {
+    let env_k = os.env("KUDA") ?? ""
+    if env_k.len > 0 { return env_k }
+    let home = os.env("HOME") ?? ""
+    if home.len > 0 {
+        var p = b_put(g_kuda_path[0..512], 0, home.as_bytes())
+        p = b_put(g_kuda_path[0..512], p, b"/.local/bin/kuda")
+        let cand = str.from_bytes(g_kuda_path[0..p])
+        if fs.exists(cand) { return cand }
+    }
+    if fs.exists("/usr/local/bin/kuda") { return "/usr/local/bin/kuda" }
+    if fs.exists("/usr/bin/kuda") { return "/usr/bin/kuda" }
+    return "kuda"
+}
+
+func copy_exec_file(src: str, dst: str) -> bool uses /fs:rw {
+    let fd = fs.open_ro(src) ?? -1i32
+    if fd < 0 { return false }
+    let sz = fs.fsize(fd) ?? 0u64
+    if sz == 0u64 || sz > (g_bin.len as u64) {
+        fs.close(fd)
+        return false
+    }
+    let n = sz as usize
+    var off = 0usize
+    while off < n {
+        let got = fs.pread(fd, off as u64, g_bin[off..n]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            return false
+        }
+        off = off + got
+    }
+    fs.close(fd)
+    fs.unlink(dst)
+    let wr = fs.create_executable(dst, g_bin[0..n]) ?? 0usize
+    return wr == n
+}
+
+func file_sha256_hex(path: str, mut out64: []mut u8) -> bool uses /fs:ro {
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return false }
+    let sz = fs.fsize(fd) ?? 0u64
+    var st: crypto.Sha256State
+    crypto.Sha256Init(&mut st)
+    var off = 0u64
+    while off < sz {
+        var want = g_io.len
+        if sz - off < (want as u64) { want = (sz - off) as usize }
+        let got = fs.pread(fd, off, g_io[0..want]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            return false
+        }
+        crypto.Sha256Update(&mut st, g_io[0..got])
+        off = off + (got as u64)
+    }
+    fs.close(fd)
+    var dig: crypto.Sha256Digest
+    crypto.Sha256Final(&mut st, &mut dig)
+    let hex = b"0123456789abcdef"
+    for i in 0usize..32 {
+        let b = dig.bytes[i]
+        out64[i * 2] = hex[(b >> 4) as usize]
+        out64[i * 2 + 1] = hex[(b & 15u8) as usize]
+    }
+    return true
+}
+
+func run_step(bin: str, args: []str, timeout_ms: u32) -> i32 uses /proc:exec, /io/stdout:wo, /io/stderr:wo {
+    var n = 0usize
+    let rc = proc.run(bin, args, b"", g_out[0..g_out.len], &mut n, timeout_ms) ?? -1i32
+    if n > 0 {
+        if rc == 0 { print("{}", str.from_bytes(g_out[0..n])) }
+        else { eprintln("{}", str.from_bytes(g_out[0..n])) }
+    } else if rc != 0 {
+        eprintln("build.kd: command failed bin={} rc={}", bin, rc)
+    }
+    return rc
+}
+
+func cmd_build() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let kuda = kuda_bin()
+    let _ = fs.mkdir_all("dist")
+    var cargs: [3]str
+    cargs[0] = "check"
+    cargs[1] = "--no-cache"
+    cargs[2] = "./cmd/kudanetes"
+    if run_step(kuda, cargs[0..3], 120000u32) != 0 {
+        eprintln("build.kd: check failed")
+        return 1
+    }
+    var bargs: [5]str
+    bargs[0] = "build"
+    bargs[1] = "--no-cache"
+    bargs[2] = "-o"
+    bargs[3] = "dist/kudanetes"
+    bargs[4] = "./cmd/kudanetes"
+    if run_step(kuda, bargs[0..5], 120000u32) != 0 {
+        eprintln("build.kd: build failed")
+        return 1
+    }
+    if !copy_exec_file("dist/kudanetes", "dist/k8d") {
+        eprintln("build.kd: failed to copy dist/kudanetes -> dist/k8d")
+        return 1
+    }
+    println("build.kd: built dist/kudanetes and dist/k8d")
+    return 0
+}
+
+func cmd_test() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if !fs.exists("dist/kudanetes") {
+        if cmd_build() != 0 { return 1 }
+    }
+    var sargs: [1]str
+    sargs[0] = "self-check"
+    if run_step("./dist/kudanetes", sargs[0..1], 30000u32) != 0 {
+        eprintln("build.kd: self-check failed")
+        return 1
+    }
+    let kuda = kuda_bin()
+    var bargs: [5]str
+    bargs[0] = "build"
+    bargs[1] = "--no-cache"
+    bargs[2] = "-o"
+    bargs[3] = "/tmp/kudanetes-unit-tests"
+    bargs[4] = "tests/unit_test.kd"
+    if run_step(kuda, bargs[0..5], 120000u32) != 0 {
+        eprintln("build.kd: unit test build failed")
+        return 1
+    }
+    var empty: [1]str
+    if run_step("/tmp/kudanetes-unit-tests", empty[0..0], 60000u32) != 0 {
+        eprintln("build.kd: unit tests failed")
+        return 1
+    }
+    return 0
+}
+
+func cmd_e2e() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    if !fs.exists("dist/kudanetes") {
+        if cmd_build() != 0 { return 1 }
+    }
+    let kuda = kuda_bin()
+    var bargs: [5]str
+    bargs[0] = "build"
+    bargs[1] = "--no-cache"
+    bargs[2] = "-o"
+    bargs[3] = "/tmp/kudanetes-e2e-tests"
+    bargs[4] = "tests/e2e_test.kd"
+    if run_step(kuda, bargs[0..5], 120000u32) != 0 {
+        eprintln("build.kd: e2e test build failed")
+        return 1
+    }
+    var eargs: [2]str
+    eargs[0] = "--binary"
+    eargs[1] = "./dist/kudanetes"
+    if run_step("/tmp/kudanetes-e2e-tests", eargs[0..2], 180000u32) != 0 {
+        eprintln("build.kd: e2e tests failed")
+        return 1
+    }
+    return 0
+}
+
+func cmd_release() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    let kuda = kuda_bin()
+    let _ = fs.mkdir_all("dist/release")
+    var plats: [2]str
+    plats[0] = "--platform=linux/amd64"
+    plats[1] = "--platform=linux/arm64"
+    var outs_k8s: [2]str
+    outs_k8s[0] = "dist/release/kudanetes-linux-amd64"
+    outs_k8s[1] = "dist/release/kudanetes-linux-arm64"
+    var outs_k8d: [2]str
+    outs_k8d[0] = "dist/release/k8d-linux-amd64"
+    outs_k8d[1] = "dist/release/k8d-linux-arm64"
+    var names_k8s: [2]str
+    names_k8s[0] = "kudanetes-linux-amd64"
+    names_k8s[1] = "kudanetes-linux-arm64"
+    var names_k8d: [2]str
+    names_k8d[0] = "k8d-linux-amd64"
+    names_k8d[1] = "k8d-linux-arm64"
+
+    var spos = 0usize
+    for i in 0usize..2 {
+        fs.unlink(outs_k8s[i])
+        fs.unlink(outs_k8d[i])
+        var bargs: [6]str
+        bargs[0] = "build"
+        bargs[1] = "--no-cache"
+        bargs[2] = plats[i]
+        bargs[3] = "-o"
+        bargs[4] = outs_k8s[i]
+        bargs[5] = "./cmd/kudanetes"
+        if run_step(kuda, bargs[0..6], 180000u32) != 0 {
+            eprintln("build.kd: release build failed for {}", plats[i])
+            return 1
+        }
+        if !copy_exec_file(outs_k8s[i], outs_k8d[i]) {
+            eprintln("build.kd: failed to copy {} -> {}", outs_k8s[i], outs_k8d[i])
+            return 1
+        }
+        var hex64: [64]u8
+        if !file_sha256_hex(outs_k8s[i], hex64[0..64]) {
+            eprintln("build.kd: sha256 failed for {}", outs_k8s[i])
+            return 1
+        }
+        spos = b_put(g_sums[0..g_sums.len], spos, hex64[0..64])
+        spos = b_put(g_sums[0..g_sums.len], spos, b"  ")
+        spos = b_put(g_sums[0..g_sums.len], spos, names_k8s[i].as_bytes())
+        spos = b_put(g_sums[0..g_sums.len], spos, b"\n")
+        spos = b_put(g_sums[0..g_sums.len], spos, hex64[0..64])
+        spos = b_put(g_sums[0..g_sums.len], spos, b"  ")
+        spos = b_put(g_sums[0..g_sums.len], spos, names_k8d[i].as_bytes())
+        spos = b_put(g_sums[0..g_sums.len], spos, b"\n")
+    }
+    let _ = fs.write_file("dist/release/SHA256SUMS", g_sums[0..spos])
+    print("{}", str.from_bytes(g_sums[0..spos]))
+    println("build.kd: release complete in dist/release")
+    return 0
+}
+
+func cmd_clean() -> i32 uses /fs:rw, /io/stdout:wo {
+    fs.unlink("dist/kudanetes")
+    fs.unlink("dist/k8d")
+    fs.unlink("dist/release/kudanetes-linux-amd64")
+    fs.unlink("dist/release/kudanetes-linux-arm64")
+    fs.unlink("dist/release/k8d-linux-amd64")
+    fs.unlink("dist/release/k8d-linux-arm64")
+    fs.unlink("dist/release/SHA256SUMS")
+    let _ = fs.rmdir("dist/release")
+    let _ = fs.rmdir("dist")
+    println("build.kd: cleaned dist artifacts")
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var target = "build"
+    let argc = os.argc()
+    if argc >= 2 {
+        var idx = 1usize
+        if os.argv(idx) == "--" && argc >= 3 {
+            idx = 2usize
+        }
+        target = os.argv(idx)
+    }
+    if target == "build" { return cmd_build() }
+    if target == "test" { return cmd_test() }
+    if target == "e2e" { return cmd_e2e() }
+    if target == "release" { return cmd_release() }
+    if target == "clean" { return cmd_clean() }
+    if target == "all" {
+        if cmd_build() != 0 { return 1 }
+        if cmd_test() != 0 { return 1 }
+        if cmd_e2e() != 0 { return 1 }
+        if cmd_release() != 0 { return 1 }
+        return 0
+    }
+    eprintln("usage: kuda run build.kd -- <build|test|e2e|release|all|clean>")
+    return 2
+}

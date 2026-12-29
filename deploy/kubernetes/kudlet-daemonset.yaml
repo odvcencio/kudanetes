@@ -19,19 +19,22 @@ spec:
     spec:
       containers:
         - name: kudlet
-          image: ghcr.io/odvcencio/kudanetes:v0.3.0
+          image: ghcr.io/odvcencio/kudanetes:v0.4.0
           imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "-c"]
+          command: ["/usr/local/bin/kudanetes"]
           args:
-            - |
-              exec /usr/local/bin/kudanetes agent \
-                --dir /var/lib/kudanetes \
-                --server k8d-api.kudanetes-system.svc.cluster.local:6443 \
-                --listen "${POD_IP}:7896" \
-                --node-id "${NODE_NAME}" \
-                --isolation namespace \
-                --capacity 16 \
-                --token "${K8D_CLUSTER_TOKEN}"
+            - "agent"
+            - "--dir"
+            - "/var/lib/kudanetes"
+            - "--server"
+            - "k8d-api.kudanetes-system.svc.cluster.local:6443"
+            - "--use-pod-ip"
+            - "--listen"
+            - ":7896"
+            - "--isolation"
+            - "namespace"
+            - "--capacity"
+            - "16"
           env:
             - name: NODE_NAME
               valueFrom:

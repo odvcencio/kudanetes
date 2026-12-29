@@ -69,6 +69,8 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro {
     let has_kvm = fs.exists("/dev/kvm")
     let has_cgroup = fs.exists("/sys/fs/cgroup/cgroup.controllers")
     let has_overlay = fs.exists("/usr/bin/fuse-overlayfs") && fs.exists("/usr/bin/fusermount3")
+    // TODO(v0.4-phase2): call proc.cell_landlock() once native backend lowers it (KD2415 in kuda 0.18.0).
+    let landlock_abi = 0i32
     var def_iso = b"local"
     if has_crun { def_iso = b"oci" }
     else if has_unshare { def_iso = b"namespace" }
@@ -85,6 +87,8 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro {
     json.BoolVal(&mut w, dst, criu_ok)
     json.Key(&mut w, dst, b"cells_runtime")
     json.BoolVal(&mut w, dst, has_cells)
+    json.Key(&mut w, dst, b"landlock_abi")
+    json.I64Val(&mut w, dst, landlock_abi as i64)
     json.Key(&mut w, dst, b"user_namespaces")
     json.BoolVal(&mut w, dst, has_unshare)
     json.Key(&mut w, dst, b"network_isolation")
@@ -246,6 +250,16 @@ func PrepareCrunBundle(
         let _ = fs.mkdir_all(sp)
     }
 
+    var self_exe_b: [512]u8
+    let self_exe = os.self_exe(self_exe_b[0..512])
+    let has_self_exe = self_exe.len > 0 && fs.exists(self_exe)
+    if has_self_exe {
+        let k8d_mp = c_join(oci_dir, "rootfs/run/k8d/k8d", g_oci_path2[0..512])
+        if !fs.exists(k8d_mp) {
+            let _ = fs.write_file(k8d_mp, b"")
+        }
+    }
+
     var eg_dir_b: [512]u8
     let eg_dir_n = PrepareActorEgressSpool(cluster_dir, actor_id, eg_dir_b[0..512])
     let eg_abs = abs_path_for_mount(str.from_bytes(eg_dir_b[0..eg_dir_n]), g_oci_eg_abs[0..640])
@@ -300,6 +314,9 @@ func PrepareCrunBundle(
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_ISOLATION=oci")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_DIR=/run/k8d/egress")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_CALL=/run/k8d/egress/call")
+    if has_self_exe {
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_BIN=/run/k8d/k8d")
+    }
     for i in 0usize..env_extras.len {
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], env_extras[i].as_bytes())
     }
@@ -390,6 +407,23 @@ func PrepareCrunBundle(
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rw")
     json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    if has_self_exe {
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/run/k8d/k8d")
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"bind")
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], self_exe.as_bytes())
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+        json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"ro")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nosuid")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nodev")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
+        json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    }
     json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
 
     // Linux rootless user + pid + ipc + uts + mount (+ network when airgapped).
@@ -639,7 +673,7 @@ func session_cid_path(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> st
     return c_join(base, ".sess.cid", dst)
 }
 
-func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return -1 }
     var cid_path_b: [512]u8

@@ -29,17 +29,20 @@ spec:
         - name: kudlet
           image: {{ include "kudanetes.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/bin/sh", "-c"]
+          command: ["/usr/local/bin/kudanetes"]
           args:
-            - |
-              exec /usr/local/bin/kudanetes agent \
-                --dir /var/lib/kudanetes \
-                --server {{ include "kudanetes.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }} \
-                --listen "${POD_IP}:{{ .Values.worker.port }}" \
-                --node-id "${POD_NAME}" \
-                --isolation {{ .Values.worker.isolation }} \
-                --capacity {{ .Values.worker.capacity }} \
-                --token "${K8D_CLUSTER_TOKEN}"
+            - "agent"
+            - "--dir"
+            - "/var/lib/kudanetes"
+            - "--server"
+            - "{{ include "kudanetes.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}"
+            - "--use-pod-ip"
+            - "--listen"
+            - ":{{ .Values.worker.port }}"
+            - "--isolation"
+            - {{ .Values.worker.isolation | quote }}
+            - "--capacity"
+            - {{ .Values.worker.capacity | quote }}
           env:
             - name: POD_NAME
               valueFrom:

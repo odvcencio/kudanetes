@@ -560,7 +560,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.3.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.4.0\"}")
             net.close(conn)
             continue
         }
@@ -584,7 +584,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
 
         // Token auth on mutating/raft/mcp routes when configured.
-        let needs_auth = req.method == http.Method.Post
+        // POST /api/v1/webhooks/<name> authenticates via HMAC-SHA256 instead of Bearer token.
+        let needs_auth = req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")
         if needs_auth && g_raft.TokenLen > 0 {
             if !verify_request_token(g_srv_req[0..g_srv_req.len], req.headersOff) {
                 let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
@@ -689,6 +690,22 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 }
                 let _ = http.SendBytes(conn, 200, ct_b[0..ct_n], b"", g_art_blob[0..bn as usize])
             }
+        } else if ps == "/api/v1/webhooks" && req.method == http.Method.Get {
+            let wn = WriteResourceJSON(&t, "webhooks", g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..wn])
+        } else if str.starts_with(ps, "/api/v1/webhooks/") && req.method == http.Method.Post {
+            let wname = str.slice(ps, 17, ps.len)
+            var sig = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Hub-Signature-256")
+            if sig.len == 0 {
+                sig = http.Header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Signature-256")
+            }
+            var wst = 500i32
+            let wn = TriggerWebhookHTTP(cluster_dir, &mut t, wname.as_bytes(), sig, req.body, now_ms, g_http_resp[0..g_http_resp.len], &mut wst)
+            let _ = Save(cluster_dir)
+            if t.Revision != prev_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+            }
+            let _ = http.SendJSON(conn, wst, b"", g_http_resp[0..wn])
         } else if str.starts_with(ps, "/api/v1/") && req.method == http.Method.Get {
             let kind = str.slice(ps, 8, ps.len)
             let n = WriteResourceJSON(&t, kind, g_http_resp[0..g_http_resp.len])

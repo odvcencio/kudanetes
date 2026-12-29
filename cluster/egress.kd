@@ -1,25 +1,26 @@
 // Kernel-enforced airgapped L7 egress gateway: parses target URL/CONNECT host,
 // enforces Gateway allowlist (EUS5102) and exact micro-USD budget (EUS5101),
-// records watch audit events, and forwards allowed HTTP requests.
+// records watch audit events, and forwards allowed HTTP/HTTPS requests purely in Kuda.
+// Zero /usr/bin/curl, zero /bin/chmod, zero /proc:exec.
 pkg cluster
 
 import (
     deltadb.storage
+    std.https
     std.json
     std.text
 )
 
+var g_egress_https: https.Client
 var g_egress_resp: [131072]u8
 var g_egress_hdrs: [8192]u8
 var g_egress_spool_req: [16384]u8
 var g_egress_spool_resp: [131072]u8
-var g_egress_curl_out: [131072]u8
 var g_egress_p1: [512]u8
 var g_egress_p2: [512]u8
 var g_egress_p3: [512]u8
 var g_egress_p4: [512]u8
 var g_egress_p5: [512]u8
-var g_egress_chdr: [16][384]u8
 
 func hex_nibble(b: u8) -> i32 {
     if b >= 48u8 && b <= 57u8 { return (b - 48u8) as i32 }
@@ -191,46 +192,6 @@ func BuildGatewaySecretHeaders(secrets_csv: []u8, mut hdr_out: []mut u8) -> usiz
     return pos
 }
 
-func build_curl_secret_headers(secrets_csv: []u8, mut out_strs: []mut str) -> usize uses /env:ro {
-    var cnt = 0usize
-    var sc = 0usize
-    while sc < secrets_csv.len && cnt < out_strs.len && cnt < 16 {
-        while sc < secrets_csv.len && (secrets_csv[sc] == 32u8 || secrets_csv[sc] == 44u8) { sc = sc + 1 }
-        var se = sc
-        while se < secrets_csv.len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
-        if se > sc {
-            let tok = secrets_csv[sc..se]
-            var col = -1i64
-            for k in 0usize..tok.len {
-                if tok[k] == 58u8 { col = k as i64; break }
-            }
-            if col > 0 && (col as usize) + 1 < tok.len {
-                let hname = tok[0..col as usize]
-                let ename = tok[(col as usize) + 1..tok.len]
-                let sval = os.env(str.from_bytes(ename)) ?? ""
-                if sval.len > 0 {
-                    let sb = sval.as_bytes()
-                    var p = 0usize
-                    if ascii_eq_fold(hname, b"Bearer") {
-                        p = c_copy(g_egress_chdr[cnt][0..384], b"Authorization: Bearer ")
-                    } else if ascii_eq_fold(hname, b"Authorization") && !has_byte(sb, 32u8) {
-                        p = c_copy(g_egress_chdr[cnt][0..384], hname)
-                        p = p + c_copy(g_egress_chdr[cnt][p..384], b": Bearer ")
-                    } else {
-                        p = c_copy(g_egress_chdr[cnt][0..384], hname)
-                        p = p + c_copy(g_egress_chdr[cnt][p..384], b": ")
-                    }
-                    p = p + c_copy(g_egress_chdr[cnt][p..384], sb)
-                    out_strs[cnt] = str.from_bytes(g_egress_chdr[cnt][0..p])
-                    cnt = cnt + 1
-                }
-            }
-        }
-        sc = se + 1
-    }
-    return cnt
-}
-
 func EgressForwardHTTPEx(
     t: &mut Tables,
     gw_name: []u8,
@@ -238,10 +199,10 @@ func EgressForwardHTTPEx(
     target_url: []u8,
     cost_micros: i64,
     req_body: []u8,
-    live_curl: bool,
+    live_https: bool,
     mut resp_out: []mut u8,
     mut http_status_out: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /proc:exec, /env:ro, /clock:ro {
+) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro {
     *http_status_out = 500
     let grow = FindRowByKey(t.Gateways, gw_name)
     if grow < 0 {
@@ -322,49 +283,30 @@ func EgressForwardHTTPEx(
         return c_copy(resp_out, g_egress_resp[0..rn])
     }
 
-    // DNS / HTTPS upstream forwarding via host curl when live_curl is requested.
-    if live_curl && fs.exists("/usr/bin/curl") {
-        var chdrs: [16]str
-        let chn = build_curl_secret_headers(secrets_buf[0..slen], chdrs[0..16])
-        var cargs: [64]str
-        var ca = 0usize
-        cargs[ca] = "-sS"; ca = ca + 1
-        cargs[ca] = "-w"; ca = ca + 1
-        cargs[ca] = "\n%{http_code}"; ca = ca + 1
-        cargs[ca] = "-X"; ca = ca + 1
-        cargs[ca] = str.from_bytes(eff_method); ca = ca + 1
-        cargs[ca] = "--max-time"; ca = ca + 1
-        cargs[ca] = "15"; ca = ca + 1
-        for hi in 0usize..chn {
-            if ca + 2 < 60 {
-                cargs[ca] = "-H"; ca = ca + 1
-                cargs[ca] = chdrs[hi]; ca = ca + 1
-            }
+    // Pure-Kuda TLS 1.3 HTTPS forwarding via std.https.Do (zero /usr/bin/curl).
+    if live_https && target_url.len >= 8 && c_eq(target_url[0..8], b"https://") {
+        let dres = https.Do(&mut g_egress_https, eff_method, target_url, g_egress_hdrs[0..extra_n], req_body)
+        if dres.err != 0 {
+            *http_status_out = 502
+            return c_copy(resp_out, b"{\"error\":\"upstream https egress failed\"}")
         }
-        if req_body.len > 0 && ca + 2 < 62 {
-            cargs[ca] = "--data-binary"; ca = ca + 1
-            cargs[ca] = "@-"; ca = ca + 1
+        let status_code = dres.val as i32
+        var total = 0usize
+        var read_ok = true
+        while total < g_egress_resp.len {
+            let rres = https.Read(&mut g_egress_https, g_egress_resp[total..g_egress_resp.len])
+            if rres.err != 0 { read_ok = false; break }
+            if rres.val == 0 { break }
+            total = total + rres.val
         }
-        cargs[ca] = str.from_bytes(target_url); ca = ca + 1
-        var cn = 0usize
-        let rc = proc.run("/usr/bin/curl", cargs[0..ca], req_body, g_egress_curl_out[0..g_egress_curl_out.len], &mut cn, 20000) ?? -1i32
-        if rc == 0 && cn >= 4 {
-            var nl = -1i64
-            var k = cn
-            while k > 0 {
-                k = k - 1
-                if g_egress_curl_out[k] == 10u8 { nl = k as i64; break }
-            }
-            if nl >= 0 {
-                let st_raw = g_egress_curl_out[(nl as usize) + 1..cn]
-                let code = (text.ParseInt(st_raw) ?? 200i64) as i32
-                RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
-                *http_status_out = code
-                return c_copy(resp_out, g_egress_curl_out[0..nl as usize])
-            }
+        https.Close(&mut g_egress_https)
+        if !read_ok {
+            *http_status_out = 502
+            return c_copy(resp_out, b"{\"error\":\"upstream https read failed\"}")
         }
-        *http_status_out = 502
-        return c_copy(resp_out, b"{\"error\":\"upstream curl egress failed\"}")
+        RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
+        *http_status_out = status_code
+        return c_copy(resp_out, g_egress_resp[0..total])
     }
 
     RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
@@ -392,7 +334,7 @@ func EgressForwardHTTP(
     req_body: []u8,
     mut resp_out: []mut u8,
     mut http_status_out: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /proc:exec, /env:ro, /clock:ro {
+) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro {
     return EgressForwardHTTPEx(t, gw_name, method, target_url, cost_micros, req_body, false, resp_out, http_status_out)
 }
 
@@ -403,27 +345,22 @@ func actor_egress_dir(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> st
     return c_join(base, "egress", dst)
 }
 
-// PrepareActorEgressSpool creates <actor_dir>/egress and drops a zero-dep /bin/sh
-// client helper so airgapped containers (lo only, zero NICs) can invoke the host
-// Gateway proxy with out-of-band secret injection and exact micro-USD budgets.
-func PrepareActorEgressSpool(cluster_dir: str, actor_id: []u8, mut dir_out: []mut u8) -> usize uses /fs:rw, /proc:exec {
+// PrepareActorEgressSpool creates <actor_dir>/egress and drops an executable helper
+// via fs.create_executable (zero /bin/chmod, zero /proc:exec) that delegates to the
+// bind-mounted /run/k8d/k8d egress-call subcommand when present.
+func PrepareActorEgressSpool(cluster_dir: str, actor_id: []u8, mut dir_out: []mut u8) -> usize uses /fs:rw {
     let edir = actor_egress_dir(cluster_dir, actor_id, g_egress_p1[0..512])
     let _ = fs.mkdir_all(edir)
     let call_path = c_join(edir, "call", g_egress_p2[0..512])
     if !fs.exists(call_path) {
-        let script = b"#!/bin/sh\nset -eu\nD=\"${KUDANETES_EGRESS_DIR:-/run/k8d/egress}\"\nM=\"${1:-GET}\"\nU=\"${2:-}\"\nC=\"${3:-0}\"\nB=\"${4:-}\"\nrm -f \"$D/resp.body\" \"$D/resp.status\" \"$D/resp.done\"\nprintf '{\"method\":\"%s\",\"url\":\"%s\",\"cost_micros\":%s,\"body\":\"%s\"}' \"$M\" \"$U\" \"$C\" \"$B\" > \"$D/req.tmp\"\nmv \"$D/req.tmp\" \"$D/req.json\"\ni=0\nwhile [ \"$i\" -lt 1000 ]; do\n  if [ -f \"$D/resp.done\" ]; then\n    cat \"$D/resp.body\" 2>/dev/null || true\n    ST=$(cat \"$D/resp.status\" 2>/dev/null || echo 500)\n    rm -f \"$D/resp.body\" \"$D/resp.status\" \"$D/resp.done\"\n    case \"$ST\" in 2??) exit 0 ;; 403) exit 43 ;; 402) exit 42 ;; *) exit 1 ;; esac\n  fi\n  i=$((i + 1))\n  sleep 0.01 2>/dev/null || true\ndone\necho '{\"error\":\"egress timeout\"}' >&2\nexit 124\n"
-        let _ = fs.write_file(call_path, script)
-        var ch: [2]str
-        ch[0] = "0755"
-        ch[1] = call_path
-        var n = 0usize
-        let _ = proc.run("/bin/chmod", ch[0..2], b"", g_egress_curl_out[0..256], &mut n, 2000) ?? -1i32
+        let script = b"#!/bin/sh\nif [ -x /run/k8d/k8d ]; then\n  exec /run/k8d/k8d egress-call \"$@\"\nfi\nset -eu\nD=\"${KUDANETES_EGRESS_DIR:-/run/k8d/egress}\"\nM=\"${1:-GET}\"\nU=\"${2:-}\"\nC=\"${3:-0}\"\nB=\"${4:-}\"\nrm -f \"$D/resp.body\" \"$D/resp.status\" \"$D/resp.done\"\nprintf '{\"method\":\"%s\",\"url\":\"%s\",\"cost_micros\":%s,\"body\":\"%s\"}' \"$M\" \"$U\" \"$C\" \"$B\" > \"$D/req.tmp\"\nmv \"$D/req.tmp\" \"$D/req.json\"\ni=0\nwhile [ \"$i\" -lt 1000 ]; do\n  if [ -f \"$D/resp.done\" ]; then\n    cat \"$D/resp.body\" 2>/dev/null || true\n    ST=$(cat \"$D/resp.status\" 2>/dev/null || echo 500)\n    rm -f \"$D/resp.body\" \"$D/resp.status\" \"$D/resp.done\"\n    case \"$ST\" in 2??) exit 0 ;; 403) exit 43 ;; 402) exit 42 ;; *) exit 1 ;; esac\n  fi\n  i=$((i + 1))\n  sleep 0.01 2>/dev/null || true\ndone\necho '{\"error\":\"egress timeout\"}' >&2\nexit 124\n"
+        let _ = fs.create_executable(call_path, script)
     }
     return c_copy(dir_out, edir.as_bytes())
 }
 
 // ServiceActorEgressSpool services one pending request from an actor's /run/k8d/egress spool.
-func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -> bool uses /fs:rw, /net:rw, /proc:exec, /env:ro, /clock:ro {
+func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro {
     let edir = actor_egress_dir(cluster_dir, actor_id, g_egress_p1[0..512])
     let req_path = c_join(edir, "req.json", g_egress_p2[0..512])
     if !fs.exists(req_path) { return false }

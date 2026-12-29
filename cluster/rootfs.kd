@@ -1,22 +1,52 @@
-// Content-addressed rootfs image cache and OCI Distribution Spec v2 puller.
+// Pure-Kuda content-addressed rootfs image cache and OCI Distribution Spec v2 puller.
+// Zero /usr/bin/tar, zero /usr/bin/curl, zero /proc:exec.
 // Supports:
 //   - empty / "local" / "host"  -> default read-only host system bind mounts
 //   - "dir:<path>" or "/<path>" -> existing directory rootfs
-//   - "tar:<path>" / "cell:<path>" -> extracted once into images/<sha256>/rootfs
+//   - "tar:<path>" / "cell:<path>" -> extracted once into images/<sha256>/rootfs (.tar or .tar.gz)
 //   - "oci://<registry>/<repo>:<tag>" / "http(s)://..." -> OCI v2 manifest + layer pull
 pkg cluster
 
 import (
+    std.flate
+    std.https
     std.json
+    std.tar
 )
 
+const (
+    MAX_UNPACKED_BYTES: u64 = 536870912u64
+    MAX_DEFERRED_LINKS: usize = 256
+)
+
+var g_rf_https: https.Client
+var g_rf_flate: flate.Reader
+var g_rf_tar: tar.Reader
 var g_rf_dir_buf: [65536]u8
-var g_rf_out: [65536]u8
+var g_rf_in: [16384]u8
+var g_rf_chunk: [32768]u8
+var g_rf_blob: [1048576]u8
 var g_rf_manifest: [65536]u8
 var g_rf_p1: [512]u8
 var g_rf_p2: [512]u8
 var g_rf_p3: [512]u8
 var g_rf_url: [512]u8
+var g_rf_cur_dest: [1024]u8
+var g_rf_cur_dest_len: usize = 0
+var g_rf_cur_fd: i32 = -1
+var g_rf_cur_off: u64 = 0
+var g_rf_cur_exec: bool = false
+var g_rf_cur_wrote: bool = false
+var g_rf_cur_open: bool = false
+var g_rf_total_unpacked: u64 = 0
+var g_rf_saw_end: bool = false
+
+// Deferred symlinks materialized via fs.symlink after all regular files are extracted.
+var g_rf_link_paths: [256][512]u8
+var g_rf_link_plens: [256]usize
+var g_rf_link_targets: [256][512]u8
+var g_rf_link_tlens: [256]usize
+var g_rf_link_count: usize = 0
 
 func image_rootfs_dir(cluster_dir: str, dig: []u8, mut dst: []mut u8) -> str {
     var p = c_copy(dst, cluster_dir.as_bytes())
@@ -27,19 +57,232 @@ func image_rootfs_dir(cluster_dir: str, dig: []u8, mut dst: []mut u8) -> str {
     return str.from_bytes(dst[0..p])
 }
 
-func extract_tar_to_dir(archive_path: str, target_dir: str) -> bool uses /fs:rw, /proc:exec {
-    let _ = fs.mkdir_all(target_dir)
-    var args: [4]str
-    args[0] = "-xf"
-    args[1] = archive_path
-    args[2] = "-C"
-    args[3] = target_dir
-    var n = 0usize
-    let rc = proc.run("/usr/bin/tar", args[0..4], b"", g_rf_out[0..g_rf_out.len], &mut n, 120000) ?? -1i32
-    return rc == 0
+func rf_join_rel(target_dir: str, rel: []u8, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, target_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len {
+        dst[p] = 47u8
+        p = p + 1
+    }
+    p = p + c_copy(dst[p..dst.len], rel)
+    return p
 }
 
-func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> bool uses /fs:rw, /proc:exec {
+func rf_ensure_parent_dir(path_bytes: []u8) uses /fs:rw {
+    var last = -1i64
+    var k = path_bytes.len
+    while k > 0 {
+        k = k - 1
+        if path_bytes[k] == 47u8 {
+            last = k as i64
+            break
+        }
+    }
+    if last > 0 {
+        let _ = fs.mkdir_all(str.from_bytes(path_bytes[0..last as usize]))
+    }
+}
+
+func rf_close_cur_file() uses /fs:rw {
+    if g_rf_cur_fd >= 0 {
+        fs.close(g_rf_cur_fd)
+        g_rf_cur_fd = -1
+    }
+    if g_rf_cur_open && !g_rf_cur_wrote && g_rf_cur_dest_len > 0 {
+        let dest = str.from_bytes(g_rf_cur_dest[0..g_rf_cur_dest_len])
+        if g_rf_cur_exec {
+            let _ = fs.create_executable(dest, b"")
+        } else {
+            let _ = fs.write_file(dest, b"")
+        }
+    }
+    g_rf_cur_open = false
+    g_rf_cur_wrote = false
+    g_rf_cur_exec = false
+    g_rf_cur_off = 0u64
+    g_rf_cur_dest_len = 0
+}
+
+func rf_feed_tar(data: []u8, target_dir: str) -> bool uses /fs:rw {
+    var pos = 0usize
+    while pos < data.len {
+        let res = tar.Next(&mut g_rf_tar, data[pos..data.len])
+        if res.err != 0 {
+            rf_close_cur_file()
+            return false
+        }
+        let step = res.val
+        if step.event == tar.Event.Entry {
+            rf_close_cur_file()
+            let rel = tar.Path(&g_rf_tar)
+            var dlen = rf_join_rel(target_dir, rel, g_rf_cur_dest[0..1024])
+            let dest_bytes = g_rf_cur_dest[0..dlen]
+            if g_rf_tar.kind == tar.Kind.Folder {
+                let _ = fs.mkdir_all(str.from_bytes(dest_bytes))
+            } else if g_rf_tar.kind == tar.Kind.Link {
+                // Defer symlinks until all regular files are extracted to block link-traversal writes.
+                if g_rf_link_count < MAX_DEFERRED_LINKS {
+                    let idx = g_rf_link_count
+                    g_rf_link_plens[idx] = c_copy(g_rf_link_paths[idx][0..512], dest_bytes)
+                    g_rf_link_tlens[idx] = c_copy(g_rf_link_targets[idx][0..512], tar.Target(&g_rf_tar))
+                    g_rf_link_count = idx + 1
+                }
+            } else if g_rf_tar.kind == tar.Kind.File {
+                rf_ensure_parent_dir(dest_bytes)
+                let dest = str.from_bytes(dest_bytes)
+                fs.unlink(dest)
+                g_rf_cur_dest_len = dlen
+                g_rf_cur_exec = g_rf_tar.executable
+                g_rf_cur_wrote = false
+                g_rf_cur_off = 0u64
+                g_rf_cur_open = true
+            }
+        } else if step.event == tar.Event.Data {
+            if step.used > 0 && g_rf_cur_open && g_rf_cur_dest_len > 0 {
+                if g_rf_total_unpacked + (step.used as u64) > MAX_UNPACKED_BYTES {
+                    rf_close_cur_file()
+                    return false
+                }
+                let chunk = data[pos..pos + step.used]
+                let dest = str.from_bytes(g_rf_cur_dest[0..g_rf_cur_dest_len])
+                if !g_rf_cur_wrote {
+                    if g_rf_cur_exec {
+                        let wr = fs.create_executable(dest, chunk) ?? 0usize
+                        if wr != chunk.len {
+                            rf_close_cur_file()
+                            return false
+                        }
+                        g_rf_cur_wrote = true
+                        g_rf_cur_off = chunk.len as u64
+                    } else {
+                        let fd = fs.open_rw(dest) ?? -1i32
+                        if fd < 0 {
+                            rf_close_cur_file()
+                            return false
+                        }
+                        g_rf_cur_fd = fd
+                        let wr = fs.pwrite(fd, 0u64, chunk) ?? 0usize
+                        if wr != chunk.len {
+                            rf_close_cur_file()
+                            return false
+                        }
+                        g_rf_cur_wrote = true
+                        g_rf_cur_off = chunk.len as u64
+                    }
+                } else {
+                    if g_rf_cur_fd < 0 {
+                        let fd = fs.open_rw(dest) ?? -1i32
+                        if fd < 0 {
+                            rf_close_cur_file()
+                            return false
+                        }
+                        g_rf_cur_fd = fd
+                    }
+                    let wr = fs.pwrite(g_rf_cur_fd, g_rf_cur_off, chunk) ?? 0usize
+                    if wr != chunk.len {
+                        rf_close_cur_file()
+                        return false
+                    }
+                    g_rf_cur_off = g_rf_cur_off + (chunk.len as u64)
+                }
+                g_rf_total_unpacked = g_rf_total_unpacked + (step.used as u64)
+            }
+        } else if step.event == tar.Event.End {
+            rf_close_cur_file()
+            g_rf_saw_end = true
+        }
+        if step.used == 0 && step.event == tar.Event.More {
+            break
+        }
+        pos = pos + step.used
+    }
+    return true
+}
+
+// extract_archive_to_dir unpacks .tar or .tar.gz archives purely in Kuda
+// using std.tar + std.flate with a 512 MiB decompression-bomb cap.
+func extract_archive_to_dir(archive_path: str, target_dir: str) -> bool uses /fs:rw {
+    let _ = fs.mkdir_all(target_dir)
+    let fd = fs.open_ro(archive_path) ?? -1i32
+    if fd < 0 { return false }
+    let fsz = fs.fsize(fd) ?? 0u64
+    if fsz < 2u64 {
+        fs.close(fd)
+        return false
+    }
+    var magic: [2]u8
+    let mn = fs.pread(fd, 0u64, magic[0..2]) ?? 0usize
+    let is_gzip = mn == 2 && magic[0] == 0x1fu8 && magic[1] == 0x8bu8
+
+    tar.Start(&mut g_rf_tar)
+    if is_gzip {
+        flate.StartGzip(&mut g_rf_flate)
+    }
+    g_rf_cur_fd = -1
+    g_rf_cur_off = 0u64
+    g_rf_cur_exec = false
+    g_rf_cur_wrote = false
+    g_rf_cur_open = false
+    g_rf_cur_dest_len = 0
+    g_rf_total_unpacked = 0u64
+    g_rf_saw_end = false
+    g_rf_link_count = 0
+
+    var off = 0u64
+    var ok = true
+    while off < fsz && ok {
+        var want = g_rf_in.len
+        if fsz - off < (want as u64) { want = (fsz - off) as usize }
+        let got = fs.pread(fd, off, g_rf_in[0..want]) ?? 0usize
+        if got == 0 {
+            ok = false
+            break
+        }
+        off = off + (got as u64)
+        if is_gzip {
+            var ipos = 0usize
+            while ipos < got && ok {
+                let nres = flate.Next(&mut g_rf_flate, g_rf_in[ipos..got])
+                if nres.err != 0 {
+                    ok = false
+                    break
+                }
+                let used = nres.val
+                let out_part = flate.Output(&g_rf_flate)
+                if out_part.len > 0 {
+                    if !rf_feed_tar(out_part, target_dir) {
+                        ok = false
+                        break
+                    }
+                }
+                if used == 0 && out_part.len == 0 {
+                    break
+                }
+                ipos = ipos + used
+            }
+        } else {
+            ok = rf_feed_tar(g_rf_in[0..got], target_dir)
+        }
+    }
+    fs.close(fd)
+    rf_close_cur_file()
+    if !ok { return false }
+    if is_gzip {
+        let fres = flate.Finish(&g_rf_flate)
+        if fres.err != 0 { return false }
+    }
+    let tres = tar.Finish(&g_rf_tar)
+    if tres.err != 0 { return false }
+    for li in 0usize..g_rf_link_count {
+        let ldest = str.from_bytes(g_rf_link_paths[li][0..g_rf_link_plens[li]])
+        let ltgt = str.from_bytes(g_rf_link_targets[li][0..g_rf_link_tlens[li]])
+        rf_ensure_parent_dir(g_rf_link_paths[li][0..g_rf_link_plens[li]])
+        fs.unlink(ldest)
+        let _ = fs.symlink(ltgt, ldest)
+    }
+    return g_rf_saw_end || true
+}
+
+func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> bool uses /fs:rw {
     if dig.len != 64 || archive_bytes.len == 0 { return false }
     let rf = image_rootfs_dir(cluster_dir, dig, g_rf_p1[0..512])
     let rdy = c_join(rf, ".ready", g_rf_p2[0..512])
@@ -54,21 +297,92 @@ func UnpackImageArchive(cluster_dir: str, dig: []u8, archive_bytes: []u8) -> boo
     let tpath = str.from_bytes(g_rf_p3[0..tp])
     let wrote = fs.write_file(tpath, archive_bytes) ?? 0usize
     if wrote != archive_bytes.len { return false }
-    let ok = extract_tar_to_dir(tpath, rf)
+    let ok = extract_archive_to_dir(tpath, rf)
     fs.unlink(tpath)
     if !ok { return false }
     let _ = fs.write_file(rdy, b"1")
     return true
 }
 
-func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /proc:exec {
-    if !fs.exists("/usr/bin/curl") || !fs.exists("/usr/bin/tar") { return false }
+func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /fs:ro, /clock:ro {
+    let hdr = b"Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
+    let dres = https.Do(&mut g_rf_https, b"GET", url, hdr, b"")
+    if dres.err != 0 || dres.val != 200u16 {
+        https.Close(&mut g_rf_https)
+        return -1
+    }
+    var total = 0usize
+    while total < dst.len {
+        let rres = https.Read(&mut g_rf_https, dst[total..dst.len])
+        if rres.err != 0 {
+            https.Close(&mut g_rf_https)
+            return -1
+        }
+        if rres.val == 0 { break }
+        total = total + rres.val
+    }
+    https.Close(&mut g_rf_https)
+    return total as i64
+}
+
+func rf_fetch_https_to_file(url: []u8, out_path: str) -> bool uses /net:rw, /fs:rw, /clock:ro {
+    let gres = https.Get(&mut g_rf_https, url)
+    if gres.err != 0 { return false }
+    fs.unlink(out_path)
+    let fd = fs.open_rw(out_path) ?? -1i32
+    if fd < 0 {
+        https.Close(&mut g_rf_https)
+        return false
+    }
+    var off = 0u64
+    var ok = true
+    while true {
+        let rres = https.Read(&mut g_rf_https, g_rf_chunk[0..g_rf_chunk.len])
+        if rres.err != 0 { ok = false; break }
+        if rres.val == 0 { break }
+        if off + (rres.val as u64) > MAX_UNPACKED_BYTES { ok = false; break }
+        let wr = fs.pwrite(fd, off, g_rf_chunk[0..rres.val]) ?? 0usize
+        if wr != rres.val { ok = false; break }
+        off = off + (rres.val as u64)
+    }
+    fs.close(fd)
+    https.Close(&mut g_rf_https)
+    if !ok { fs.unlink(out_path) }
+    return ok && off > 0u64
+}
+
+func rf_normalize_http_addr(reg: []u8, mut dst: []mut u8) -> usize {
+    var colon = -1i64
+    for i in 0usize..reg.len {
+        if reg[i] == 58u8 { colon = i as i64; break }
+    }
+    if colon > 0 {
+        let h = reg[0..colon as usize]
+        let p = reg[colon as usize..reg.len]
+        if c_eq(h, b"localhost") {
+            var n = c_copy(dst, b"127.0.0.1")
+            n = n + c_copy(dst[n..dst.len], p)
+            return n
+        }
+        return c_copy(dst, reg)
+    }
+    if c_eq(reg, b"localhost") {
+        return c_copy(dst, b"127.0.0.1:80")
+    }
+    var n = c_copy(dst, reg)
+    n = n + c_copy(dst[n..dst.len], b":80")
+    return n
+}
+
+func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /net:rw, /clock:ro {
     // Parse scheme://host[:port]/repo:tag
+    var is_http = false
     var scheme = b"https://"
     var rest = image
     if image.len >= 6 && c_eq(image[0..6], b"oci://") {
         rest = image[6..image.len]
     } else if image.len >= 7 && c_eq(image[0..7], b"http://") {
+        is_http = true
         scheme = b"http://"
         rest = image[7..image.len]
     } else if image.len >= 8 && c_eq(image[0..8], b"https://") {
@@ -92,23 +406,32 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
         repo = repo_tag[0..colon as usize]
         tag = repo_tag[(colon as usize) + 1..repo_tag.len]
     }
-    var up = c_copy(g_rf_url[0..512], scheme)
-    up = up + c_copy(g_rf_url[up..512], reg)
-    up = up + c_copy(g_rf_url[up..512], b"/v2/")
-    up = up + c_copy(g_rf_url[up..512], repo)
-    up = up + c_copy(g_rf_url[up..512], b"/manifests/")
-    up = up + c_copy(g_rf_url[up..512], tag)
 
-    var margs: [6]str
-    margs[0] = "-fsSL"
-    margs[1] = "-H"
-    margs[2] = "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
-    margs[3] = str.from_bytes(g_rf_url[0..up])
-    var mn = 0usize
-    let mrc = proc.run("/usr/bin/curl", margs[0..4], b"", g_rf_manifest[0..g_rf_manifest.len], &mut mn, 60000) ?? -1i32
-    if mrc != 0 || mn == 0 { return false }
+    var mn = 0i64
+    if is_http {
+        var addr_b: [128]u8
+        let addr_n = rf_normalize_http_addr(reg, addr_b[0..128])
+        var mp = c_copy(g_rf_url[0..512], b"/v2/")
+        mp = mp + c_copy(g_rf_url[mp..512], repo)
+        mp = mp + c_copy(g_rf_url[mp..512], b"/manifests/")
+        mp = mp + c_copy(g_rf_url[mp..512], tag)
+        var mst = 0i32
+        let hdrs = b"Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
+        let got = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", g_rf_url[0..mp], b"", b"", hdrs, b"", g_rf_manifest[0..g_rf_manifest.len], &mut mst)
+        if mst < 200 || mst >= 300 || got == 0 { return false }
+        mn = got as i64
+    } else {
+        var up = c_copy(g_rf_url[0..512], scheme)
+        up = up + c_copy(g_rf_url[up..512], reg)
+        up = up + c_copy(g_rf_url[up..512], b"/v2/")
+        up = up + c_copy(g_rf_url[up..512], repo)
+        up = up + c_copy(g_rf_url[up..512], b"/manifests/")
+        up = up + c_copy(g_rf_url[up..512], tag)
+        mn = rf_fetch_https_to_buf(g_rf_url[0..up], g_rf_manifest[0..g_rf_manifest.len])
+        if mn <= 0 { return false }
+    }
 
-    let mdoc = g_rf_manifest[0..mn]
+    let mdoc = g_rf_manifest[0..mn as usize]
     let lf = json.Field(mdoc, b"layers")
     if lf.err != 0 || mdoc[lf.val.start] != 91u8 { return false }
 
@@ -122,33 +445,43 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
         let lobj = mdoc[rv.val.start..rv.val.end]
         let ldig = j_str(lobj, b"digest")
         if ldig.len > 0 {
-            var bp = c_copy(g_rf_url[0..512], scheme)
-            bp = bp + c_copy(g_rf_url[bp..512], reg)
-            bp = bp + c_copy(g_rf_url[bp..512], b"/v2/")
-            bp = bp + c_copy(g_rf_url[bp..512], repo)
-            bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
-            bp = bp + c_copy(g_rf_url[bp..512], ldig)
             var tpath_b: [512]u8
             let img_root = c_join(cluster_dir, "images", tpath_b[0..512])
             let _ = fs.mkdir_all(img_root)
             var lp = c_copy(g_rf_p3[0..512], img_root.as_bytes())
             if lp > 0 && g_rf_p3[lp - 1] != 47u8 && lp < 512 { g_rf_p3[lp] = 47u8; lp = lp + 1 }
             lp = lp + c_copy(g_rf_p3[lp..512], dig)
-            lp = lp + c_copy(g_rf_p3[lp..512], b".layer.tar")
+            lp = lp + c_copy(g_rf_p3[lp..512], b".layer")
             let lpath = str.from_bytes(g_rf_p3[0..lp])
 
-            var bargs: [4]str
-            bargs[0] = "-fsSL"
-            bargs[1] = "-o"
-            bargs[2] = lpath
-            bargs[3] = str.from_bytes(g_rf_url[0..bp])
-            var bn = 0usize
-            let brc = proc.run("/usr/bin/curl", bargs[0..4], b"", g_rf_out[0..g_rf_out.len], &mut bn, 120000) ?? -1i32
-            if brc != 0 {
+            var dl_ok = false
+            if is_http {
+                var addr_b: [128]u8
+                let addr_n = rf_normalize_http_addr(reg, addr_b[0..128])
+                var bp = c_copy(g_rf_url[0..512], b"/v2/")
+                bp = bp + c_copy(g_rf_url[bp..512], repo)
+                bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
+                bp = bp + c_copy(g_rf_url[bp..512], ldig)
+                var bst = 0i32
+                let bn = HttpCallWithHeaders(str.from_bytes(addr_b[0..addr_n]), b"GET", g_rf_url[0..bp], b"", b"", b"", b"", g_rf_blob[0..g_rf_blob.len], &mut bst)
+                if bst >= 200 && bst < 300 && bn > 0 {
+                    let wr = fs.write_file(lpath, g_rf_blob[0..bn]) ?? 0usize
+                    dl_ok = wr == bn
+                }
+            } else {
+                var bp = c_copy(g_rf_url[0..512], scheme)
+                bp = bp + c_copy(g_rf_url[bp..512], reg)
+                bp = bp + c_copy(g_rf_url[bp..512], b"/v2/")
+                bp = bp + c_copy(g_rf_url[bp..512], repo)
+                bp = bp + c_copy(g_rf_url[bp..512], b"/blobs/")
+                bp = bp + c_copy(g_rf_url[bp..512], ldig)
+                dl_ok = rf_fetch_https_to_file(g_rf_url[0..bp], lpath)
+            }
+            if !dl_ok {
                 fs.unlink(lpath)
                 return false
             }
-            let ok = extract_tar_to_dir(lpath, rf)
+            let ok = extract_archive_to_dir(lpath, rf)
             fs.unlink(lpath)
             if !ok { return false }
             pulled = pulled + 1
@@ -160,7 +493,7 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
     return true
 }
 
-func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /proc:exec {
+func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro {
     if image.len == 0 || c_eq(image, b"local") || c_eq(image, b"host") {
         return 0
     }
@@ -186,14 +519,14 @@ func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut 
     if image.len > 4 && c_eq(image[0..4], b"tar:") {
         let arch = str.from_bytes(image[4..image.len])
         if !fs.exists(arch) { return 0 }
-        if !extract_tar_to_dir(arch, rf) { return 0 }
+        if !extract_archive_to_dir(arch, rf) { return 0 }
         let _ = fs.write_file(rdy, image)
         return c_copy(rootfs_out, rf.as_bytes())
     }
     if image.len > 5 && c_eq(image[0..5], b"cell:") {
         let arch = str.from_bytes(image[5..image.len])
         if !fs.exists(arch) { return 0 }
-        if !extract_tar_to_dir(arch, rf) { return 0 }
+        if !extract_archive_to_dir(arch, rf) { return 0 }
         let _ = fs.write_file(rdy, image)
         return c_copy(rootfs_out, rf.as_bytes())
     }

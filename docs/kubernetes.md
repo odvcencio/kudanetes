@@ -15,8 +15,8 @@ Deploying `k8d` inside Kubernetes keeps high-churn agent state, CoW workspace `f
 
 ```sh
 # 1. Build multi-arch release binaries & container image (optional if using published GHCR image)
-./scripts/package-release.sh
-docker build -t ghcr.io/odvcencio/kudanetes:v0.3.0 .
+kuda run build.kd -- release
+docker build -t ghcr.io/odvcencio/kudanetes:v0.4.0 .
 
 # 2. Install Kudanetes (3-node HA Raft + kudlet DaemonSet)
 helm install kudanetes ./deploy/helm/kudanetes \
@@ -35,6 +35,7 @@ curl -s http://127.0.0.1:6443/api/v1/raft/status
 | Tier | Helm Values | When to Use |
 | --- | --- | --- |
 | `namespace` (default) | `--set worker.isolation=namespace` | Standard unprivileged Kubernetes pods with zero elevated privileges |
+| `cell` | `--set worker.isolation=cell` | Native Kuda Landlock ABI sandbox tier |
 | `oci` (`crun` + CoW `fuse-overlayfs`) | `--set worker.isolation=oci --set worker.enableFuse=true` | Nested rootless OCI containers with instant `fuse-overlayfs` workspace `fork()` |
 | `gvisor` (`runsc`) | `--set worker.kind=Deployment --set worker.isolation=gvisor --set worker.runtimeClassName=gvisor` | Multi-tenant untrusted agent code execution using gVisor user-space kernel sandboxes |
 | `local` | `--set worker.isolation=local` | Trusted internal CI / workflow steps with scrubbed `env -i` sandboxes |

@@ -53,6 +53,7 @@ struct Tables {
     JobSteps: i32,
     CronJobs: i32,
     Artifacts: i32,
+    Webhooks: i32,
     Revision: u64,
     Ready: bool,
 }
@@ -125,9 +126,11 @@ func EnsureSchema(t: &mut Tables) -> bool {
     t.JobSteps = storage.TblCreate(b"job_steps", true)
     t.CronJobs = storage.TblCreate(b"cron_jobs", true)
     t.Artifacts = storage.TblCreate(b"artifacts", true)
+    t.Webhooks = storage.TblCreate(b"webhooks", true)
     if t.Nodes < 0 || t.WorkerPools < 0 || t.Templates < 0 || t.Gateways < 0 ||
         t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 ||
-        t.Services < 0 || t.JobSteps < 0 || t.CronJobs < 0 || t.Artifacts < 0 {
+        t.Services < 0 || t.JobSteps < 0 || t.CronJobs < 0 || t.Artifacts < 0 ||
+        t.Webhooks < 0 {
         return false
     }
 
@@ -247,6 +250,14 @@ func EnsureSchema(t: &mut Tables) -> bool {
     if !add_col(t.Artifacts, b"created_ms", 1, false) { return false }
     if !add_col(t.Artifacts, b"revision", 1, false) { return false }
 
+    // 13. webhooks (HMAC-SHA256 authenticated Job ingress triggers)
+    if !add_col(t.Webhooks, b"name", 2, true) { return false }
+    if !add_col(t.Webhooks, b"secret_env", 2, false) { return false }
+    if !add_col(t.Webhooks, b"target_kind", 2, false) { return false }
+    if !add_col(t.Webhooks, b"target_json", 2, false) { return false }
+    if !add_col(t.Webhooks, b"triggers_count", 1, false) { return false }
+    if !add_col(t.Webhooks, b"revision", 1, false) { return false }
+
     // Secondary hash indexes (10 <= TBL_IDX_MAX).
     let _ = storage.TblCreateIndex(b"idx_actors_state", t.Actors, 3, true)
     let _ = storage.TblCreateIndex(b"idx_actors_pool", t.Actors, 2, true)
@@ -315,6 +326,7 @@ func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
                     rev = max_rev_in_table(t.JobSteps, 12, rev)
                     rev = max_rev_in_table(t.CronJobs, 8, rev)
                     rev = max_rev_in_table(t.Artifacts, 6, rev)
+                    rev = max_rev_in_table(t.Webhooks, 5, rev)
                     t.Revision = rev
                     return true
                 }
@@ -650,6 +662,28 @@ func UpsertArtifact(
     return row
 }
 
+func UpsertWebhook(
+    t: &mut Tables,
+    name: []u8,
+    secret_env: []u8,
+    target_kind: []u8,
+    target_json: []u8,
+    triggers_count: i64,
+) -> i32 {
+    if !t.Ready { return -1 }
+    let row = upsert_row(t.Webhooks, name)
+    if row < 0 { return row }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(row, 1, secret_env)
+    let _ = storage.TblSetCell(row, 2, target_kind)
+    let _ = storage.TblSetCell(row, 3, target_json)
+    let _ = storage.TblSetCell(row, 4, fmt_i64(triggers_count, nb[0..32]))
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(row, 5, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"MODIFIED", b"Webhook", name, target_kind)
+    return row
+}
+
 // --- Incremental Row-Delta Replication Helpers ---
 
 var g_delta_cell: [32768]u8
@@ -693,6 +727,7 @@ func ExportChangesSinceRevJSON(t: &Tables, since_rev: u64, mut dst: []mut u8) ->
     if !export_table_changes(t.JobSteps, b"job_steps", 13, 12, since_rev, &mut w, dst) { return 0 }
     if !export_table_changes(t.CronJobs, b"cron_jobs", 9, 8, since_rev, &mut w, dst) { return 0 }
     if !export_table_changes(t.Artifacts, b"artifacts", 7, 6, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Webhooks, b"webhooks", 6, 5, since_rev, &mut w, dst) { return 0 }
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -710,6 +745,7 @@ func resolve_table_by_bytes(t: &Tables, name: []u8) -> i32 {
     if c_eq(name, b"job_steps") || c_eq(name, b"steps") { return t.JobSteps }
     if c_eq(name, b"cron_jobs") || c_eq(name, b"crons") || c_eq(name, b"cron") { return t.CronJobs }
     if c_eq(name, b"artifacts") || c_eq(name, b"artifact") { return t.Artifacts }
+    if c_eq(name, b"webhooks") || c_eq(name, b"webhook") { return t.Webhooks }
     return -1
 }
 
@@ -868,6 +904,16 @@ func apply_object(t: &mut Tables, kind: []u8, obj: []u8, now_ms: i64) -> bool {
         if en.len == 0 { en = b"true" }
         return UpsertCronJob(t, name, iv, cmd, iso, en, 0, 0, b"") >= 0
     }
+    if c_eq(kind, b"Webhook") || c_eq(kind, b"webhook") {
+        let name = j_str(obj, b"name")
+        let sec_env = j_str(obj, b"secret_env")
+        if name.len == 0 || sec_env.len == 0 { return false }
+        var tk = j_str(obj, b"target_kind")
+        if tk.len == 0 { tk = b"Job" }
+        let tj = j_str(obj, b"target_json")
+        let tc = j_i64(obj, b"triggers_count", 0i64)
+        return UpsertWebhook(t, name, sec_env, tk, tj, tc) >= 0
+    }
     if c_eq(kind, b"SandboxClaim") || c_eq(kind, b"claim") {
         var id = j_str(obj, b"id")
         if id.len == 0 { id = j_str(obj, b"name") }
@@ -924,6 +970,7 @@ func ApplyManifestJSON(t: &mut Tables, doc: []u8, now_ms: i64) -> i32 {
         count = count + apply_array(t, doc, b"templates", b"ActorTemplate", now_ms)
         count = count + apply_array(t, doc, b"services", b"Service", now_ms)
         count = count + apply_array(t, doc, b"crons", b"CronJob", now_ms)
+        count = count + apply_array(t, doc, b"webhooks", b"Webhook", now_ms)
         count = count + apply_array(t, doc, b"claims", b"SandboxClaim", now_ms)
     }
     if count <= 0 {
@@ -1054,6 +1101,8 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.U64Val(&mut w, dst, storage.TblRowCount(t.CronJobs) as u64)
     json.Key(&mut w, dst, b"artifacts")
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Artifacts) as u64)
+    json.Key(&mut w, dst, b"webhooks")
+    json.U64Val(&mut w, dst, storage.TblRowCount(t.Webhooks) as u64)
     json.ObjEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
@@ -1073,6 +1122,7 @@ func resolve_table(t: &Tables, kind: str) -> i32 {
     if kind == "steps" || kind == "step" || kind == "job_steps" { return t.JobSteps }
     if kind == "crons" || kind == "cron" || kind == "cron_jobs" { return t.CronJobs }
     if kind == "artifacts" || kind == "artifact" { return t.Artifacts }
+    if kind == "webhooks" || kind == "webhook" { return t.Webhooks }
     return -1
 }
 
@@ -1190,6 +1240,8 @@ func SelfCheck(mut dst: []mut u8) -> i32 {
     if UpsertCronJob(&mut t, b"cron-1", 5000, b"echo tick", b"local", b"true", 0, 0, b"") < 0 { return 31 }
     if UpsertArtifact(&mut t, b"art-1", b"run-1", b"text/plain", b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 4, 1000) < 0 { return 32 }
     if storage.TblSelectEq(t.Artifacts, 1, b"run-1", srows[0..4]) != 1 { return 33 }
+    if UpsertWebhook(&mut t, b"wh-1", b"WH_SECRET", b"Job", b"", 0) < 0 { return 34 }
+    if FindRowByKey(t.Webhooks, b"wh-1") < 0 { return 35 }
 
     let _ = WriteStatusJSON(&t, dst)
     return 0

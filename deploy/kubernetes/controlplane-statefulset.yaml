@@ -59,26 +59,17 @@ spec:
     spec:
       containers:
         - name: k8d-server
-          image: ghcr.io/odvcencio/kudanetes:v0.3.0
+          image: ghcr.io/odvcencio/kudanetes:v0.4.0
           imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "-c"]
+          command: ["/usr/local/bin/kudanetes"]
           args:
-            - |
-              ORDINAL="${POD_NAME##*-}"
-              NODE_NUM="$((ORDINAL + 1))"
-              SELF_ADDR="${POD_NAME}.k8d-raft.kudanetes-system.svc.cluster.local:6443"
-              PEERS=""
-              for i in 0 1 2; do
-                if [ "$i" != "$ORDINAL" ]; then
-                  PEERS="$PEERS --peer k8d-server-${i}.k8d-raft.kudanetes-system.svc.cluster.local:6443"
-                fi
-              done
-              exec /usr/local/bin/kudanetes server \
-                --dir /var/lib/kudanetes \
-                --listen 0.0.0.0:6443 \
-                --node-num "${NODE_NUM}" \
-                --token "${K8D_CLUSTER_TOKEN}" \
-                ${PEERS}
+            - "server"
+            - "--dir"
+            - "/var/lib/kudanetes"
+            - "--listen"
+            - "0.0.0.0:6443"
+            - "--statefulset-peers"
+            - "k8d-server:k8d-raft.kudanetes-system.svc.cluster.local:3:6443"
           env:
             - name: POD_NAME
               valueFrom:

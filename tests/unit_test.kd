@@ -108,18 +108,39 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let mc = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_status\",\"arguments\":{}}}", 1000i64, mcp_resp[0..32768])
     if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.6.0") { return 732 }
 
-    // v0.3.0: CronJob manifest apply, Prometheus metrics, cordon/uncordon, 13-tool MCP.
+    // v0.4.0: CronJob manifest apply, Prometheus metrics, cordon/uncordon, 14-tool MCP, HMAC-SHA256 webhooks.
     let cron_yaml = b"---\nkind: CronJob\nname: nightly\ninterval_ms: 5000\ncommand: \"echo tick\"\n"
     if cluster.ApplyAnyManifestBytes(&mut t, cron_yaml, 1000i64) != 1 { return 801 }
     if cluster.FindRowByKey(t.CronJobs, b"nightly") < 0 { return 802 }
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.3.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.4.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
-    if !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_put_artifact") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_drain_node") { return 807 }
+    if !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_put_artifact") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_drain_node") || !cluster.BytesHasSub(mcp_resp[0..ml], b"list_webhooks") { return 807 }
+
+    // RFC 4231 HMAC-SHA256 test vector #2: key="Jefe", data="what do ya want for nothing?"
+    var mac_hex: [64]u8
+    let mhn = cluster.HmacSha256Hex(b"Jefe", b"what do ya want for nothing?", mac_hex[0..64])
+    if mhn != 64 || str.from_bytes(mac_hex[0..64]) != "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843" { return 810 }
+    var sig_hdr: [71]u8
+    let pre = b"sha256="
+    for i in 0usize..7 { sig_hdr[i] = pre[i] }
+    for i in 0usize..64 { sig_hdr[7 + i] = mac_hex[i] }
+    if !cluster.VerifyWebhookSignature(b"Jefe", sig_hdr[0..71], b"what do ya want for nothing?") { return 811 }
+    if cluster.VerifyWebhookSignature(b"Jefe", b"sha256=0000000000000000000000000000000000000000000000000000000000000000", b"what do ya want for nothing?") { return 812 }
+
+    let wh_yaml = b"---\nkind: Webhook\nname: ci-hook\nsecret_env: WH_SEC\ntarget_kind: Job\n"
+    if cluster.ApplyAnyManifestBytes(&mut t, wh_yaml, 1000i64) != 1 { return 813 }
+    if cluster.FindRowByKey(t.Webhooks, b"ci-hook") < 0 { return 814 }
+    let mlen2 = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
+    if !cluster.BytesHasSub(mtxt[0..mlen2], b"kudanetes_webhooks_total 1") { return 815 }
+
+    var doc_buf: [2048]u8
+    let doc_n = cluster.ProbeDoctorJSON(doc_buf[0..2048])
+    if !cluster.BytesHasSub(doc_buf[0..doc_n], b"\"landlock_abi\"") { return 816 }
     return 0
 }
 

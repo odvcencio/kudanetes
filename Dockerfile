@@ -5,13 +5,12 @@ ARG TARGETARCH=amd64
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
-        curl \
         crun \
         fuse-overlayfs \
         fuse3 \
         util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 1000 -s /bin/sh kudanetes \
+    && useradd -m -u 1000 -s /usr/sbin/nologin kudanetes \
     && mkdir -p /var/lib/kudanetes/.eusocia/cluster/manifests \
     && chown -R 1000:1000 /var/lib/kudanetes
 

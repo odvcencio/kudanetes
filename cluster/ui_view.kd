@@ -93,7 +93,7 @@ func RenderClusterShimuPage(
         n = k8d_put(out, n, b"</pre></div>")
     } else if route_path == "/ui/mcp" {
         n = k8d_put(out, n, b"<div class='eyebrow'>Built-In JSON-RPC 2.0 Agent Control</div><h1>MCP Server (POST /mcp)</h1>")
-        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (13 tools)</strong><pre class='k8d-pre'>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (14 tools)</strong><pre class='k8d-pre'>")
         let mn = WriteMCPToolsJSON(g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..mn])
         n = k8d_put(out, n, b"</pre></div>")
@@ -116,7 +116,7 @@ func RenderClusterShimuPage(
         n = web.Escaped(out, n, g_k8d_ui_json[0..en])
         n = k8d_put(out, n, b"</pre></div>")
     } else {
-        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.16.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
+        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.18.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
         n = k8d_put(out, n, b"<div class='k8d-card'><strong>Cluster Status</strong><pre class='k8d-pre'>")
         let sn = WriteStatusJSON(t, g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..sn])
