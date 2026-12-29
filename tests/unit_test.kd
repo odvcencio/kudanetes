@@ -493,6 +493,23 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if ov_n < 100 || !cluster.BytesHasSub(html[0..ov_n], b"Secrets (metadata only):") || !cluster.BytesHasSub(html[0..ov_n], b"Cron Schedules:") { return 1067 }
     let _ = cluster.DeleteSecret(&mut t, b"MCP_UT_SEC")
     let _ = cluster.DeleteCronJob(&mut t, b"mcp-ut-cron")
+
+    // Regression: CellAvailable tracks Landlock ABI (not gated on userns) and SubmitJobJSON
+    // writes clean NUL-terminated JSON on capacity exhaustion without leaking stale bytes.
+    if cluster.CellAvailable() != (cluster.CellProbeLandlockABI() > 0) { return 1068 }
+    var t_full: cluster.Tables
+    if !cluster.Init(&mut t_full) { return 1069 }
+    let _ = cluster.UpsertNode(&mut t_full, b"full-node", b"127.0.0.1", 1, 1, b"local", 1000i64, b"Ready")
+    var full_out: [512]u8
+    let stale = b"STALE_GARBAGE"
+    for si in 0usize..stale.len { full_out[si] = stale[si] }
+    for si in stale.len..512 { full_out[si] = 65u8 }
+    let full_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"fj\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/true\"]}]}"
+    let frc = cluster.SubmitJobJSON("/tmp/k8d_ut_full", &mut t_full, full_job, 1000i64, full_out[0..512])
+    if frc != 1 { return 1070 }
+    var flen = 0usize
+    while flen < 512 && full_out[flen] != 0u8 { flen = flen + 1 }
+    if flen == 0 || flen >= 512 || !cluster.BytesHasSub(full_out[0..flen], b"no ready node capacity") || cluster.BytesHasSub(full_out[0..flen], b"STALE_GARBAGE") { return 1071 }
     return 0
 }
 

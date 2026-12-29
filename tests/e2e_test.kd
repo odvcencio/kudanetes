@@ -1819,7 +1819,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     wb_args[0] = k8d; wb_args[1] = "agent"; wb_args[2] = "--dir"; wb_args[3] = d_wb
     wb_args[4] = "--server"; wb_args[5] = a_cp; wb_args[6] = "--listen"; wb_args[7] = a_wb
     wb_args[8] = "--node-id"; wb_args[9] = "worker-pull-1"; wb_args[10] = "--isolation"; wb_args[11] = "local"
-    wb_args[12] = "--capacity"; wb_args[13] = "4"; wb_args[14] = "--token"; wb_args[15] = "mn-pull-tok"
+    wb_args[12] = "--capacity"; wb_args[13] = "16"; wb_args[14] = "--token"; wb_args[15] = "mn-pull-tok"
     let _ = spawn_bg(mn_pf, wb_args[0..16])
     var wb_reg = false
     for _t in 0usize..50 {

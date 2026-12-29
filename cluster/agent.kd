@@ -321,7 +321,7 @@ func parse_env_json(body: []u8, mut env_s: []mut str, mut val_s: []mut str, mut 
             for k in 0usize..un {
                 if g_agent_env_buf[ec][k] == 61u8 { eq = k as i64; break }
             }
-            if eq >= 0 && ((eq as usize) + 1) < un && vc < val_s.len && vc < 16 {
+            if eq >= 0 && ((eq as usize) + 1) < un && vc < val_s.len && vc < 16 && !str.starts_with(env_s[ec], "KUDANETES_CELL_RLIMIT_") {
                 let vn = c_copy(g_agent_val_buf[vc][0..512], g_agent_env_buf[ec][(eq as usize) + 1..un])
                 val_s[vc] = str.from_bytes(g_agent_val_buf[vc][0..vn])
                 vc = vc + 1

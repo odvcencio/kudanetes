@@ -308,6 +308,7 @@ func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) 
 // resources (Gateway, WorkerPool, ActorTemplate, WorkflowRun, SandboxClaim) and
 // runs `race` branches and DAG waves in parallel across Ready cluster nodes.
 func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if out_json.len > 0 { out_json[0] = 0u8 }
     let pipe = job.Name[0..job.NameLen]
     let phash = job.PlanHash[0..job.PlanHashLen]
     let iso = job.Isolation[0..job.IsolationLen]
@@ -350,6 +351,17 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
         let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"no ready node capacity")
         let _ = Save(cluster_dir)
+        var ew = json.JsonInit(out_json.len)
+        json.ObjBegin(&mut ew, out_json)
+        json.Key(&mut ew, out_json, b"run_id")
+        json.StrVal(&mut ew, out_json, run_id_b[0..rp])
+        json.Key(&mut ew, out_json, b"status")
+        json.StrVal(&mut ew, out_json, b"domain_failed")
+        json.Key(&mut ew, out_json, b"error")
+        json.StrVal(&mut ew, out_json, b"no ready node capacity")
+        json.ObjEnd(&mut ew, out_json)
+        if ew.pos < out_json.len { out_json[ew.pos] = 0u8 }
+        else if out_json.len > 0 { out_json[out_json.len - 1] = 0u8 }
         return 1
     }
     let _ = EmitClusterEvent(now_ms, b"job.submitted", run_id_b[0..rp], pipe)
@@ -1448,6 +1460,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let aq = query_param(req.target, b"async")
             let is_async = c_eq(aq, b"1") || c_eq(aq, b"true") || c_eq(j_str(req.body, b"async"), b"true")
             if is_async {
+                g_http_resp[0] = 0u8
                 let arc = EnqueueAsyncJob(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
                 let plen = cstr_len(g_http_resp[0..g_http_resp.len])
                 if arc < 0 {
@@ -1457,6 +1470,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                     let _ = http.SendJSON(conn, 202, b"", g_http_resp[0..plen])
                 }
             } else {
+                g_http_resp[0] = 0u8
                 let jrc = SubmitJobJSON(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
                 let plen = cstr_len(g_http_resp[0..g_http_resp.len])
                 if jrc < 0 {

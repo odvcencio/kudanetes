@@ -55,8 +55,16 @@ func CellProbeUserNS() -> bool uses /proc:exec {
 
 // CellAvailable reports whether native in-process cell confinement is available.
 func CellAvailable() -> bool uses /proc:exec {
-    if proc.cell_landlock() <= 0 { return false }
-    return CellProbeUserNS()
+    return proc.cell_landlock() > 0
+}
+
+func cell_has_rlimit_env(env_extras: []str) -> bool {
+    for i in 0usize..env_extras.len {
+        if str.starts_with(env_extras[i], "KUDANETES_CELL_RLIMIT_") {
+            return true
+        }
+    }
+    return false
 }
 
 func cell_resolve_bin(bin: str, mut dst: []mut u8) -> str uses /fs:ro {
@@ -199,7 +207,7 @@ func ExecViaNativeCell(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
 ) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
-    if CellAvailable() && argv.len > 0 {
+    if (CellAvailable() || cell_has_rlimit_env(env_extras)) && argv.len > 0 {
         let self_exe = os.self_exe(g_cell_self[0..512])
         let base = actor_base_dir(cluster_dir, actor_id, g_cell_p1[0..512])
         let out_path = c_join(base, ".cell.out", g_cell_p2[0..512])
