@@ -345,13 +345,89 @@ def main():
                 m_init = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
                 assert m_init["result"]["protocolVersion"] == "2024-11-05", m_init
                 m_list = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-                assert len(m_list["result"]["tools"]) == 10, m_list
+                assert len(m_list["result"]["tools"]) == 13, m_list
                 m_stat = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "k8d_status", "arguments": {}}})
                 assert m_stat["result"]["isError"] is False and "deltadb-v0.6.0" in m_stat["result"]["content"][0]["text"], m_stat
                 m_ui = wait_http(f"http://127.0.0.1:{p_srv}/ui/jobs")
                 assert "Raft Status" in m_ui and "Job Steps" in m_ui, m_ui[:200]
                 m_mcp_ui = wait_http(f"http://127.0.0.1:{p_srv}/ui/mcp")
                 assert "k8d_gateway_egress" in m_mcp_ui, m_mcp_ui[:200]
+
+                # v0.3.0: Prometheus /metrics + Artifacts HTTP/MCP + Heartbeat + Cordon/Drain/Uncordon + CronJob
+                met_txt = wait_http(f"http://127.0.0.1:{p_srv}/metrics")
+                assert 'kudanetes_info{version="0.3.0"' in met_txt and "kudanetes_revision" in met_txt, met_txt[:300]
+                k_met = wait_http(f"http://127.0.0.1:{p_w2}/metrics")
+                assert "kudanetes_kudlet_up 1" in k_met, k_met
+
+                areq = urllib.request.Request(
+                    f"http://127.0.0.1:{p_srv}/api/v1/artifacts?key=rep1&run_id=r9&content_type=text%2Fplain",
+                    data=b"artifact-payload-v3",
+                    headers={"Content-Type": "text/plain", "X-Kudanetes-Token": tok},
+                )
+                ares = json.loads(urllib.request.urlopen(areq, timeout=5.0).read().decode())
+                assert ares["ok"] is True and len(ares["digest"]) == 64, ares
+                ablob = wait_http(f"http://127.0.0.1:{p_srv}/api/v1/artifacts/blob?key=rep1")
+                assert ablob == "artifact-payload-v3", ablob
+                m_art = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "k8d_get_artifact", "arguments": {"key": "rep1"}}})
+                assert "artifact-payload-v3" in m_art["result"]["content"][0]["text"], m_art
+
+                # Recursive subdirectory EUSB1 bundle test across suspend/wake
+                deep_job = {
+                    "apiVersion": "kudanetes.io/v1alpha1",
+                    "kind": "Job",
+                    "name": "deep-bundle",
+                    "isolation": "oci",
+                    "steps": [
+                        {"id": "mk", "command": "mkdir -p src/sub && echo deep-v3 > src/sub/deep.txt"},
+                        {"id": "rd", "command": "cat src/sub/deep.txt", "after": ["mk"]},
+                    ],
+                }
+                dj = k8d_post(p_srv, "/api/v1/jobs/submit", deep_job)
+                assert dj["status"] == "ok" and "deep-v3" in dj["stdout"], dj
+
+                # Node heartbeat + cordon + drain + uncordon
+                hb = k8d_post(p_srv, "/api/v1/nodes/heartbeat", {"node_id": "worker-2", "addr": f"127.0.0.1:{p_w2}", "capacity": 8, "isolation": "oci"})
+                assert hb["ok"] is True, hb
+                cd_r = k8d_post(p_srv, "/api/v1/nodes/cordon", {"node_id": "worker-2"})
+                assert cd_r["ok"] is True and cd_r["status"] == "Cordoned", cd_r
+                dr_r = k8d_post(p_srv, "/api/v1/nodes/drain", {"node_id": "worker-2"})
+                assert dr_r["ok"] is True, dr_r
+                uc_r = k8d_post(p_srv, "/api/v1/nodes/uncordon", {"node_id": "worker-2"})
+                assert uc_r["ok"] is True and uc_r["status"] == "Ready", uc_r
+
+                # CronJob fires autonomously via ServerTick
+                k8d_post(p_srv, "/api/v1/apply", {"kind": "CronJob", "name": "e2e-cron", "interval_ms": 200, "command": "echo cron-v3-ok", "isolation": "local", "enabled": "true"})
+                deadline = time.time() + 4.0
+                cron_fired = False
+                while time.time() < deadline:
+                    crons = json.loads(wait_http(f"http://127.0.0.1:{p_srv}/api/v1/crons"))
+                    if any(c["name"] == "e2e-cron" and c["runs_count"] >= 1 for c in crons):
+                        cron_fired = True
+                        break
+                    time.sleep(0.1)
+                assert cron_fired, "expected e2e-cron to fire autonomously"
+
+                # Read-only symlinked ConfigMap manifests/ auto-sync + Service min_scale: 1
+                ro_dir = os.path.join(tmp, "ro_cfg")
+                ro_data = os.path.join(ro_dir, "..data")
+                os.makedirs(ro_data)
+                open(os.path.join(ro_data, "00-ro.yaml"), "w").write("---\nkind: WorkerPool\nname: ro-pool\nisolation: local\nwarm_target: 0\nmax_capacity: 4\n---\nkind: ActorTemplate\nname: min-tmpl\nimage: local\npool: ro-pool\n---\nkind: Service\nname: min-svc\ntemplate: min-tmpl\npool: ro-pool\nmin_scale: 1\nmax_scale: 4\n")
+                ro_man = os.path.join(ro_dir, "manifests")
+                os.makedirs(ro_man)
+                os.symlink(os.path.join(ro_data, "00-ro.yaml"), os.path.join(ro_man, "00-ro.yaml"))
+                os.chmod(ro_man, 0o555)
+                try:
+                    ro_cdir = os.path.join(ro_dir, "state")
+                    ro_target = os.path.join(ro_cdir, ".eusocia", "cluster", "manifests")
+                    os.makedirs(os.path.dirname(ro_target), exist_ok=True)
+                    os.symlink(ro_man, ro_target)
+                    run_cmd([k8d, "reconcile", "--dir", ro_cdir], check=True)
+                    ro_pools = json.loads(run_cmd([k8d, "get", "--dir", ro_cdir, "-o", "json", "pools"], check=True).stdout)
+                    assert any(p["name"] == "ro-pool" for p in ro_pools), ro_pools
+                    ro_actors = json.loads(run_cmd([k8d, "get", "--dir", ro_cdir, "-o", "json", "actors"], check=True).stdout)
+                    assert any(a["template"] == "min-tmpl" and a["state"] == "warm" for a in ro_actors), ro_actors
+                finally:
+                    os.chmod(ro_man, 0o755)
             finally:
                 for pr in procs:
                     pr.terminate()
@@ -462,6 +538,14 @@ def main():
                     raise AssertionError("expected 307 redirect from follower")
                 except urllib.error.HTTPError as e:
                     assert e.code == 307 and f"127.0.0.1:{rp1}" in e.headers.get("Location", ""), (e.code, e.headers.get("Location"))
+
+                # v0.3.0: Remote CLI --server pointing at Raft follower transparently follows 307 to leader
+                cli_man = os.path.join(tmp, "cli_redir.yaml")
+                open(cli_man, "w").write("---\nkind: WorkerPool\nname: cli-redir-pool\nisolation: local\nwarm_target: 0\nmax_capacity: 2\n")
+                r_cli = run_cmd([k8d, "apply", "--server", f"127.0.0.1:{rp2}", "--token", rtok, "-f", cli_man], check=True)
+                assert '"applied":1' in r_cli.stdout, r_cli.stdout
+                pools_cli = json.loads(run_cmd([k8d, "get", "--server", f"127.0.0.1:{rp1}", "pools"], check=True).stdout)
+                assert any(p["name"] == "cli-redir-pool" for p in pools_cli), pools_cli
 
                 # Kill leader node-1 -> surviving quorum elects new leader autonomously
                 rprocs[2].terminate()

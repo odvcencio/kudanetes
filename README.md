@@ -7,7 +7,7 @@ Instead of splitting state across `etcd` + PostgreSQL + Redis + Envoy + vector D
 The name points to the control-loop model—worker pools, node agents (`kudlet`), jobs, services, and level-triggered reconciliation—not Kubernetes API compatibility. `k8d` defines its own declarative resource schema (`Gateway`, `WorkerPool`, `ActorTemplate`, `Service`, `SandboxClaim`), `kudanetes.io/v1alpha1` `Job` spec, and `kudanetes` / `k8d` CLI and HTTP API; existing Kubernetes manifests and `kubectl` do not target it.
 
 ## Key Capabilities
-- **10-table DeltaDB state plane** (`ClusterNode`, `WorkerPool`, `ActorTemplate`, `Gateway`, `Actor`, `SandboxClaim`, `WorkflowRun`, `Checkpoint`, `Service`, `JobStep`) with 9 secondary indexes, 256-slot watch ring, SSE streaming (`GET /api/v1/events?stream=1`), and atomic `TBS1` CRC-32C snapshots.
+- **12-table DeltaDB state plane** (`ClusterNode`, `WorkerPool`, `ActorTemplate`, `Gateway`, `Actor`, `SandboxClaim`, `WorkflowRun`, `Checkpoint`, `Service`, `JobStep`, `CronJob`, `Artifact`) with 10 secondary indexes, 256-slot watch ring, SSE streaming (`GET /api/v1/events?stream=1`), Prometheus metrics (`GET /metrics`), and atomic `TBS1` CRC-32C snapshots.
 - **Autonomous Raft failover & incremental WAL** (`deltadb.raft` + `RaftBallotTerm` / `RaftGrantVote` strict leader-term descent, `250 ms` heartbeats, majority-quorum leader election, incremental JSON row-delta replication via `POST /api/v1/raft/append` with `TBS1` snapshot fallback, follower `307` leader redirects, and constant-time `X-Kudanetes-Token` / `Authorization: Bearer` auth).
 - **5-tier kernel isolation**:
   - `gvisor`: `runsc` user-space kernel OCI sandbox (`--rootless --network=none|host`) for hostile multi-tenant workloads.
@@ -19,7 +19,10 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 - **Instant CoW `fork()` & DAG workspace lineage**: rootless `fuse-overlayfs` layers over content-addressed `EUSB1` immutable golden snapshots; completed parallel wave branches and winning `race` overlays merge back into the job workspace for downstream DAG steps.
 - **Airgapped egress bridge & out-of-band secret injection**: `HeaderName:ENV_VAR` bindings in `Gateway.secrets` are withheld from sandbox env/disk and injected out-of-band by `POST /api/v1/egress/forward` and the container-mounted `/run/k8d/egress/call` spool bridge (`403 EUS5102`, `402 EUS5101`, IPv4 HTTP/1.1 + `curl` DNS/HTTPS forwarding).
 - **Event-driven async `Job` engine**: non-blocking `net.accept_timeout` control loop running autonomous `ReconcileOnce` ticks, `202 Accepted` async jobs (`POST /api/v1/jobs/submit?async=1`), per-step retries, timeouts, approval gates (`kudanetes approve`), cancellation (`kudanetes cancel`), and step logs (`kudanetes logs`).
-- **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 10 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`).
+- **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 13 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`, `k8d_put_artifact`, `k8d_get_artifact`, `k8d_drain_node`).
+- **Node maintenance, heartbeats & `Service` autoscaling**: periodic `kudlet` heartbeats (`POST /api/v1/nodes/heartbeat`), zero-downtime `cordon`/`uncordon`/`drain` (`POST /api/v1/nodes/*`), `Service` `min_scale` pre-warming, and remote `--server` CLI mode with automatic `307` Raft follower redirects.
+- **Native `CronJob`s & content-addressed `Artifact` store**: periodic scheduled jobs (`kind: CronJob`) and SHA-256 artifact blobs (`POST/GET /api/v1/artifacts`, `kudanetes artifacts`).
+- **Recursive `EUSB1` workspace bundles & read-only `ConfigMap` sync**: nested subdirectory bundling (depth `<= 4`, traversal-safe unpacking) and symlink-aware `manifests/` auto-sync tracking digests in `<cluster_dir>/manifest_state/`.
 - **Content-addressed rootfs cache & OCI v2 puller**: `dir:`, `/`, `tar:`, `cell:`, and `oci://`/`http://`/`https://` (`kudanetes images pull|list`, `/kudlet/v1/image/put`).
 - **Drop-in `manifests/` auto-sync**: multi-document YAML/`.k8d`/JSON loader with SHA-256 digest tracking applied automatically on boot and `reconcile`.
 - **Scale-to-zero `Service` mesh & wake-on-request**: transparent checkpoint restore on invoke and live cross-node actor migration.
@@ -68,7 +71,7 @@ kubectl apply -k deploy/kubernetes
 
 ```toml
 [dependencies]
-kudanetes = "github.com/odvcencio/kudanetes@v0.2.0"
+kudanetes = "github.com/odvcencio/kudanetes@v0.3.0"
 ```
 
 ```kuda

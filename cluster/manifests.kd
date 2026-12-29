@@ -173,7 +173,7 @@ func SyncManifestsDir(cluster_dir: str, manifests_dir: str, t: &mut Tables, now_
         while end < off + reclen && g_man_dir_buf[end] != 0u8 { end = end + 1 }
         let nm = g_man_dir_buf[off + 19..end]
         off = off + reclen
-        if nm.len > 0 && nm[0] != 46u8 && (dtype == 8u8 || dtype == 0u8) && has_manifest_ext(nm) {
+        if nm.len > 0 && nm[0] != 46u8 && (dtype == 8u8 || dtype == 10u8 || dtype == 0u8) && has_manifest_ext(nm) {
             name_lens[count] = c_copy(names[count][0..128], nm)
             count = count + 1
         }
@@ -193,6 +193,10 @@ func SyncManifestsDir(cluster_dir: str, manifests_dir: str, t: &mut Tables, now_
         name_lens[j] = c_copy(names[j][0..128], key_b[0..key_len])
     }
 
+    var mstate_b: [512]u8
+    let mstate_dir = c_join(cluster_dir, "manifest_state", mstate_b[0..512])
+    let _ = fs.mkdir_all(mstate_dir)
+
     var total_applied = 0usize
     for i in 0usize..count {
         let nm = names[i][0..name_lens[i]]
@@ -209,7 +213,7 @@ func SyncManifestsDir(cluster_dir: str, manifests_dir: str, t: &mut Tables, now_
         var mn = c_copy(mark_nm[0..160], b".applied_")
         mn = mn + c_copy(mark_nm[mn..160], nm)
         mn = mn + c_copy(mark_nm[mn..160], b".sha256")
-        let mpath = c_join(manifests_dir, str.from_bytes(mark_nm[0..mn]), mp[0..512])
+        let mpath = c_join(mstate_dir, str.from_bytes(mark_nm[0..mn]), mp[0..512])
         if fs.exists(mpath) {
             var old_dig: [80]u8
             let on = read_file_bytes(mpath, old_dig[0..80])

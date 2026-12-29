@@ -60,6 +60,9 @@ service:
   type: ClusterIP
   port: 6443
 
+metrics:
+  prometheusAnnotations: true
+
 ingress:
   enabled: false
   className: ""

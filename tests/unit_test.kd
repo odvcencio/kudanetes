@@ -107,6 +107,19 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if ml == 0 || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_submit_job") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_gateway_egress") { return 731 }
     let mc = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_status\",\"arguments\":{}}}", 1000i64, mcp_resp[0..32768])
     if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.6.0") { return 732 }
+
+    // v0.3.0: CronJob manifest apply, Prometheus metrics, cordon/uncordon, 13-tool MCP.
+    let cron_yaml = b"---\nkind: CronJob\nname: nightly\ninterval_ms: 5000\ncommand: \"echo tick\"\n"
+    if cluster.ApplyAnyManifestBytes(&mut t, cron_yaml, 1000i64) != 1 { return 801 }
+    if cluster.FindRowByKey(t.CronJobs, b"nightly") < 0 { return 802 }
+    var mtxt: [16384]u8
+    let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
+    if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.3.0\"") { return 804 }
+    let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
+    if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
+    if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
+    if !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_put_artifact") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_drain_node") { return 807 }
     return 0
 }
 

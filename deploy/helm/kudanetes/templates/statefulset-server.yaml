@@ -20,6 +20,12 @@ spec:
         app.kubernetes.io/name: {{ include "kudanetes.name" . }}
         app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: control-plane
+      {{- if .Values.metrics.prometheusAnnotations }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.controlPlane.port | quote }}
+        prometheus.io/path: "/metrics"
+      {{- end }}
     spec:
       serviceAccountName: {{ include "kudanetes.serviceAccountName" . }}
       containers:

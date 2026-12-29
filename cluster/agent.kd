@@ -125,6 +125,73 @@ func HttpCall(
     return HttpCallWithHeaders(addr, method, path, token, content_type, b"", body, resp_body, status_out)
 }
 
+func parse_redirect_location(hdr_bytes: []u8, mut addr_out: []mut u8, mut addr_len: &mut usize, mut path_out: []mut u8, mut path_len: &mut usize) -> bool {
+    *addr_len = 0
+    *path_len = 0
+    var pos = 0usize
+    while pos < hdr_bytes.len {
+        var lend = pos
+        while lend < hdr_bytes.len && hdr_bytes[lend] != 10u8 { lend = lend + 1 }
+        var line = hdr_bytes[pos..lend]
+        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
+        if lend < hdr_bytes.len { pos = lend + 1 } else { pos = hdr_bytes.len }
+        if line.len > 10 && (ascii_eq_fold(line[0..9], b"location:")) {
+            var val = trim_ws_slice(line[9..line.len])
+            if val.len >= 7 && c_eq(val[0..7], b"http://") {
+                val = val[7..val.len]
+            }
+            var slash = val.len
+            for i in 0usize..val.len {
+                if val[i] == 47u8 { slash = i; break }
+            }
+            *addr_len = c_copy(addr_out, val[0..slash])
+            if slash < val.len {
+                *path_len = c_copy(path_out, val[slash..val.len])
+            } else {
+                *path_len = c_copy(path_out, b"/")
+            }
+            return *addr_len > 0
+        }
+    }
+    return false
+}
+
+// HttpCallFollowRedirect performs an HTTP/1.1 call and follows a single 307
+// Temporary Redirect (e.g., from a Raft follower to the active leader).
+func HttpCallFollowRedirect(
+    addr: str,
+    method: []u8,
+    path: []u8,
+    token: []u8,
+    content_type: []u8,
+    body: []u8,
+    mut resp_body: []mut u8,
+    mut status_out: &mut i32,
+) -> usize uses /net:rw, /clock:ro {
+    let rn = HttpCallWithHeaders(addr, method, path, token, content_type, b"", body, resp_body, status_out)
+    if *status_out == 307 {
+        var naddr: [128]u8
+        var naddr_len = 0usize
+        var npath: [512]u8
+        var npath_len = 0usize
+        let hend = find_hdr_end(g_cli_resp[0..g_cli_resp.len])
+        if hend > 0 && parse_redirect_location(g_cli_resp[0..hend as usize], naddr[0..128], &mut naddr_len, npath[0..512], &mut npath_len) {
+            return HttpCallWithHeaders(
+                str.from_bytes(naddr[0..naddr_len]),
+                method,
+                npath[0..npath_len],
+                token,
+                content_type,
+                b"",
+                body,
+                resp_body,
+                status_out,
+            )
+        }
+    }
+    return rn
+}
+
 func query_param(target: []u8, key: []u8) -> []u8 {
     var qi = -1i64
     for i in 0usize..target.len {
@@ -235,8 +302,27 @@ func ServeAgent(
     }
 
     println("kudlet agent {} listening on http://{} (isolation={})", node_id, listen_addr, isolation)
+    var last_hb_ms = (clock.wall_ns() / 1000000u64) as i64
     while true {
-        let conn = net.accept(listener.fd) ?? -1i32
+        let now_hb = (clock.wall_ns() / 1000000u64) as i64
+        if server_addr.len > 0 && now_hb - last_hb_ms >= 15000i64 {
+            last_hb_ms = now_hb
+            var hbw = json.JsonInit(1024)
+            var hbb: [1024]u8
+            json.ObjBegin(&mut hbw, hbb[0..1024])
+            json.Key(&mut hbw, hbb[0..1024], b"node_id")
+            json.StrVal(&mut hbw, hbb[0..1024], node_id.as_bytes())
+            json.Key(&mut hbw, hbb[0..1024], b"addr")
+            json.StrVal(&mut hbw, hbb[0..1024], listen_addr.as_bytes())
+            json.Key(&mut hbw, hbb[0..1024], b"capacity")
+            json.I64Val(&mut hbw, hbb[0..1024], capacity)
+            json.Key(&mut hbw, hbb[0..1024], b"isolation")
+            json.StrVal(&mut hbw, hbb[0..1024], isolation.as_bytes())
+            json.ObjEnd(&mut hbw, hbb[0..1024])
+            var hst = 0i32
+            let _ = HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/nodes/heartbeat", token.as_bytes(), b"application/json", hbb[0..hbw.pos], g_agent_resp[0..4096], &mut hst)
+        }
+        let conn = net.accept_timeout(listener.fd, 100u32) ?? -1i32
         if conn < 0 { continue }
         let req_opt = http.ReadRequest(conn, g_agent_req[0..g_agent_req.len], 8000)
         if req_opt.is_none() {
@@ -246,7 +332,12 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.3.0\"}")
+            net.close(conn)
+            continue
+        }
+        if ps == "/metrics" {
+            let _ = http.SendBytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", b"kudanetes_kudlet_up 1\n")
             net.close(conn)
             continue
         }

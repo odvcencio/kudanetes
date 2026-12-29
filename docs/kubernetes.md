@@ -16,7 +16,7 @@ Deploying `k8d` inside Kubernetes keeps high-churn agent state, CoW workspace `f
 ```sh
 # 1. Build multi-arch release binaries & container image (optional if using published GHCR image)
 ./scripts/package-release.sh
-docker build -t ghcr.io/odvcencio/kudanetes:v0.2.0 .
+docker build -t ghcr.io/odvcencio/kudanetes:v0.3.0 .
 
 # 2. Install Kudanetes (3-node HA Raft + kudlet DaemonSet)
 helm install kudanetes ./deploy/helm/kudanetes \

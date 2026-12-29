@@ -498,6 +498,9 @@ func verify_request_token(req_buf: []u8, hdr_off: usize) -> bool {
 func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     let prev_rev = t.Revision
     var dirty = TickAsyncJobs(cluster_dir, t, now_ms)
+    if RaftIsLeader() && TickCronJobs(cluster_dir, t, now_ms) {
+        dirty = true
+    }
     if RaftIsLeader() && (g_srv_last_reconcile_ms == 0i64 || now_ms - g_srv_last_reconcile_ms >= 1000i64) {
         g_srv_last_reconcile_ms = now_ms
         let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
@@ -519,6 +522,7 @@ func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /pro
 
 var g_srv_req: [2162688]u8
 var g_sse_body: [69632]u8
+var g_art_blob: [2097152]u8
 
 func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
@@ -556,7 +560,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.2.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.3.0\"}")
+            net.close(conn)
+            continue
+        }
+        if ps == "/metrics" && req.method == http.Method.Get {
+            let mn = WritePrometheusMetrics(&t, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendBytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", g_http_resp[0..mn])
             net.close(conn)
             continue
         }
@@ -660,6 +670,25 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let sid = query_param(req.target, b"step")
             let n = WriteJobLogsJSON(&t, rid, sid, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+        } else if ps == "/api/v1/artifacts" && req.method == http.Method.Get {
+            let rid = query_param(req.target, b"run_id")
+            let an = WriteArtifactsJSON(&t, rid, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..an])
+        } else if ps == "/api/v1/artifacts/blob" && req.method == http.Method.Get {
+            let key = query_param(req.target, b"key")
+            var ct_b: [128]u8
+            var ct_n = 0usize
+            var dig_b: [64]u8
+            var dig_n = 0usize
+            let bn = GetArtifactBlob(cluster_dir, &t, key, ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_art_blob[0..g_art_blob.len])
+            if bn < 0 {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"artifact not found\"}")
+            } else {
+                if ct_n == 0 {
+                    ct_n = c_copy(ct_b[0..128], b"application/octet-stream")
+                }
+                let _ = http.SendBytes(conn, 200, ct_b[0..ct_n], b"", g_art_blob[0..bn as usize])
+            }
         } else if str.starts_with(ps, "/api/v1/") && req.method == http.Method.Get {
             let kind = str.slice(ps, 8, ps.len)
             let n = WriteResourceJSON(&t, kind, g_http_resp[0..g_http_resp.len])
@@ -722,6 +751,71 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = Save(cluster_dir)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let _ = http.SendJSON(conn, 200, b"", b"{\"registered\":true}")
+        } else if ps == "/api/v1/nodes/heartbeat" && req.method == http.Method.Post {
+            let nid = j_str(req.body, b"node_id")
+            let addr = j_str(req.body, b"addr")
+            let iso = j_str(req.body, b"isolation")
+            let cap_v = j_i64(req.body, b"capacity", 8i64)
+            let _ = RefreshNodeHeartbeat(&mut t, nid, addr, cap_v, iso, now_ms)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+        } else if ps == "/api/v1/nodes/cordon" && req.method == http.Method.Post {
+            let nid = j_str(req.body, b"node_id")
+            let ok = CordonNode(&mut t, nid)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+            var msg = b"{\"ok\":false}"
+            if ok { msg = b"{\"ok\":true,\"status\":\"Cordoned\"}" }
+            let _ = http.SendJSON(conn, 200, b"", msg)
+        } else if ps == "/api/v1/nodes/uncordon" && req.method == http.Method.Post {
+            let nid = j_str(req.body, b"node_id")
+            let ok = UncordonNode(&mut t, nid)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+            var msg = b"{\"ok\":false}"
+            if ok { msg = b"{\"ok\":true,\"status\":\"Ready\"}" }
+            let _ = http.SendJSON(conn, 200, b"", msg)
+        } else if ps == "/api/v1/nodes/drain" && req.method == http.Method.Post {
+            let nid = j_str(req.body, b"node_id")
+            let drained = DrainNode(cluster_dir, &mut t, nid, now_ms)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_http_resp[0..256])
+            json.Key(&mut w, g_http_resp[0..256], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..256], true)
+            json.Key(&mut w, g_http_resp[0..256], b"drained")
+            json.U64Val(&mut w, g_http_resp[0..256], drained as u64)
+            json.ObjEnd(&mut w, g_http_resp[0..256])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+        } else if ps == "/api/v1/artifacts" && req.method == http.Method.Post {
+            let key = query_param(req.target, b"key")
+            let rid = query_param(req.target, b"run_id")
+            var ct_raw = query_param(req.target, b"content_type")
+            var ct_dec: [128]u8
+            var ct = ct_raw
+            if ct_raw.len > 0 {
+                let cn = URLDecodeCopy(ct_raw, ct_dec[0..128])
+                ct = ct_dec[0..cn]
+            }
+            var dig: [64]u8
+            if PutArtifact(cluster_dir, &mut t, key, rid, ct, req.body, now_ms, dig[0..64]) {
+                let _ = Save(cluster_dir)
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+                var w = json.JsonInit(512)
+                json.ObjBegin(&mut w, g_http_resp[0..512])
+                json.Key(&mut w, g_http_resp[0..512], b"ok")
+                json.BoolVal(&mut w, g_http_resp[0..512], true)
+                json.Key(&mut w, g_http_resp[0..512], b"key")
+                json.StrVal(&mut w, g_http_resp[0..512], key)
+                json.Key(&mut w, g_http_resp[0..512], b"digest")
+                json.StrVal(&mut w, g_http_resp[0..512], dig[0..64])
+                json.ObjEnd(&mut w, g_http_resp[0..512])
+                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            } else {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"failed to store artifact\"}")
+            }
         } else if ps == "/api/v1/apply" && req.method == http.Method.Post {
             let applied = ApplyAnyManifestBytes(&mut t, req.body, now_ms)
             let _ = Save(cluster_dir)

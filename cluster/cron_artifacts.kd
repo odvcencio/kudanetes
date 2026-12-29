@@ -1,0 +1,179 @@
+// Content-addressed Artifact blob store and autonomous CronJob scheduler.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.json
+)
+
+var g_art_p1: [512]u8
+var g_art_p2: [512]u8
+var g_cron_job_buf: [16384]u8
+var g_cron_resp: [4096]u8
+var g_cron_rows: [64]u32
+
+func artifact_blob_path(cluster_dir: str, digest: []u8, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, cluster_dir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"artifacts/")
+    p = p + c_copy(dst[p..dst.len], digest)
+    p = p + c_copy(dst[p..dst.len], b".blob")
+    return str.from_bytes(dst[0..p])
+}
+
+func PutArtifact(
+    cluster_dir: str,
+    t: &mut Tables,
+    key: []u8,
+    run_id: []u8,
+    content_type: []u8,
+    data: []u8,
+    now_ms: i64,
+    mut digest_out: []mut u8,
+) -> bool uses /fs:rw {
+    if key.len == 0 { return false }
+    let adir = c_join(cluster_dir, "artifacts", g_art_p1[0..512])
+    let _ = fs.mkdir_all(adir)
+    var dig: [64]u8
+    let dn = sha256_hex(data, dig[0..64])
+    if dn != 64 { return false }
+    let bpath = artifact_blob_path(cluster_dir, dig[0..64], g_art_p2[0..512])
+    if !fs.exists(bpath) {
+        let wrote = fs.write_file(bpath, data) ?? 0usize
+        if wrote != data.len { return false }
+    }
+    var ct = content_type
+    if ct.len == 0 { ct = b"application/octet-stream" }
+    if UpsertArtifact(t, key, run_id, ct, dig[0..64], data.len as i64, now_ms) < 0 {
+        return false
+    }
+    RecordWatchEvent(t, b"ARTIFACT_PUT", b"Artifact", key, dig[0..64])
+    let _ = c_copy(digest_out, dig[0..64])
+    return true
+}
+
+func GetArtifactBlob(
+    cluster_dir: str,
+    t: &Tables,
+    key: []u8,
+    mut ct_out: []mut u8,
+    mut ct_len: &mut usize,
+    mut dig_out: []mut u8,
+    mut dig_len: &mut usize,
+    mut data_out: []mut u8,
+) -> i64 uses /fs:ro {
+    *ct_len = 0
+    *dig_len = 0
+    let row = FindRowByKey(t.Artifacts, key)
+    if row < 0 { return -1 }
+    *ct_len = storage.TblGetCell(row, 2, ct_out)
+    *dig_len = storage.TblGetCell(row, 3, dig_out)
+    if *dig_len != 64 { return -1 }
+    let bpath = artifact_blob_path(cluster_dir, dig_out[0..64], g_art_p2[0..512])
+    return read_file_bytes(bpath, data_out)
+}
+
+func WriteArtifactsJSON(t: &Tables, run_id: []u8, mut dst: []mut u8) -> usize {
+    var rows: [256]u32
+    var cnt = 0usize
+    if run_id.len > 0 {
+        cnt = storage.TblSelectEq(t.Artifacts, 1, run_id, rows[0..256]) as usize
+    } else {
+        cnt = storage.TblScan(t.Artifacts, rows[0..256])
+    }
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..cnt {
+        let row = rows[i] as i32
+        var b: [256]u8
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"key")
+        let kn = storage.TblGetCell(row, 0, b[0..256])
+        json.StrVal(&mut w, dst, b[0..kn])
+        json.Key(&mut w, dst, b"run_id")
+        let rn = storage.TblGetCell(row, 1, b[0..256])
+        json.StrVal(&mut w, dst, b[0..rn])
+        json.Key(&mut w, dst, b"content_type")
+        let cn = storage.TblGetCell(row, 2, b[0..256])
+        json.StrVal(&mut w, dst, b[0..cn])
+        json.Key(&mut w, dst, b"digest")
+        let dn = storage.TblGetCell(row, 3, b[0..256])
+        json.StrVal(&mut w, dst, b[0..dn])
+        json.Key(&mut w, dst, b"size_bytes")
+        json.I64Val(&mut w, dst, GetCellInt(row, 4))
+        json.Key(&mut w, dst, b"created_ms")
+        json.I64Val(&mut w, dst, GetCellInt(row, 5))
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// TickCronJobs fires due CronJob records into the async job engine.
+func TickCronJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if !t.Ready { return false }
+    let cnt = storage.TblScan(t.CronJobs, g_cron_rows[0..64])
+    var fired_any = false
+    for i in 0usize..cnt {
+        let row = g_cron_rows[i] as i32
+        var en_b: [16]u8
+        let en_n = storage.TblGetCell(row, 4, en_b[0..16])
+        if !c_eq(en_b[0..en_n], b"true") { continue }
+        let iv = GetCellInt(row, 1)
+        let last_ms = GetCellInt(row, 5)
+        if iv <= 0 { continue }
+        if last_ms > 0 && (now_ms <= last_ms || now_ms - last_ms < iv) { continue }
+
+        var nm_b: [128]u8
+        let nm_n = storage.TblGetCell(row, 0, nm_b[0..128])
+        var cmd_b: [1024]u8
+        let cmd_n = storage.TblGetCell(row, 2, cmd_b[0..1024])
+        var iso_b: [32]u8
+        let iso_n = storage.TblGetCell(row, 3, iso_b[0..32])
+        let runs_cnt = GetCellInt(row, 6)
+
+        var jlen = 0usize
+        if cmd_n > 0 && cmd_b[0] == 123u8 {
+            jlen = c_copy(g_cron_job_buf[0..g_cron_job_buf.len], cmd_b[0..cmd_n])
+        } else {
+            var w = json.JsonInit(g_cron_job_buf.len)
+            json.ObjBegin(&mut w, g_cron_job_buf[0..g_cron_job_buf.len])
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"apiVersion")
+            json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"kudanetes.io/v1alpha1")
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"kind")
+            json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"Job")
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"name")
+            json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], nm_b[0..nm_n])
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"isolation")
+            if iso_n > 0 {
+                json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], iso_b[0..iso_n])
+            } else {
+                json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"local")
+            }
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"steps")
+            json.ArrBegin(&mut w, g_cron_job_buf[0..g_cron_job_buf.len])
+            json.ObjBegin(&mut w, g_cron_job_buf[0..g_cron_job_buf.len])
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"id")
+            json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"tick")
+            json.Key(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], b"command")
+            json.StrVal(&mut w, g_cron_job_buf[0..g_cron_job_buf.len], cmd_b[0..cmd_n])
+            json.ObjEnd(&mut w, g_cron_job_buf[0..g_cron_job_buf.len])
+            json.ArrEnd(&mut w, g_cron_job_buf[0..g_cron_job_buf.len])
+            json.ObjEnd(&mut w, g_cron_job_buf[0..g_cron_job_buf.len])
+            jlen = w.pos
+        }
+
+        let arc = EnqueueAsyncJob(cluster_dir, t, g_cron_job_buf[0..jlen], now_ms, g_cron_resp[0..g_cron_resp.len])
+        var rid_b: [64]u8
+        var rid_n = 0usize
+        if arc == 0 {
+            let rn = cstr_len(g_cron_resp[0..g_cron_resp.len])
+            rid_n = c_copy(rid_b[0..64], j_str(g_cron_resp[0..rn], b"run_id"))
+        }
+        let _ = UpsertCronJob(t, nm_b[0..nm_n], iv, cmd_b[0..cmd_n], iso_b[0..iso_n], b"true", now_ms, runs_cnt + 1i64, rid_b[0..rid_n])
+        RecordWatchEvent(t, b"CRON_FIRED", b"CronJob", nm_b[0..nm_n], rid_b[0..rid_n])
+        fired_any = true
+    }
+    return fired_any
+}

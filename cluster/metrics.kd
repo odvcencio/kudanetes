@@ -1,0 +1,151 @@
+// Prometheus 0.0.4 text exposition exporter for Kudanetes (k8d).
+pkg cluster
+
+import (
+    deltadb.storage
+)
+
+var g_met_rows: [256]u32
+
+func met_put(mut dst: []mut u8, pos: usize, s: []u8) -> usize {
+    if pos >= dst.len { return dst.len }
+    return pos + c_copy(dst[pos..dst.len], s)
+}
+
+func met_i64(mut dst: []mut u8, pos: usize, v: i64) -> usize {
+    var nb: [32]u8
+    return met_put(dst, pos, fmt_i64(v, nb[0..32]))
+}
+
+func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
+    var nb: [32]u8
+    return met_put(dst, pos, fmt_u64(v, nb[0..32]))
+}
+
+func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
+    var p = 0usize
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.3.0\",backend=\"deltadb-v0.6.0\"} 1\n")
+
+    p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
+    p = met_u64(dst, p, t.Revision)
+    p = met_put(dst, p, b"\n")
+
+    p = met_put(dst, p, b"# HELP kudanetes_raft_term Current Raft election term.\n# TYPE kudanetes_raft_term gauge\nkudanetes_raft_term ")
+    p = met_u64(dst, p, g_raft.Term)
+    p = met_put(dst, p, b"\n")
+
+    p = met_put(dst, p, b"# HELP kudanetes_raft_is_leader Whether this control-plane node is leader (1/0).\n# TYPE kudanetes_raft_is_leader gauge\nkudanetes_raft_is_leader ")
+    var is_ldr = 0i64
+    if RaftIsLeader() { is_ldr = 1i64 }
+    p = met_i64(dst, p, is_ldr)
+    p = met_put(dst, p, b"\n")
+
+    // Nodes
+    var n_ready = 0i64
+    var n_not = 0i64
+    var n_cord = 0i64
+    var cap_sum = 0i64
+    var used_sum = 0i64
+    let ncnt = storage.TblScan(t.Nodes, g_met_rows[0..256])
+    for i in 0usize..ncnt {
+        let row = g_met_rows[i] as i32
+        var sb: [32]u8
+        let sn = storage.TblGetCell(row, 6, sb[0..32])
+        if c_eq(sb[0..sn], b"Ready") { n_ready = n_ready + 1 }
+        else if c_eq(sb[0..sn], b"Cordoned") { n_cord = n_cord + 1 }
+        else { n_not = n_not + 1 }
+        cap_sum = cap_sum + GetCellInt(row, 2)
+        used_sum = used_sum + GetCellInt(row, 3)
+    }
+    p = met_put(dst, p, b"# TYPE kudanetes_nodes_total gauge\nkudanetes_nodes_total{status=\"Ready\"} ")
+    p = met_i64(dst, p, n_ready)
+    p = met_put(dst, p, b"\nkudanetes_nodes_total{status=\"NotReady\"} ")
+    p = met_i64(dst, p, n_not)
+    p = met_put(dst, p, b"\nkudanetes_nodes_total{status=\"Cordoned\"} ")
+    p = met_i64(dst, p, n_cord)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_node_capacity_slots gauge\nkudanetes_node_capacity_slots ")
+    p = met_i64(dst, p, cap_sum)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_node_used_slots gauge\nkudanetes_node_used_slots ")
+    p = met_i64(dst, p, used_sum)
+    p = met_put(dst, p, b"\n")
+
+    // Actors
+    var a_warm = 0i64
+    var a_act = 0i64
+    var a_susp = 0i64
+    var a_term = 0i64
+    let acnt = storage.TblScan(t.Actors, g_met_rows[0..256])
+    for i in 0usize..acnt {
+        var sb: [32]u8
+        let sn = storage.TblGetCell(g_met_rows[i] as i32, 3, sb[0..32])
+        if c_eq(sb[0..sn], b"warm") { a_warm = a_warm + 1 }
+        else if c_eq(sb[0..sn], b"active") { a_act = a_act + 1 }
+        else if c_eq(sb[0..sn], b"suspended") { a_susp = a_susp + 1 }
+        else if c_eq(sb[0..sn], b"terminated") { a_term = a_term + 1 }
+    }
+    p = met_put(dst, p, b"# TYPE kudanetes_actors_total gauge\nkudanetes_actors_total{state=\"warm\"} ")
+    p = met_i64(dst, p, a_warm)
+    p = met_put(dst, p, b"\nkudanetes_actors_total{state=\"active\"} ")
+    p = met_i64(dst, p, a_act)
+    p = met_put(dst, p, b"\nkudanetes_actors_total{state=\"suspended\"} ")
+    p = met_i64(dst, p, a_susp)
+    p = met_put(dst, p, b"\nkudanetes_actors_total{state=\"terminated\"} ")
+    p = met_i64(dst, p, a_term)
+    p = met_put(dst, p, b"\n")
+
+    // Runs
+    var r_run = 0i64
+    var r_ok = 0i64
+    var r_fail = 0i64
+    var r_can = 0i64
+    let rcnt = storage.TblScan(t.WorkflowRuns, g_met_rows[0..256])
+    for i in 0usize..rcnt {
+        var sb: [32]u8
+        let sn = storage.TblGetCell(g_met_rows[i] as i32, 3, sb[0..32])
+        if c_eq(sb[0..sn], b"running") { r_run = r_run + 1 }
+        else if c_eq(sb[0..sn], b"ok") { r_ok = r_ok + 1 }
+        else if c_eq(sb[0..sn], b"cancelled") { r_can = r_can + 1 }
+        else { r_fail = r_fail + 1 }
+    }
+    p = met_put(dst, p, b"# TYPE kudanetes_runs_total gauge\nkudanetes_runs_total{status=\"running\"} ")
+    p = met_i64(dst, p, r_run)
+    p = met_put(dst, p, b"\nkudanetes_runs_total{status=\"ok\"} ")
+    p = met_i64(dst, p, r_ok)
+    p = met_put(dst, p, b"\nkudanetes_runs_total{status=\"domain_failed\"} ")
+    p = met_i64(dst, p, r_fail)
+    p = met_put(dst, p, b"\nkudanetes_runs_total{status=\"cancelled\"} ")
+    p = met_i64(dst, p, r_can)
+    p = met_put(dst, p, b"\n")
+
+    // Gateways exact micro-USD budgets & spend
+    let gcnt = storage.TblScan(t.Gateways, g_met_rows[0..256])
+    p = met_put(dst, p, b"# TYPE kudanetes_gateway_budget_micros gauge\n")
+    for i in 0usize..gcnt {
+        let row = g_met_rows[i] as i32
+        var gb: [128]u8
+        let gn = storage.TblGetCell(row, 0, gb[0..128])
+        p = met_put(dst, p, b"kudanetes_gateway_budget_micros{gateway=\"")
+        p = met_put(dst, p, gb[0..gn])
+        p = met_put(dst, p, b"\"} ")
+        p = met_i64(dst, p, GetCellInt(row, 3))
+        p = met_put(dst, p, b"\n")
+    }
+    p = met_put(dst, p, b"# TYPE kudanetes_gateway_spent_micros counter\n")
+    for i in 0usize..gcnt {
+        let row = g_met_rows[i] as i32
+        var gb: [128]u8
+        let gn = storage.TblGetCell(row, 0, gb[0..128])
+        p = met_put(dst, p, b"kudanetes_gateway_spent_micros{gateway=\"")
+        p = met_put(dst, p, gb[0..gn])
+        p = met_put(dst, p, b"\"} ")
+        p = met_i64(dst, p, GetCellInt(row, 4))
+        p = met_put(dst, p, b"\n")
+    }
+
+    p = met_put(dst, p, b"# TYPE kudanetes_cron_jobs_total gauge\nkudanetes_cron_jobs_total ")
+    p = met_u64(dst, p, storage.TblRowCount(t.CronJobs) as u64)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_artifacts_total gauge\nkudanetes_artifacts_total ")
+    p = met_u64(dst, p, storage.TblRowCount(t.Artifacts) as u64)
+    p = met_put(dst, p, b"\n")
+    return p
+}

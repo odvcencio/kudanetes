@@ -1,5 +1,5 @@
 // Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over POST /mcp.
-// Exposes 10 Kudanetes sandbox, job, service, and gateway primitives directly to
+// Exposes 13 Kudanetes sandbox, job, artifact, node, service, and gateway primitives directly to
 // orchestrator agents with zero external glue code.
 pkg cluster
 
@@ -82,6 +82,9 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"k8d_job_logs", b"Read status and captured step logs for a job run.", b"{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"},\"step_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_cancel_job", b"Cancel a running async job and kill active step sandboxes.", b"{\"type\":\"object\",\"properties\":{\"run_id\":{\"type\":\"string\"}},\"required\":[\"run_id\"]}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_gateway_egress", b"Forward an allowlisted HTTP/HTTPS request with out-of-band secret injection.", b"{\"type\":\"object\",\"properties\":{\"gateway\":{\"type\":\"string\"},\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"cost_micros\":{\"type\":\"integer\"},\"body\":{\"type\":\"string\"}},\"required\":[\"gateway\",\"url\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_put_artifact", b"Store a content-addressed artifact blob indexed by key and optional run_id.", b"{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"run_id\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"key\",\"content\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_get_artifact", b"Fetch a stored artifact blob and metadata by key.", b"{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_drain_node", b"Cordon a node and checkpoint+suspend its active actors for safe evacuation.", b"{\"type\":\"object\",\"properties\":{\"node_id\":{\"type\":\"string\"}},\"required\":[\"node_id\"]}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -139,7 +142,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.2.0")
+        json.StrVal(&mut w, resp_out, b"0.3.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -323,6 +326,63 @@ func HandleMCPRequest(
             var st = 200i32
             let rn = EgressForwardHTTPEx(t, gw, meth, url, cost, body, true, g_mcp_inner[0..g_mcp_inner.len], &mut st)
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..rn], st >= 400)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_put_artifact") {
+            let key = j_str(args, b"key")
+            let rid = j_str(args, b"run_id")
+            let ct = j_str(args, b"content_type")
+            let content = j_str(args, b"content")
+            var dig: [64]u8
+            let ok = PutArtifact(cluster_dir, t, key, rid, ct, content, now_ms, dig[0..64])
+            var iw = json.JsonInit(512)
+            json.ObjBegin(&mut iw, g_mcp_inner[0..512])
+            json.Key(&mut iw, g_mcp_inner[0..512], b"ok")
+            json.BoolVal(&mut iw, g_mcp_inner[0..512], ok)
+            if ok {
+                json.Key(&mut iw, g_mcp_inner[0..512], b"digest")
+                json.StrVal(&mut iw, g_mcp_inner[0..512], dig[0..64])
+            }
+            json.ObjEnd(&mut iw, g_mcp_inner[0..512])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..iw.pos], !ok)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_get_artifact") {
+            let key = j_str(args, b"key")
+            var ct_b: [128]u8
+            var ct_n = 0usize
+            var dig_b: [64]u8
+            var dig_n = 0usize
+            let dn = GetArtifactBlob(cluster_dir, t, key, ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_mcp_exec[0..g_mcp_exec.len])
+            if dn < 0 {
+                mcp_write_tool_result(&mut w, resp_out, id_raw, b"{\"error\":\"artifact not found\"}", true)
+                return w.pos
+            }
+            var iw = json.JsonInit(g_mcp_inner.len)
+            json.ObjBegin(&mut iw, g_mcp_inner[0..g_mcp_inner.len])
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"key")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], key)
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"digest")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], dig_b[0..dig_n])
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"content_type")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], ct_b[0..ct_n])
+            json.Key(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"content")
+            json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], g_mcp_exec[0..dn as usize])
+            json.ObjEnd(&mut iw, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..iw.pos], false)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_drain_node") {
+            let nid = j_str(args, b"node_id")
+            let drained = DrainNode(cluster_dir, t, nid, now_ms)
+            var iw = json.JsonInit(256)
+            json.ObjBegin(&mut iw, g_mcp_inner[0..256])
+            json.Key(&mut iw, g_mcp_inner[0..256], b"node_id")
+            json.StrVal(&mut iw, g_mcp_inner[0..256], nid)
+            json.Key(&mut iw, g_mcp_inner[0..256], b"drained")
+            json.U64Val(&mut iw, g_mcp_inner[0..256], drained as u64)
+            json.ObjEnd(&mut iw, g_mcp_inner[0..256])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..iw.pos], false)
             return w.pos
         }
 

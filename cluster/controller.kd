@@ -299,5 +299,128 @@ func ReconcileOnce(cluster_dir: str, t: &mut Tables, now_ms: i64, lease_ttl_ms: 
         stats.ClaimsBound = stats.ClaimsBound + 1u32
     }
 
+    // 5. Service min_scale autoscaler: ensure at least min_scale active/warm actors per service.
+    let scnt = storage.TblScan(t.Services, g_ctrl_rows[0..256])
+    for i in 0usize..scnt {
+        let srow = g_ctrl_rows[i] as i32
+        let min_s = GetCellInt(srow, 3)
+        let max_s = GetCellInt(srow, 4)
+        if min_s <= 0 { continue }
+        var stmpl_b: [128]u8
+        let stmpl_n = storage.TblGetCell(srow, 1, stmpl_b[0..128])
+        var spool_b: [128]u8
+        let spool_n = storage.TblGetCell(srow, 2, spool_b[0..128])
+        if stmpl_n == 0 { continue }
+        let matched = storage.TblSelectEq(t.Actors, 1, stmpl_b[0..stmpl_n], g_ctrl_rows2[0..256])
+        var cur_cnt = 0i64
+        for j in 0u32..matched {
+            var ast_b: [32]u8
+            let ast_n = storage.TblGetCell(g_ctrl_rows2[j as usize] as i32, 3, ast_b[0..32])
+            if c_eq(ast_b[0..ast_n], b"active") || c_eq(ast_b[0..ast_n], b"warm") {
+                cur_cnt = cur_cnt + 1
+            }
+        }
+        var target_cnt = min_s
+        if max_s > 0 && target_cnt > max_s { target_cnt = max_s }
+        var golden_b: [64]u8
+        var golden_n = 0usize
+        let trow = FindRowByKey(t.Templates, stmpl_b[0..stmpl_n])
+        if trow >= 0 {
+            golden_n = storage.TblGetCell(trow, 6, golden_b[0..64])
+        }
+        while cur_cnt < target_cnt {
+            var node_id_b: [128]u8
+            let nrow = find_ready_node_rr(t, node_id_b[0..128])
+            if nrow < 0 { break }
+            let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+            var aid_b: [128]u8
+            let aid_n = build_actor_id(b"svc-", stmpl_b[0..stmpl_n], t.Revision + 1u64, aid_b[0..128])
+            let _ = RestoreWorkspaceBundle(cluster_dir, aid_b[0..aid_n], golden_b[0..golden_n])
+            let _ = UpsertActor(t, aid_b[0..aid_n], stmpl_b[0..stmpl_n], spool_b[0..spool_n], b"warm", node_id_b[0..node_id_n], golden_b[0..golden_n], now_ms)
+            node_adjust_used(t, node_id_b[0..node_id_n], 1)
+            cur_cnt = cur_cnt + 1
+            stats.WarmSpawned = stats.WarmSpawned + 1u32
+        }
+    }
+
     return true
+}
+
+func RefreshNodeHeartbeat(t: &mut Tables, node_id: []u8, addr: []u8, capacity: i64, isolation: []u8, now_ms: i64) -> i32 {
+    if !t.Ready || node_id.len == 0 { return -1 }
+    let nrow = FindRowByKey(t.Nodes, node_id)
+    if nrow < 0 {
+        return UpsertNode(t, node_id, addr, capacity, 0, isolation, now_ms, b"Ready")
+    }
+    var st_b: [32]u8
+    let st_n = storage.TblGetCell(nrow, 6, st_b[0..32])
+    var nb: [32]u8
+    if addr.len > 0 { let _ = storage.TblSetCell(nrow, 1, addr) }
+    if capacity > 0 { let _ = storage.TblSetCell(nrow, 2, fmt_i64(capacity, nb[0..32])) }
+    if isolation.len > 0 { let _ = storage.TblSetCell(nrow, 4, isolation) }
+    let _ = storage.TblSetCell(nrow, 5, fmt_i64(now_ms, nb[0..32]))
+    // Preserve "Cordoned" during maintenance; otherwise mark Ready.
+    if !c_eq(st_b[0..st_n], b"Cordoned") {
+        let _ = storage.TblSetCell(nrow, 6, b"Ready")
+    }
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+    return nrow
+}
+
+func CordonNode(t: &mut Tables, node_id: []u8) -> bool {
+    let nrow = FindRowByKey(t.Nodes, node_id)
+    if nrow < 0 { return false }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(nrow, 6, b"Cordoned")
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"CORDONED", b"Node", node_id, b"Cordoned")
+    return true
+}
+
+func UncordonNode(t: &mut Tables, node_id: []u8) -> bool {
+    let nrow = FindRowByKey(t.Nodes, node_id)
+    if nrow < 0 { return false }
+    var nb: [32]u8
+    let _ = storage.TblSetCell(nrow, 6, b"Ready")
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"UNCORDONED", b"Node", node_id, b"Ready")
+    return true
+}
+
+func DrainNode(cluster_dir: str, t: &mut Tables, node_id: []u8, now_ms: i64) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+    if !CordonNode(t, node_id) { return 0u32 }
+    var rows: [256]u32
+    let acnt = storage.TblSelectEq(t.Actors, 4, node_id, rows[0..256])
+    var drained = 0u32
+    for i in 0u32..acnt {
+        let arow = rows[i as usize] as i32
+        var aid_b: [128]u8
+        let aid_n = storage.TblGetCell(arow, 0, aid_b[0..128])
+        var ast_b: [32]u8
+        let ast_n = storage.TblGetCell(arow, 3, ast_b[0..32])
+        if c_eq(ast_b[0..ast_n], b"active") {
+            var dig: [64]u8
+            let _ = SuspendActor(cluster_dir, t, aid_b[0..aid_n], now_ms, dig[0..64])
+            drained = drained + 1u32
+        } else if c_eq(ast_b[0..ast_n], b"warm") {
+            let _ = storage.TblSetCell(arow, 3, b"terminated")
+            let _ = storage.TblSetCell(arow, 4, b"")
+            var nb: [32]u8
+            let rev = next_rev(t)
+            let _ = storage.TblSetCell(arow, 7, fmt_u64(rev, nb[0..32]))
+            drained = drained + 1u32
+        }
+    }
+    let nrow = FindRowByKey(t.Nodes, node_id)
+    if nrow >= 0 {
+        var nb: [32]u8
+        let _ = storage.TblSetCell(nrow, 3, b"0")
+        let rev = next_rev(t)
+        let _ = storage.TblSetCell(nrow, 7, fmt_u64(rev, nb[0..32]))
+    }
+    RecordWatchEvent(t, b"DRAINED", b"Node", node_id, b"drained")
+    return drained
 }

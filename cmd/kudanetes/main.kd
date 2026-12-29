@@ -8,12 +8,13 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.2.0"
+const K8D_VERSION: str = "0.3.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
 var g_out: [262144]u8
 var g_exec_out: [262144]u8
+var g_req_buf: [262144]u8
 
 func join_dir(dir: str, suf: []u8, mut buf: []mut u8) -> str {
     var pos = 0usize
@@ -78,7 +79,7 @@ func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> 
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <version|doctor|self-check|status|server|agent|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|route> [options]")
+        eprintln("usage: kudanetes <version|doctor|self-check|status|metrics|server|agent|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -122,6 +123,9 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var lease_ttl = 60000i64
     var since_rev = 0u64
     var step_arg = ""
+    var async_mode = false
+    var run_id_arg = ""
+    var ct_arg = ""
     var pos_args: [32]str
     var pos_cnt = 0usize
     var flags = true
@@ -218,12 +222,34 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
             if i >= argc { return 2 }
             step_arg = os.argv(i)
         }
+        else if flags && arg == "--async" {
+            async_mode = true
+        }
+        else if flags && arg == "--run-id" {
+            i = i + 1
+            if i >= argc { return 2 }
+            run_id_arg = os.argv(i)
+        }
+        else if flags && arg == "--content-type" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ct_arg = os.argv(i)
+        }
         else if flags && arg == "-f" {
             i = i + 1
             if i >= argc { return 2 }
             if pos_cnt < 32 { pos_args[pos_cnt] = os.argv(i); pos_cnt = pos_cnt + 1 } }
         else { if pos_cnt < 32 { pos_args[pos_cnt] = arg; pos_cnt = pos_cnt + 1 } }
         i = i + 1
+    }
+
+    if server_addr.len == 0 && sub != "server" && sub != "serve" && sub != "agent" {
+        let env_srv = os.env("KUDANETES_SERVER") ?? ""
+        if env_srv.len > 0 { server_addr = env_srv }
+    }
+    if token.len == 0 {
+        let env_tok = os.env("KUDANETES_TOKEN") ?? ""
+        if env_tok.len > 0 { token = env_tok }
     }
 
     var cdbuf: [512]u8
@@ -239,6 +265,109 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         return cluster.ServeAgent(cdir, al, server_addr, node_id, isolation, capacity, token)
     }
 
+    // Remote HTTP client mode (--server or KUDANETES_SERVER) with automatic 307 Raft leader redirect.
+    if server_addr.len > 0 {
+        var st = 0i32
+        var rn = 0usize
+        if sub == "status" {
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/status", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        } else if sub == "metrics" {
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/metrics", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        } else if sub == "events" {
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/events", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        } else if sub == "get" && pos_cnt > 0 {
+            var pb: [128]u8
+            let pp = join_dir("/api/v1", pos_args[0].as_bytes(), pb[0..128])
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", pp.as_bytes(), token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        } else if sub == "apply" && pos_cnt > 0 {
+            let n = read_all(pos_args[0], g_doc[0..MAX_DOC])
+            if n < 0 { eprintln("kudanetes apply: cannot read {}", pos_args[0]); return 1 }
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/apply", token.as_bytes(), b"application/octet-stream", g_doc[0..n as usize], g_out[0..g_out.len], &mut st)
+        } else if (sub == "submit" || sub == "run") && pos_cnt > 0 {
+            let n = read_all(pos_args[0], g_doc[0..MAX_DOC])
+            if n < 0 { eprintln("kudanetes submit: cannot read {}", pos_args[0]); return 1 }
+            var spath = b"/api/v1/jobs/submit"
+            if async_mode { spath = b"/api/v1/jobs/submit?async=1" }
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", spath, token.as_bytes(), b"application/json", g_doc[0..n as usize], g_out[0..g_out.len], &mut st)
+        } else if sub == "logs" && pos_cnt > 0 {
+            var pb: [256]u8
+            var pp = 0usize
+            let pre = b"/api/v1/jobs/logs?run_id="
+            for k in 0usize..pre.len { pb[pp] = pre[k]; pp = pp + 1 }
+            let rb = pos_args[0].as_bytes()
+            for k in 0usize..rb.len { if pp < 256 { pb[pp] = rb[k]; pp = pp + 1 } }
+            if step_arg.len > 0 {
+                let sp = b"&step="
+                for k in 0usize..sp.len { if pp < 256 { pb[pp] = sp[k]; pp = pp + 1 } }
+                let sb = step_arg.as_bytes()
+                for k in 0usize..sb.len { if pp < 256 { pb[pp] = sb[k]; pp = pp + 1 } }
+            }
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", pb[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+        } else if sub == "cancel" && pos_cnt > 0 {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_req_buf[0..256])
+            json.Key(&mut w, g_req_buf[0..256], b"run_id")
+            json.StrVal(&mut w, g_req_buf[0..256], pos_args[0].as_bytes())
+            json.ObjEnd(&mut w, g_req_buf[0..256])
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/jobs/cancel", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        } else if sub == "approve" && pos_cnt > 0 {
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_req_buf[0..512])
+            json.Key(&mut w, g_req_buf[0..512], b"run_id")
+            json.StrVal(&mut w, g_req_buf[0..512], pos_args[0].as_bytes())
+            if step_arg.len > 0 {
+                json.Key(&mut w, g_req_buf[0..512], b"step_id")
+                json.StrVal(&mut w, g_req_buf[0..512], step_arg.as_bytes())
+            }
+            json.ObjEnd(&mut w, g_req_buf[0..512])
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/jobs/approve", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        } else if sub == "reconcile" {
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/reconcile", token.as_bytes(), b"application/json", b"{}", g_out[0..g_out.len], &mut st)
+        } else if (sub == "cordon" || sub == "uncordon" || sub == "drain") && pos_cnt > 0 {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_req_buf[0..256])
+            json.Key(&mut w, g_req_buf[0..256], b"node_id")
+            json.StrVal(&mut w, g_req_buf[0..256], pos_args[0].as_bytes())
+            json.ObjEnd(&mut w, g_req_buf[0..256])
+            var ep = b"/api/v1/nodes/cordon"
+            if sub == "uncordon" { ep = b"/api/v1/nodes/uncordon" }
+            else if sub == "drain" { ep = b"/api/v1/nodes/drain" }
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", ep, token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        } else if sub == "claim" && tmpl.len > 0 {
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_req_buf[0..512])
+            if id_arg.len > 0 { json.Key(&mut w, g_req_buf[0..512], b"id"); json.StrVal(&mut w, g_req_buf[0..512], id_arg.as_bytes()) }
+            json.Key(&mut w, g_req_buf[0..512], b"template"); json.StrVal(&mut w, g_req_buf[0..512], tmpl.as_bytes())
+            json.Key(&mut w, g_req_buf[0..512], b"pool"); json.StrVal(&mut w, g_req_buf[0..512], pool.as_bytes())
+            json.ObjEnd(&mut w, g_req_buf[0..512])
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/claims", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        } else if sub == "suspend" && pos_cnt > 0 {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_req_buf[0..256])
+            json.Key(&mut w, g_req_buf[0..256], b"actor_id"); json.StrVal(&mut w, g_req_buf[0..256], pos_args[0].as_bytes())
+            json.ObjEnd(&mut w, g_req_buf[0..256])
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/actors/suspend", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        } else if sub == "fork" && pos_cnt > 0 {
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_req_buf[0..512])
+            json.Key(&mut w, g_req_buf[0..512], b"parent_id"); json.StrVal(&mut w, g_req_buf[0..512], pos_args[0].as_bytes())
+            if id_arg.len > 0 { json.Key(&mut w, g_req_buf[0..512], b"child_id"); json.StrVal(&mut w, g_req_buf[0..512], id_arg.as_bytes()) }
+            json.ObjEnd(&mut w, g_req_buf[0..512])
+            rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/actors/fork", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        } else {
+            eprintln("kudanetes --server: unsupported command or missing args: {}", sub)
+            return 2
+        }
+        if st <= 0 {
+            eprintln("kudanetes --server: request to {} failed", server_addr)
+            return 1
+        }
+        print("{}", str.from_bytes(g_out[0..rn]))
+        if rn > 0 && g_out[rn - 1] != 10u8 { println("") }
+        if st >= 200 && st < 300 { return 0 }
+        return 1
+    }
+
     var t: cluster.Tables
     if !cluster.LoadOrInit(cdir, &mut t) {
         eprintln("kudanetes: failed to open state in {}", cdir)
@@ -250,6 +379,67 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         let n = cluster.WriteStatusJSON(&t, g_out[0..g_out.len])
         println("{}", str.from_bytes(g_out[0..n]))
         return 0
+    }
+    if sub == "metrics" {
+        let n = cluster.WritePrometheusMetrics(&t, g_out[0..g_out.len])
+        print("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if sub == "cordon" {
+        if pos_cnt == 0 { eprintln("usage: kudanetes cordon <node-id>"); return 2 }
+        let ok = cluster.CordonNode(&mut t, pos_args[0].as_bytes())
+        let _ = cluster.Save(cdir)
+        if ok { println("cordoned {}", pos_args[0]); return 0 }
+        eprintln("kudanetes cordon: node not found {}", pos_args[0])
+        return 1
+    }
+    if sub == "uncordon" {
+        if pos_cnt == 0 { eprintln("usage: kudanetes uncordon <node-id>"); return 2 }
+        let ok = cluster.UncordonNode(&mut t, pos_args[0].as_bytes())
+        let _ = cluster.Save(cdir)
+        if ok { println("uncordoned {}", pos_args[0]); return 0 }
+        eprintln("kudanetes uncordon: node not found {}", pos_args[0])
+        return 1
+    }
+    if sub == "drain" {
+        if pos_cnt == 0 { eprintln("usage: kudanetes drain <node-id>"); return 2 }
+        let drained = cluster.DrainNode(cdir, &mut t, pos_args[0].as_bytes(), now_ms)
+        let _ = cluster.Save(cdir)
+        println("drained {} actors from {}", drained, pos_args[0])
+        return 0
+    }
+    if sub == "artifacts" {
+        if pos_cnt == 0 || pos_args[0] == "list" {
+            let n = cluster.WriteArtifactsJSON(&t, run_id_arg.as_bytes(), g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..n]))
+            return 0
+        }
+        if pos_args[0] == "put" {
+            if pos_cnt < 3 { eprintln("usage: kudanetes artifacts put <key> <file> [--run-id ID] [--content-type CT]"); return 2 }
+            let n = read_all(pos_args[2], g_doc[0..MAX_DOC])
+            if n < 0 { eprintln("kudanetes artifacts put: cannot read {}", pos_args[2]); return 1 }
+            var dig: [64]u8
+            if !cluster.PutArtifact(cdir, &mut t, pos_args[1].as_bytes(), run_id_arg.as_bytes(), ct_arg.as_bytes(), g_doc[0..n as usize], now_ms, dig[0..64]) {
+                eprintln("kudanetes artifacts put: failed")
+                return 1
+            }
+            let _ = cluster.Save(cdir)
+            println("{}", str.from_bytes(dig[0..64]))
+            return 0
+        }
+        if pos_args[0] == "get" {
+            if pos_cnt < 2 { eprintln("usage: kudanetes artifacts get <key>"); return 2 }
+            var ct_b: [128]u8
+            var ct_n = 0usize
+            var dig_b: [64]u8
+            var dig_n = 0usize
+            let bn = cluster.GetArtifactBlob(cdir, &t, pos_args[1].as_bytes(), ct_b[0..128], &mut ct_n, dig_b[0..64], &mut dig_n, g_doc[0..MAX_DOC])
+            if bn < 0 { eprintln("kudanetes artifacts get: not found {}", pos_args[1]); return 1 }
+            print("{}", str.from_bytes(g_doc[0..bn as usize]))
+            return 0
+        }
+        eprintln("usage: kudanetes artifacts <list|put|get> [args...]")
+        return 2
     }
     if sub == "events" {
         let n = cluster.WriteEventsJSON(since_rev, g_out[0..g_out.len])
