@@ -7,6 +7,7 @@ import (
     deltadb.storage
     shimu.web.nav
     shimu.web.style
+    std.json
     x.web
 )
 
@@ -20,10 +21,22 @@ func k8d_put(mut out: []mut u8, pos: usize, s: []u8) -> usize {
 }
 
 func k8d_build_css() -> usize {
-    var n = style.Sheet(g_k8d_ui_css[0..16384], b".k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem;margin-top:1rem}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}")
+    var n = style.Sheet(g_k8d_ui_css[0..16384], b".k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem;margin-top:1rem}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;font:13px/1.45 ui-monospace,monospace}.k8d-tbl th,.k8d-tbl td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e2e8e4;vertical-align:top}.k8d-tbl th{color:#3c4a42;font-weight:600}")
     n = web.CssToken(g_k8d_ui_css[0..16384], n, b"k8d", b"accent", b"#2354cc")
     n = web.CssRule(g_k8d_ui_css[0..16384], n, b"k8d", b"eyebrow", b"letter-spacing", b"0.08em")
     return n
+}
+
+func k8d_json_str_slice(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 || f.val.end - f.val.start < 2 { return b"" }
+    return obj[f.val.start + 1..f.val.end - 1]
+}
+
+func k8d_json_raw_slice(obj: []u8, key: []u8) -> []u8 {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return b"" }
+    return obj[f.val.start..f.val.end]
 }
 
 func RenderClusterShimuPage(
@@ -125,7 +138,7 @@ func RenderClusterShimuPage(
         }
     } else if route_path == "/ui/mcp" {
         n = k8d_put(out, n, b"<div class='eyebrow'>Built-In JSON-RPC 2.0 Agent Control</div><h1>MCP Server (POST /mcp)</h1>")
-        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (16 tools)</strong><pre class='k8d-pre'>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (18 tools)</strong><pre class='k8d-pre'>")
         let mn = WriteMCPToolsJSON(g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..mn])
         n = k8d_put(out, n, b"</pre></div>")
@@ -142,13 +155,45 @@ func RenderClusterShimuPage(
         n = web.Escaped(out, n, g_k8d_ui_json[0..artn])
         n = k8d_put(out, n, b"</pre></div>")
     } else if route_path == "/ui/events" {
-        n = k8d_put(out, n, b"<div class='eyebrow'>256-Slot Watch Ring</div><h1>Watch Events</h1>")
-        n = k8d_put(out, n, b"<div class='k8d-card'><pre class='k8d-pre'>")
-        let en = WriteEventsJSON(0u64, g_k8d_ui_json[0..g_k8d_ui_json.len])
-        n = web.Escaped(out, n, g_k8d_ui_json[0..en])
-        n = k8d_put(out, n, b"</pre></div>")
+        n = k8d_put(out, n, b"<div class='eyebrow'>128-Slot Live Event Ring</div><h1>Cluster Watch Events</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Stream live events</strong><pre class='k8d-pre'>k8d events --follow\nGET /api/v1/events?stream=1</pre></div>")
+        var last_ev_id = 0u64
+        let en = WriteClusterEventsJSON(0u64, 50usize, g_k8d_ui_json[0..g_k8d_ui_json.len], &mut last_ev_id)
+        let ev_doc = g_k8d_ui_json[0..en]
+        n = k8d_put(out, n, b"<div class='k8d-card'><table class='k8d-tbl'><thead><tr><th>id</th><th>kind</th><th>subject</th><th>detail</th><th>ts_ms</th></tr></thead><tbody>")
+        let ef = json.Field(ev_doc, b"events")
+        var row_cnt = 0usize
+        if ef.err == 0 && ef.val.start < ev_doc.len && ev_doc[ef.val.start] == 91u8 {
+            var pos = json.SkipWs(ev_doc, ef.val.start + 1)
+            while pos < ef.val.end && ev_doc[pos] != 93u8 {
+                if ev_doc[pos] == 44u8 {
+                    pos = json.SkipWs(ev_doc, pos + 1)
+                    continue
+                }
+                let rv = json.ReadValue(ev_doc, pos)
+                if rv.err != 0 { break }
+                let ev = ev_doc[rv.val.start..rv.val.end]
+                n = k8d_put(out, n, b"<tr><td>")
+                n = web.Escaped(out, n, k8d_json_raw_slice(ev, b"id"))
+                n = k8d_put(out, n, b"</td><td>")
+                n = web.Escaped(out, n, k8d_json_str_slice(ev, b"kind"))
+                n = k8d_put(out, n, b"</td><td>")
+                n = web.Escaped(out, n, k8d_json_str_slice(ev, b"subject"))
+                n = k8d_put(out, n, b"</td><td>")
+                n = web.Escaped(out, n, k8d_json_str_slice(ev, b"detail"))
+                n = k8d_put(out, n, b"</td><td>")
+                n = web.Escaped(out, n, k8d_json_raw_slice(ev, b"ts_ms"))
+                n = k8d_put(out, n, b"</td></tr>")
+                row_cnt = row_cnt + 1
+                pos = json.SkipWs(ev_doc, rv.val.end)
+            }
+        }
+        if row_cnt == 0 {
+            n = k8d_put(out, n, b"<tr><td colspan='5'>No cluster events recorded yet.</td></tr>")
+        }
+        n = k8d_put(out, n, b"</tbody></table></div>")
     } else {
-        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.18.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
+        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.19.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
         n = k8d_put(out, n, b"<div class='k8d-card'><strong>Cluster Status</strong><pre class='k8d-pre'>")
         let sn = WriteStatusJSON(t, g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..sn])

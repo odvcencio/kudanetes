@@ -5,6 +5,7 @@ pkg cluster
 
 import (
     std.crypto
+    std.hex
     std.json
 )
 
@@ -78,16 +79,10 @@ func get_u32le(src: []u8, off: usize) -> u32 {
 }
 
 func sha256_hex(data: []u8, mut out: []mut u8) -> usize {
+    if out.len < 64 { return 0 }
     var d: crypto.Sha256Digest
     crypto.Sha256Oneshot(data, &mut d)
-    let hex = b"0123456789abcdef"
-    if out.len < 64 { return 0 }
-    for i in 0usize..32 {
-        let b = d.bytes[i]
-        out[i * 2] = hex[(b >> 4) as usize]
-        out[i * 2 + 1] = hex[(b & 15u8) as usize]
-    }
-    return 64
+    return hex.Encode(d.bytes[0..32], out) ?? 0usize
 }
 
 func actor_workspace_path(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {

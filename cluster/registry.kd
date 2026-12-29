@@ -8,6 +8,7 @@ pkg cluster
 import (
     deltadb.storage
     std.fs as stdfs
+    std.hex
     std.http
     std.json
     std.text
@@ -36,12 +37,10 @@ var g_reg_dir_buf: [131072]u8
 var g_reg_gc_man: [65536]u8
 
 func IsValidRegistryHex64(h: []u8) -> bool {
-    if h.len != 64 { return false }
+    if h.len != 64 || !hex.IsValid(h) { return false }
     for i in 0usize..64 {
         let c = h[i]
-        let ok_d = c >= 48u8 && c <= 57u8
-        let ok_h = c >= 97u8 && c <= 102u8
-        if !ok_d && !ok_h { return false }
+        if c >= 65u8 && c <= 70u8 { return false }
     }
     return true
 }

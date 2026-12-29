@@ -104,9 +104,7 @@ func tp_build_header(rel_path: []u8, typeflag: u8, mode: u64, size: u64, link_ta
 }
 
 func tp_is_dir(path: str) -> bool uses /fs:ro {
-    var probe: [64]u8
-    let res = fs.list(path, probe[0..64])
-    return res.err == 0 || res.err == 28 || res.err == 22
+    return stdfs.IsDir(path)
 }
 
 func tp_write_file_entry(out_fd: i32, full_path: str, rel_path: []u8) -> bool uses /fs:rw {
