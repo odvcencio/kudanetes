@@ -11,9 +11,11 @@ import (
 
 var g_cli_req: [2162688]u8
 var g_cli_resp: [2162688]u8
+var g_cli_resp_hdr_len: usize = 0
 var g_agent_req: [2162688]u8
 var g_agent_resp: [2162688]u8
 var g_agent_out: [65536]u8
+var g_agent_argv_buf: [32][512]u8
 
 func find_hdr_end(buf: []u8) -> i64 {
     if buf.len < 4 { return -1 }
@@ -48,6 +50,7 @@ func HttpCallWithHeaders(
     mut status_out: &mut i32,
 ) -> usize uses /net:rw, /clock:ro {
     *status_out = 0
+    g_cli_resp_hdr_len = 0
     var p = c_copy(g_cli_req[0..g_cli_req.len], method)
     if p < g_cli_req.len { g_cli_req[p] = 32u8; p = p + 1 }
     p = p + c_copy(g_cli_req[p..g_cli_req.len], path)
@@ -102,12 +105,33 @@ func HttpCallWithHeaders(
     if hend < 0 {
         return 0
     }
+    g_cli_resp_hdr_len = hend as usize
     *status_out = parse_http_status(g_cli_resp[0..hend as usize])
     let bstart = (hend as usize) + 4
     if bstart >= rlen {
         return 0
     }
     return c_copy(resp_body, g_cli_resp[bstart..rlen])
+}
+
+// HttpLastHeader extracts a named header value (case-insensitive) from the most
+// recent HttpCallWithHeaders response headers.
+func HttpLastHeader(name: []u8, mut dst: []mut u8) -> usize {
+    if g_cli_resp_hdr_len == 0 || name.len == 0 { return 0 }
+    let hdr_bytes = g_cli_resp[0..g_cli_resp_hdr_len]
+    var pos = 0usize
+    while pos < hdr_bytes.len {
+        var lend = pos
+        while lend < hdr_bytes.len && hdr_bytes[lend] != 10u8 { lend = lend + 1 }
+        var line = hdr_bytes[pos..lend]
+        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
+        if lend < hdr_bytes.len { pos = lend + 1 } else { pos = hdr_bytes.len }
+        if line.len > name.len + 1 && line[name.len] == 58u8 && ascii_eq_fold(line[0..name.len], name) {
+            let val = trim_ws_slice(line[name.len + 1..line.len])
+            return c_copy(dst, val)
+        }
+    }
+    return 0
 }
 
 // HttpCall performs a single HTTP/1.1 request with Connection: close and optional
@@ -246,7 +270,8 @@ func parse_argv_json(body: []u8, mut argv_s: []mut str) -> usize {
             if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
                 raw = raw[1..raw.len - 1]
             }
-            argv_s[ac] = str.from_bytes(raw)
+            let un = json_unescape_copy(raw, g_agent_argv_buf[ac][0..512])
+            argv_s[ac] = str.from_bytes(g_agent_argv_buf[ac][0..un])
             ac = ac + 1
             pos = json.SkipWs(body, rv.val.end)
         }
@@ -332,7 +357,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.4.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.5.0\"}")
             net.close(conn)
             continue
         }
@@ -470,7 +495,9 @@ func ServeAgent(
                 var rf_b: [512]u8
                 let rf_n = ResolveTemplateRootfs(agent_dir, img, rf_b[0..512])
                 rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
-            } else if eff_iso == "cells" || eff_iso == "cell" {
+            } else if eff_iso == "cell" {
+                rc = ExecViaNativeCell(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+            } else if eff_iso == "cells" {
                 rc = exec_via_cells(agent_dir, aid, ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "namespace" {
                 rc = exec_via_namespace(ws, argv_s[0..ac], empty_env[0..0], airgap, g_agent_out[0..g_agent_out.len], &mut slen)

@@ -34,6 +34,8 @@ struct AsyncJobSlot {
     StepState: [64]u8,
     StepApproved: [64]bool,
     StepAttempts: [64]i32,
+    StepIter: [64]i32,
+    StepExpanded: [64]bool,
     StepStartMs: [64]i64,
     StepChildID: [64][128]u8,
     StepChildLen: [64]usize,
@@ -48,6 +50,10 @@ var g_async_jobs: [8]AsyncJobSlot
 var g_aj_out: [16384]u8
 var g_aj_ckpt: [64]u8
 var g_aj_prev_rev: u64 = 0
+var g_aj_scatter_items: [16][128]u8
+var g_aj_scatter_lens: [16]usize
+var g_aj_scatter_buf: [16384]u8
+var g_aj_subst_buf: [512]u8
 
 func aj_step_status_bytes(st: u8) -> []u8 {
     if st == AJ_RUNNING { return b"running" }
@@ -59,7 +65,16 @@ func aj_step_status_bytes(st: u8) -> []u8 {
 }
 
 func aj_deps_done(slot: &AsyncJobSlot, step_idx: usize) -> bool {
-    let sid = slot.Job.Steps[step_idx].ID[0..slot.Job.Steps[step_idx].IDLen]
+    let stp = &slot.Job.Steps[step_idx]
+    if stp.ScatterFromLen > 0 {
+        let sf = JobFindStep(&slot.Job, stp.ScatterFrom[0..stp.ScatterFromLen])
+        if sf >= 0 && (sf as usize) < 64 {
+            if slot.StepState[sf as usize] != AJ_OK {
+                return false
+            }
+        }
+    }
+    let sid = stp.ID[0..stp.IDLen]
     for ei in 0usize..slot.Job.EdgeCount {
         let e = &slot.Job.Edges[ei]
         if c_eq(e.To[0..e.ToLen], sid) {
@@ -71,6 +86,198 @@ func aj_deps_done(slot: &AsyncJobSlot, step_idx: usize) -> bool {
             }
         }
     }
+    return true
+}
+
+func aj_subst_item(src: []u8, item: []u8, mut dst: []mut u8) -> usize {
+    let needle = b"{{item}}"
+    var i = 0usize
+    var op = 0usize
+    while i < src.len && op < dst.len {
+        if i + needle.len <= src.len && c_eq(src[i..i + needle.len], needle) {
+            op = op + c_copy(dst[op..dst.len], item)
+            i = i + needle.len
+        } else {
+            dst[op] = src[i]
+            op = op + 1
+            i = i + 1
+        }
+    }
+    return op
+}
+
+func aj_parse_scatter_array(raw: []u8) -> usize {
+    var start = -1i64
+    for i in 0usize..raw.len {
+        if raw[i] == 91u8 { start = i as i64; break }
+    }
+    if start < 0 { return 0 }
+    let doc = raw[start as usize..raw.len]
+    var pos = json.SkipWs(doc, 1)
+    var cnt = 0usize
+    while pos < doc.len && doc[pos] != 93u8 && cnt < 16 {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let val = strip_quotes(doc[rv.val.start..rv.val.end])
+        g_aj_scatter_lens[cnt] = json_unescape_copy(val, g_aj_scatter_items[cnt][0..128])
+        cnt = cnt + 1
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    return cnt
+}
+
+func aj_read_scatter_source(cluster_dir: str, t: &Tables, slot_idx: usize, upstream_id: []u8) -> usize uses /fs:ro {
+    var base_id: [128]u8
+    let base_n = c_copy(base_id[0..128], g_async_jobs[slot_idx].ActorID[0..g_async_jobs[slot_idx].ActorIDLen])
+    var ws_b: [512]u8
+    let ws = actor_workspace_path(cluster_dir, base_id[0..base_n], ws_b[0..512])
+    var sp_b: [640]u8
+    var sp = c_copy(sp_b[0..640], ws.as_bytes())
+    if sp > 0 && sp_b[sp - 1] != 47u8 && sp < 640 { sp_b[sp] = 47u8; sp = sp + 1 }
+    sp = sp + c_copy(sp_b[sp..640], b".k8d/scatter/")
+    sp = sp + c_copy(sp_b[sp..640], upstream_id)
+    sp = sp + c_copy(sp_b[sp..640], b".json")
+    let sf_path = str.from_bytes(sp_b[0..sp])
+    if fs.exists(sf_path) {
+        let got = read_file_bytes(sf_path, g_aj_scatter_buf[0..g_aj_scatter_buf.len])
+        if got > 0 { return got as usize }
+    }
+    var rid_b: [64]u8
+    let rid_n = c_copy(rid_b[0..64], g_async_jobs[slot_idx].RunID[0..g_async_jobs[slot_idx].RunIDLen])
+    var sk: [256]u8
+    let skn = MakeStepKey(rid_b[0..rid_n], upstream_id, sk[0..256])
+    let row = FindRowByKey(t.JobSteps, sk[0..skn])
+    if row >= 0 {
+        return storage.TblGetCell(row, 11, g_aj_scatter_buf[0..g_aj_scatter_buf.len])
+    }
+    return 0
+}
+
+func aj_expand_scatter(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize) -> bool uses /fs:ro {
+    var up_b: [128]u8
+    let up_n = c_copy(up_b[0..128], g_async_jobs[slot_idx].Job.Steps[si].ScatterFrom[0..g_async_jobs[slot_idx].Job.Steps[si].ScatterFromLen])
+    var rid_b: [64]u8
+    let rid_n = c_copy(rid_b[0..64], g_async_jobs[slot_idx].RunID[0..g_async_jobs[slot_idx].RunIDLen])
+    var tmpl_sid: [128]u8
+    let tmpl_sid_n = c_copy(tmpl_sid[0..128], g_async_jobs[slot_idx].Job.Steps[si].ID[0..g_async_jobs[slot_idx].Job.Steps[si].IDLen])
+
+    let raw_n = aj_read_scatter_source(cluster_dir, t, slot_idx, up_b[0..up_n])
+    let item_cnt = aj_parse_scatter_array(g_aj_scatter_buf[0..raw_n])
+    g_async_jobs[slot_idx].StepExpanded[si] = true
+
+    if item_cnt == 0 {
+        g_async_jobs[slot_idx].StepState[si] = AJ_OK
+        let _ = UpsertJobStep(t, rid_b[0..rid_n], tmpl_sid[0..tmpl_sid_n], b"ok", b"", b"", 0, 0, g_async_jobs[slot_idx].Job.Steps[si].MaxRetries as i64, 0, b"", b"empty scatter")
+        return true
+    }
+
+    var base_sc = g_async_jobs[slot_idx].Job.StepCount
+    var avail = 0usize
+    if base_sc < 64 { avail = 64 - base_sc }
+    var expand_n = item_cnt
+    if expand_n > avail { expand_n = avail }
+    if expand_n == 0 {
+        g_async_jobs[slot_idx].StepState[si] = AJ_FAILED
+        g_async_jobs[slot_idx].Failed = true
+        let _ = UpsertJobStep(t, rid_b[0..rid_n], tmpl_sid[0..tmpl_sid_n], b"failed", b"", b"", 1, 0, 0, 0, b"", b"scatter step limit reached")
+        return true
+    }
+
+    var child_idxs: [16]usize
+    for k in 0usize..expand_n {
+        let ci = base_sc + k
+        child_idxs[k] = ci
+        var nb: [32]u8
+        var idp = c_copy(g_async_jobs[slot_idx].Job.Steps[ci].ID[0..128], tmpl_sid[0..tmpl_sid_n])
+        idp = idp + c_copy(g_async_jobs[slot_idx].Job.Steps[ci].ID[idp..128], b"__")
+        idp = idp + c_copy(g_async_jobs[slot_idx].Job.Steps[ci].ID[idp..128], fmt_u64(k as u64, nb[0..32]))
+        g_async_jobs[slot_idx].Job.Steps[ci].IDLen = idp
+
+        let ac = g_async_jobs[slot_idx].Job.Steps[si].ArgvCount
+        g_async_jobs[slot_idx].Job.Steps[ci].ArgvCount = ac
+        for a in 0usize..ac {
+            let slen = g_async_jobs[slot_idx].Job.Steps[si].ArgvLens[a]
+            let sub_n = aj_subst_item(g_async_jobs[slot_idx].Job.Steps[si].Argv[a][0..slen], g_aj_scatter_items[k][0..g_aj_scatter_lens[k]], g_aj_subst_buf[0..512])
+            g_async_jobs[slot_idx].Job.Steps[ci].ArgvLens[a] = c_copy(g_async_jobs[slot_idx].Job.Steps[ci].Argv[a][0..256], g_aj_subst_buf[0..sub_n])
+        }
+
+        var tmpl_copy: [128]u8
+        let tlen = c_copy(tmpl_copy[0..128], g_async_jobs[slot_idx].Job.Steps[si].Template[0..g_async_jobs[slot_idx].Job.Steps[si].TemplateLen])
+        g_async_jobs[slot_idx].Job.Steps[ci].TemplateLen = c_copy(g_async_jobs[slot_idx].Job.Steps[ci].Template[0..128], tmpl_copy[0..tlen])
+        g_async_jobs[slot_idx].Job.Steps[ci].TimeoutMs = g_async_jobs[slot_idx].Job.Steps[si].TimeoutMs
+        g_async_jobs[slot_idx].Job.Steps[ci].MaxRetries = g_async_jobs[slot_idx].Job.Steps[si].MaxRetries
+        g_async_jobs[slot_idx].Job.Steps[ci].Gate = g_async_jobs[slot_idx].Job.Steps[si].Gate
+        g_async_jobs[slot_idx].Job.Steps[ci].CostMicros = g_async_jobs[slot_idx].Job.Steps[si].CostMicros
+        g_async_jobs[slot_idx].Job.Steps[ci].InRace = g_async_jobs[slot_idx].Job.Steps[si].InRace
+        g_async_jobs[slot_idx].Job.Steps[ci].ScatterFromLen = 0
+        g_async_jobs[slot_idx].Job.Steps[ci].LoopMax = g_async_jobs[slot_idx].Job.Steps[si].LoopMax
+        var uc_copy: [128]u8
+        let ulen = c_copy(uc_copy[0..128], g_async_jobs[slot_idx].Job.Steps[si].UntilContains[0..g_async_jobs[slot_idx].Job.Steps[si].UntilContainsLen])
+        g_async_jobs[slot_idx].Job.Steps[ci].UntilContainsLen = c_copy(g_async_jobs[slot_idx].Job.Steps[ci].UntilContains[0..128], uc_copy[0..ulen])
+
+        g_async_jobs[slot_idx].StepState[ci] = AJ_PENDING
+        g_async_jobs[slot_idx].StepApproved[ci] = false
+        g_async_jobs[slot_idx].StepAttempts[ci] = 0
+        g_async_jobs[slot_idx].StepIter[ci] = 0
+        g_async_jobs[slot_idx].StepExpanded[ci] = false
+        g_async_jobs[slot_idx].StepStartMs[ci] = 0
+        g_async_jobs[slot_idx].StepChildLen[ci] = 0
+        g_async_jobs[slot_idx].StepNodeIDLen[ci] = 0
+        g_async_jobs[slot_idx].StepNodeAddrLen[ci] = 0
+        g_async_jobs[slot_idx].StepIsRem[ci] = false
+
+        var cid_b: [128]u8
+        let cid_n = c_copy(cid_b[0..128], g_async_jobs[slot_idx].Job.Steps[ci].ID[0..idp])
+        let _ = UpsertJobStep(t, rid_b[0..rid_n], cid_b[0..cid_n], b"pending", b"", b"", 0, 0, g_async_jobs[slot_idx].Job.Steps[ci].MaxRetries as i64, 0, b"", b"")
+    }
+    g_async_jobs[slot_idx].Job.StepCount = base_sc + expand_n
+
+    // Rewire outgoing edges (From == tmpl_sid) to depend on every expanded child <id>__k.
+    let orig_ec = g_async_jobs[slot_idx].Job.EdgeCount
+    for ei in 0usize..orig_ec {
+        if c_eq(g_async_jobs[slot_idx].Job.Edges[ei].From[0..g_async_jobs[slot_idx].Job.Edges[ei].FromLen], tmpl_sid[0..tmpl_sid_n]) {
+            var to_b: [128]u8
+            let to_n = c_copy(to_b[0..128], g_async_jobs[slot_idx].Job.Edges[ei].To[0..g_async_jobs[slot_idx].Job.Edges[ei].ToLen])
+            let ci0 = child_idxs[0]
+            var c0_b: [128]u8
+            let c0_len = c_copy(c0_b[0..128], g_async_jobs[slot_idx].Job.Steps[ci0].ID[0..g_async_jobs[slot_idx].Job.Steps[ci0].IDLen])
+            g_async_jobs[slot_idx].Job.Edges[ei].FromLen = c_copy(g_async_jobs[slot_idx].Job.Edges[ei].From[0..128], c0_b[0..c0_len])
+            for k in 1usize..expand_n {
+                let ec = g_async_jobs[slot_idx].Job.EdgeCount
+                if ec >= 128 { break }
+                let cik = child_idxs[k]
+                var ck_b: [128]u8
+                let ck_len = c_copy(ck_b[0..128], g_async_jobs[slot_idx].Job.Steps[cik].ID[0..g_async_jobs[slot_idx].Job.Steps[cik].IDLen])
+                g_async_jobs[slot_idx].Job.Edges[ec].FromLen = c_copy(g_async_jobs[slot_idx].Job.Edges[ec].From[0..128], ck_b[0..ck_len])
+                g_async_jobs[slot_idx].Job.Edges[ec].ToLen = c_copy(g_async_jobs[slot_idx].Job.Edges[ec].To[0..128], to_b[0..to_n])
+                g_async_jobs[slot_idx].Job.EdgeCount = ec + 1
+            }
+        }
+    }
+    // Propagate incoming edges (To == tmpl_sid) to every expanded child <id>__k.
+    for ei in 0usize..orig_ec {
+        if c_eq(g_async_jobs[slot_idx].Job.Edges[ei].To[0..g_async_jobs[slot_idx].Job.Edges[ei].ToLen], tmpl_sid[0..tmpl_sid_n]) {
+            var from_b: [128]u8
+            let from_n = c_copy(from_b[0..128], g_async_jobs[slot_idx].Job.Edges[ei].From[0..g_async_jobs[slot_idx].Job.Edges[ei].FromLen])
+            for k in 0usize..expand_n {
+                let ec = g_async_jobs[slot_idx].Job.EdgeCount
+                if ec >= 128 { break }
+                let cik = child_idxs[k]
+                var ck_b: [128]u8
+                let ck_len = c_copy(ck_b[0..128], g_async_jobs[slot_idx].Job.Steps[cik].ID[0..g_async_jobs[slot_idx].Job.Steps[cik].IDLen])
+                g_async_jobs[slot_idx].Job.Edges[ec].FromLen = c_copy(g_async_jobs[slot_idx].Job.Edges[ec].From[0..128], from_b[0..from_n])
+                g_async_jobs[slot_idx].Job.Edges[ec].ToLen = c_copy(g_async_jobs[slot_idx].Job.Edges[ec].To[0..128], ck_b[0..ck_len])
+                g_async_jobs[slot_idx].Job.EdgeCount = ec + 1
+            }
+        }
+    }
+
+    g_async_jobs[slot_idx].StepState[si] = AJ_OK
+    let _ = UpsertJobStep(t, rid_b[0..rid_n], tmpl_sid[0..tmpl_sid_n], b"ok", b"", b"", 0, 0, g_async_jobs[slot_idx].Job.Steps[si].MaxRetries as i64, 0, b"", b"scatter expanded")
     return true
 }
 
@@ -231,6 +438,8 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
         g_async_jobs[si_slot].StepState[i] = AJ_PENDING
         g_async_jobs[si_slot].StepApproved[i] = false
         g_async_jobs[si_slot].StepAttempts[i] = 0
+        g_async_jobs[si_slot].StepIter[i] = 0
+        g_async_jobs[si_slot].StepExpanded[i] = false
         g_async_jobs[si_slot].StepStartMs[i] = 0
         g_async_jobs[si_slot].StepChildLen[i] = 0
         g_async_jobs[si_slot].StepNodeIDLen[i] = 0
@@ -249,9 +458,10 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
         let _ = UpsertJobStep(t, rid_copy[0..rid_n], sid_b[0..sid_n], init_st, b"", b"", 0, 0, max_r, 0, b"", b"")
     }
 
-    // Launch immediately ready non-gated steps.
+    // Launch immediately ready non-gated, non-scatter steps.
     for i in 0usize..scount {
         if i >= 64 { break }
+        if g_async_jobs[si_slot].Job.Steps[i].ScatterFromLen > 0 { continue }
         if !aj_deps_done(&g_async_jobs[si_slot], i) { continue }
         if g_async_jobs[si_slot].Job.Steps[i].Gate && !g_async_jobs[si_slot].StepApproved[i] {
             g_async_jobs[si_slot].StepState[i] = AJ_GATED
@@ -360,6 +570,28 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
             terminate_branch_actor(cluster_dir, t, child_b[0..child_n], nid_b[0..nid_n], naddr_b[0..naddr_n], is_rem, false)
             let cost = g_async_jobs[s].Job.Steps[i].CostMicros
             if rc == 0 {
+                // Bounded loop_max / until_contains retry loop.
+                let lmax = g_async_jobs[s].Job.Steps[i].LoopMax
+                if lmax > 1 {
+                    let uc_n = g_async_jobs[s].Job.Steps[i].UntilContainsLen
+                    let matched = uc_n == 0 || BytesHasSub(g_aj_out[0..olen], g_async_jobs[s].Job.Steps[i].UntilContains[0..uc_n])
+                    if !matched {
+                        g_async_jobs[s].TotalCost = g_async_jobs[s].TotalCost + cost
+                        if g_async_jobs[s].StepIter[i] + 1 < lmax && !g_async_jobs[s].Cancelled {
+                            g_async_jobs[s].StepIter[i] = g_async_jobs[s].StepIter[i] + 1
+                            let _ = UpsertJobStep(t, rid_b[0..rid_n], sid_b[0..sid_n], b"running", child_b[0..child_n], nid_b[0..nid_n], 0, att, max_r, cost, g_aj_ckpt[0..ckpt_n], g_aj_out[0..olen])
+                            if !aj_launch_step(cluster_dir, t, s, i, now_ms) {
+                                g_async_jobs[s].StepState[i] = AJ_FAILED
+                                g_async_jobs[s].Failed = true
+                            }
+                            continue
+                        }
+                        g_async_jobs[s].StepState[i] = AJ_FAILED
+                        g_async_jobs[s].Failed = true
+                        let _ = UpsertJobStep(t, rid_b[0..rid_n], sid_b[0..sid_n], b"failed", child_b[0..child_n], nid_b[0..nid_n], 1, att, max_r, cost, g_aj_ckpt[0..ckpt_n], b"loop_max exhausted without matching until_contains")
+                        continue
+                    }
+                }
                 g_async_jobs[s].StepState[i] = AJ_OK
                 g_async_jobs[s].TotalCost = g_async_jobs[s].TotalCost + cost
                 let _ = UpsertJobStep(t, rid_b[0..rid_n], sid_b[0..sid_n], b"ok", child_b[0..child_n], nid_b[0..nid_n], 0, att, max_r, cost, g_aj_ckpt[0..ckpt_n], g_aj_out[0..olen])
@@ -396,12 +628,31 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
             }
         }
 
+        // 1b. Expand ready dynamic scatter_from template steps before launching wave.
+        if !g_async_jobs[s].Failed && !g_async_jobs[s].Cancelled {
+            let exp_sc = g_async_jobs[s].Job.StepCount
+            for i in 0usize..exp_sc {
+                if i >= 64 { break }
+                if g_async_jobs[s].StepState[i] != AJ_PENDING { continue }
+                if g_async_jobs[s].Job.Steps[i].ScatterFromLen == 0 || g_async_jobs[s].StepExpanded[i] { continue }
+                let sf_idx = JobFindStep(&g_async_jobs[s].Job, g_async_jobs[s].Job.Steps[i].ScatterFrom[0..g_async_jobs[s].Job.Steps[i].ScatterFromLen])
+                if sf_idx < 0 || (sf_idx as usize) >= 64 { continue }
+                if g_async_jobs[s].StepState[sf_idx as usize] != AJ_OK { continue }
+                if !aj_deps_done(&g_async_jobs[s], i) { continue }
+                if aj_expand_scatter(cluster_dir, t, s, i) {
+                    changed = true
+                }
+            }
+        }
+
         // 2. Launch newly ready pending steps (or mark gated).
         if !g_async_jobs[s].Failed && !g_async_jobs[s].Cancelled {
-            for i in 0usize..scount {
+            let cur_sc = g_async_jobs[s].Job.StepCount
+            for i in 0usize..cur_sc {
                 if i >= 64 { break }
                 let st = g_async_jobs[s].StepState[i]
                 if st != AJ_PENDING && st != AJ_GATED { continue }
+                if g_async_jobs[s].Job.Steps[i].ScatterFromLen > 0 && !g_async_jobs[s].StepExpanded[i] { continue }
                 if !aj_deps_done(&g_async_jobs[s], i) { continue }
                 if g_async_jobs[s].Job.Steps[i].Gate && !g_async_jobs[s].StepApproved[i] {
                     if st != AJ_GATED {
@@ -424,8 +675,9 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
         }
 
         // 3. Check job completion.
+        let fin_sc = g_async_jobs[s].Job.StepCount
         var any_active = false
-        for i in 0usize..scount {
+        for i in 0usize..fin_sc {
             if i >= 64 { break }
             let st = g_async_jobs[s].StepState[i]
             if st == AJ_PENDING || st == AJ_RUNNING || st == AJ_GATED {

@@ -20,6 +20,11 @@ struct JobStep {
     Gate: bool,
     CostMicros: i64,
     InRace: bool,
+    ScatterFrom: [128]u8,
+    ScatterFromLen: usize,
+    LoopMax: i32,
+    UntilContains: [128]u8,
+    UntilContainsLen: usize,
 }
 
 struct JobEdge {
@@ -149,6 +154,23 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
         let in_race = default_race || c_eq(race_raw, b"true")
         job.Steps[si].InRace = in_race
         if in_race { job.HasRace = true }
+
+        let sf_raw = j_str(sobj, b"scatter_from")
+        if sf_raw.len > 0 {
+            job.Steps[si].ScatterFromLen = json_unescape_copy(sf_raw, job.Steps[si].ScatterFrom[0..128])
+        } else {
+            job.Steps[si].ScatterFromLen = 0
+        }
+        let lm_raw = j_i64(sobj, b"loop_max", 0i64)
+        if lm_raw < 0 { job.Steps[si].LoopMax = 0 }
+        else if lm_raw > 32 { job.Steps[si].LoopMax = 32 }
+        else { job.Steps[si].LoopMax = lm_raw as i32 }
+        let uc_raw = j_str(sobj, b"until_contains")
+        if uc_raw.len > 0 {
+            job.Steps[si].UntilContainsLen = json_unescape_copy(uc_raw, job.Steps[si].UntilContains[0..128])
+        } else {
+            job.Steps[si].UntilContainsLen = 0
+        }
 
         job.Steps[si].ArgvCount = 0
         let af = json.Field(sobj, b"argv")

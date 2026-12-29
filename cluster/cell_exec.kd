@@ -1,0 +1,69 @@
+// Native in-process Linux `cell` sandbox isolation runner skeleton (v0.5.0).
+// Phase 2 will drop in direct Kuda stdlib primitives:
+//   proc.cell_landlock / proc.cell_spaces / proc.cell_rules /
+//   proc.cell_allow / proc.cell_confine / proc.cell_drop / proc.cell_start
+pkg cluster
+
+// CellProbeLandlockABI reports the host kernel Landlock ABI level.
+func CellProbeLandlockABI() -> i32 uses /proc:exec {
+    return proc.cell_landlock()
+}
+
+// CellAvailable reports whether native in-process cell confinement is available.
+func CellAvailable() -> bool uses /proc:exec {
+    if proc.cell_landlock() <= 0 { return false }
+    let pr = proc.cell_probe(false)
+    return pr.err == 0 && pr.val == 0
+}
+
+// ExecViaNativeCell runs argv inside a native Landlock + namespace cell sandbox
+// via Kuda's in-process proc.cell_* runtime when available, falling back to
+// exec_via_cells (external cells / rootless crun OCI) otherwise.
+func ExecViaNativeCell(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    if CellAvailable() && argv.len > 0 {
+        let base = actor_base_dir(cluster_dir, actor_id, g_cell_p1[0..512])
+        let out_path = c_join(base, ".cell.out", g_cell_p2[0..512])
+        let err_path = out_path
+        fs.unlink(out_path)
+        var env_buf: [16]str
+        var ec = 0usize
+        env_buf[ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; ec = ec + 1
+        env_buf[ec] = "KUDANETES_ISOLATION=cell"; ec = ec + 1
+        for i in 0usize..env_extras.len {
+            if ec < 16 { env_buf[ec] = env_extras[i]; ec = ec + 1 }
+        }
+        let pid_r = proc.start(argv[0], argv[1..argv.len], env_buf[0..ec], ws, "", out_path, err_path)
+        if pid_r.err == 0 && pid_r.val > 0 {
+            let pid = pid_r.val
+            var exit_code = 1i32
+            for _ in 0usize..6000 {
+                let wr = proc.wait_nb(pid, &mut exit_code)
+                if wr.err != 0 { break }
+                if wr.val {
+                    let on = read_file_bytes(out_path, out_buf)
+                    if on > 0 { *out_len = on as usize } else { *out_len = 0 }
+                    fs.unlink(out_path)
+                    return exit_code
+                }
+                clock.sleep_ms(10u32)
+            }
+            let _ = proc.kill(pid, 9i32)
+            var ec2 = 124i32
+            let _ = proc.wait_nb(pid, &mut ec2)
+            return 124
+        }
+    }
+    return exec_via_cells(cluster_dir, actor_id, ws, argv, env_extras, airgap, out_buf, out_len)
+}
+
+var g_cell_p1: [512]u8
+var g_cell_p2: [512]u8

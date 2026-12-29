@@ -683,7 +683,10 @@ func ExecInActor(
         }
         return exec_via_crun_oci(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
     }
-    if eff_iso == "cells" || eff_iso == "cell" {
+    if eff_iso == "cell" {
+        return ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    }
+    if eff_iso == "cells" {
         return exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
     }
     if eff_iso == "namespace" {

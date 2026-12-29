@@ -484,15 +484,62 @@ func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64
     return SubmitJob(cluster_dir, t, &g_job, now_ms, out_json)
 }
 
-func verify_request_token(req_buf: []u8, hdr_off: usize) -> bool {
-    if g_raft.TokenLen == 0 { return true }
+func extract_request_token(req_buf: []u8, hdr_off: usize) -> []u8 {
     let tok = http.Header(req_buf, hdr_off, b"X-Kudanetes-Token")
-    if tok.len > 0 { return VerifyClusterToken(tok) }
+    if tok.len > 0 { return tok }
     let auth = http.Header(req_buf, hdr_off, b"Authorization")
     if auth.len > 7 && c_eq(auth[0..7], b"Bearer ") {
-        return VerifyClusterToken(auth[7..auth.len])
+        return auth[7..auth.len]
     }
-    return false
+    return b""
+}
+
+func verify_request_token_role(
+    req_buf: []u8,
+    hdr_off: usize,
+    now_unix: i64,
+    mut role_out: []mut u8,
+    mut role_len: &mut usize,
+) -> bool {
+    *role_len = 0
+    if g_raft.TokenLen == 0 {
+        *role_len = c_copy(role_out, b"admin")
+        return true
+    }
+    let tok = extract_request_token(req_buf, hdr_off)
+    if tok.len == 0 { return false }
+    if VerifyClusterToken(tok) {
+        *role_len = c_copy(role_out, b"admin")
+        return true
+    }
+    return VerifyScopedToken(g_raft.Token[0..g_raft.TokenLen], tok, now_unix, role_out, role_len)
+}
+
+func is_admin_route(ps: str) -> bool {
+    return ps == "/api/v1/apply" ||
+        ps == "/api/v1/nodes/cordon" ||
+        ps == "/api/v1/nodes/uncordon" ||
+        ps == "/api/v1/nodes/drain" ||
+        ps == "/api/v1/tokens/mint" ||
+        ps == "/api/v1/jobs/approve" ||
+        ps == "/api/v1/jobs/cancel"
+}
+
+func is_worker_allowed_route(ps: str) -> bool {
+    return ps == "/healthz" ||
+        ps == "/metrics" ||
+        ps == "/api/v1/status" ||
+        ps == "/api/v1/nodes/register" ||
+        ps == "/api/v1/nodes/heartbeat" ||
+        ps == "/api/v1/raft/status" ||
+        str.starts_with(ps, "/api/v1/artifacts") ||
+        str.starts_with(ps, "/api/v1/egress/")
+}
+
+func verify_request_token(req_buf: []u8, hdr_off: usize) -> bool {
+    var role_b: [32]u8
+    var role_n = 0usize
+    return verify_request_token_role(req_buf, hdr_off, 0i64, role_b[0..32], &mut role_n)
 }
 
 func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
@@ -560,7 +607,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.4.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.5.0\"}")
             net.close(conn)
             continue
         }
@@ -583,12 +630,21 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             continue
         }
 
-        // Token auth on mutating/raft/mcp routes when configured.
+        // Token auth & scoped RBAC on mutating/raft/mcp routes when configured.
         // POST /api/v1/webhooks/<name> authenticates via HMAC-SHA256 instead of Bearer token.
+        let now_unix = now_ms / 1000i64
+        var req_role_b: [32]u8
+        var req_role_n = 0usize
+        let has_tok = extract_request_token(g_srv_req[0..g_srv_req.len], req.headersOff).len > 0
         let needs_auth = req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")
-        if needs_auth && g_raft.TokenLen > 0 {
-            if !verify_request_token(g_srv_req[0..g_srv_req.len], req.headersOff) {
+        if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
+            if !verify_request_token_role(g_srv_req[0..g_srv_req.len], req.headersOff, now_unix, req_role_b[0..32], &mut req_role_n) {
                 let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
+                net.close(conn)
+                continue
+            }
+            if c_eq(req_role_b[0..req_role_n], b"worker") && (is_admin_route(ps) || !is_worker_allowed_route(ps)) {
+                let _ = http.SendJSON(conn, 403, b"", b"{\"error\":\"forbidden: worker token cannot call admin endpoint\"}")
                 net.close(conn)
                 continue
             }
@@ -619,6 +675,41 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
 
         let prev_rev = t.Revision
+
+        if ps == "/api/v1/tokens/mint" && req.method == http.Method.Post {
+            if g_raft.TokenLen == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"cluster token not configured\"}")
+            } else {
+                var role_in = j_str(req.body, b"role")
+                if role_in.len == 0 { role_in = b"worker" }
+                var subj_in = j_str(req.body, b"subject")
+                if subj_in.len == 0 { subj_in = b"worker" }
+                var ttl_sec = j_i64(req.body, b"ttl_sec", 3600i64)
+                if ttl_sec < 0 { ttl_sec = 0i64 }
+                var exp_unix = 0i64
+                if ttl_sec > 0 { exp_unix = now_unix + ttl_sec }
+                var tok_out: [384]u8
+                let tn = MintScopedToken(g_raft.Token[0..g_raft.TokenLen], role_in, subj_in, exp_unix, tok_out[0..384])
+                if tn == 0 {
+                    let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"failed to mint token\"}")
+                } else {
+                    var w = json.JsonInit(1024)
+                    json.ObjBegin(&mut w, g_http_resp[0..1024])
+                    json.Key(&mut w, g_http_resp[0..1024], b"token")
+                    json.StrVal(&mut w, g_http_resp[0..1024], tok_out[0..tn])
+                    json.Key(&mut w, g_http_resp[0..1024], b"role")
+                    json.StrVal(&mut w, g_http_resp[0..1024], role_in)
+                    json.Key(&mut w, g_http_resp[0..1024], b"subject")
+                    json.StrVal(&mut w, g_http_resp[0..1024], subj_in)
+                    json.Key(&mut w, g_http_resp[0..1024], b"expires_unix")
+                    json.I64Val(&mut w, g_http_resp[0..1024], exp_unix)
+                    json.ObjEnd(&mut w, g_http_resp[0..1024])
+                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+                }
+            }
+            net.close(conn)
+            continue
+        }
 
         if ps == "/" || ps == "/ui" || str.starts_with(ps, "/ui/") {
             var hdr_b: [1024]u8
