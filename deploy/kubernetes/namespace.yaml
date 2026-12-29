@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kudanetes-system
+  labels:
+    app.kubernetes.io/name: kudanetes
+    app.kubernetes.io/part-of: kudanetes

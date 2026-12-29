@@ -364,6 +364,14 @@ func RestoreWorkspaceBundle(cluster_dir: str, actor_id: []u8, digest: []u8) -> b
     return unpack_bundle_to_dir(cluster_dir, digest, ws)
 }
 
+// MergeCheckpointIntoActor overlays files from an EUSB1 bundle onto an actor's
+// workspace so downstream DAG steps inherit outputs from upstream/winning steps.
+func MergeCheckpointIntoActor(cluster_dir: str, actor_id: []u8, digest: []u8) -> bool uses /fs:rw {
+    if digest.len != 64 { return false }
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
+    return unpack_bundle_to_dir(cluster_dir, digest, ws)
+}
+
 func EvictActorWorkspace(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec {
     let mpath = actor_ovl_marker(cluster_dir, actor_id, g_ovl_p2[0..512])
     if fs.exists(mpath) {
@@ -532,13 +540,14 @@ func ExecInActor(
 
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ws_buf[0..512])
 
-    // Collect granted secret env assignments + actor ID + restricted gateway hint.
-    var extra_env: [20]str
+    // Collect granted plain ENV_VAR secret assignments + actor ID + restricted gateway hint.
+    // Header:ENV_VAR bindings are strictly withheld from sandbox env and injected out-of-band by Gateway.
+    var extra_env: [24]str
     var ec = 0usize
     var ap = c_copy(g_actor_env_buf[0..192], b"EUSOCIA_ACTOR_ID=")
     ap = ap + c_copy(g_actor_env_buf[ap..192], actor_id)
     extra_env[ec] = str.from_bytes(g_actor_env_buf[0..ap]); ec = ec + 1
-    if gw_restricted && gw_len > 0 && ec < 20 {
+    if gw_restricted && gw_len > 0 && ec < 24 {
         var gp = c_copy(g_gw_env_buf[0..192], b"KUDANETES_GATEWAY=")
         gp = gp + c_copy(g_gw_env_buf[gp..192], gw_name[0..gw_len])
         extra_env[ec] = str.from_bytes(g_gw_env_buf[0..gp]); ec = ec + 1
@@ -551,23 +560,67 @@ func ExecInActor(
         var se = sc
         while se < secrets_len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
         if se > sc {
-            let sname = str.from_bytes(secrets_csv[sc..se])
-            let sval = os.env(sname) ?? ""
-            if sval.len > 0 {
-                var ep = c_copy(g_env_entries[s_idx][0..256], secrets_csv[sc..se])
-                if ep < 256 { g_env_entries[s_idx][ep] = 61u8; ep = ep + 1 }
-                ep = ep + c_copy(g_env_entries[s_idx][ep..256], sval.as_bytes())
-                extra_env[ec] = str.from_bytes(g_env_entries[s_idx][0..ep])
-                ec = ec + 1
-                s_idx = s_idx + 1
+            let stok = secrets_csv[sc..se]
+            if !has_byte(stok, 58u8) {
+                let sname = str.from_bytes(stok)
+                let sval = os.env(sname) ?? ""
+                if sval.len > 0 {
+                    var ep = c_copy(g_env_entries[s_idx][0..256], stok)
+                    if ep < 256 { g_env_entries[s_idx][ep] = 61u8; ep = ep + 1 }
+                    ep = ep + c_copy(g_env_entries[s_idx][ep..256], sval.as_bytes())
+                    extra_env[ec] = str.from_bytes(g_env_entries[s_idx][0..ep])
+                    ec = ec + 1
+                    s_idx = s_idx + 1
+                }
             }
         }
         sc = se + 1
     }
 
+    if eff_iso == "gvisor" {
+        var rf_buf: [512]u8
+        let rf_n = ResolveTemplateRootfs(cluster_dir, img_name[0..img_len], rf_buf[0..512])
+        if find_runsc_bin().len == 0 {
+            *out_len = c_copy(out_buf, b"EUS5202: runsc not found for gvisor isolation")
+            return 127
+        }
+        if StartLocalAsync(cluster_dir, actor_id, eff_iso, img_name[0..img_len], airgap, argv, extra_env[0..ec]) {
+            var done = false
+            var rc = 1i32
+            var attempts = 0usize
+            while attempts < 6000 {
+                let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
+                if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
+                    return rc
+                }
+                WaitPollMs(10u32)
+                attempts = attempts + 1
+            }
+            KillLocalAsync(cluster_dir, actor_id)
+            *out_len = c_copy(out_buf, b"gvisor exec timeout")
+            return 124
+        }
+        return exec_via_runsc_gvisor(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
+    }
     if eff_iso == "oci" {
         var rf_buf: [512]u8
         let rf_n = ResolveTemplateRootfs(cluster_dir, img_name[0..img_len], rf_buf[0..512])
+        if fs.exists("/usr/bin/crun") && StartLocalAsync(cluster_dir, actor_id, eff_iso, img_name[0..img_len], airgap, argv, extra_env[0..ec]) {
+            var done = false
+            var rc = 1i32
+            var attempts = 0usize
+            while attempts < 6000 {
+                let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
+                if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
+                    return rc
+                }
+                WaitPollMs(10u32)
+                attempts = attempts + 1
+            }
+            KillLocalAsync(cluster_dir, actor_id)
+            *out_len = c_copy(out_buf, b"oci exec timeout")
+            return 124
+        }
         return exec_via_crun_oci(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
     }
     if eff_iso == "cells" {

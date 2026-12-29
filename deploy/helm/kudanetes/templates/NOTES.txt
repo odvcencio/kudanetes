@@ -1,0 +1,15 @@
+Kudanetes (k8d) {{ .Chart.AppVersion }} has been deployed to namespace {{ .Release.Namespace }}.
+
+API & Shimu UI:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kudanetes.fullname" . }}-api {{ .Values.service.port }}:{{ .Values.service.port }}
+  curl -s http://127.0.0.1:{{ .Values.service.port }}/healthz
+  curl -s http://127.0.0.1:{{ .Values.service.port }}/api/v1/raft/status
+
+Built-in MCP endpoint:
+  POST http://127.0.0.1:{{ .Values.service.port }}/mcp
+  Header: X-Kudanetes-Token: <cluster-token>
+
+Web UI (Shimu SSR + partial navigation):
+  http://127.0.0.1:{{ .Values.service.port }}/ui
+  http://127.0.0.1:{{ .Values.service.port }}/ui/jobs
+  http://127.0.0.1:{{ .Values.service.port }}/ui/mcp

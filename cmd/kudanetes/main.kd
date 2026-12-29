@@ -8,7 +8,7 @@ import (
     std.text
 )
 
-const K8D_VERSION: str = "0.1.0"
+const K8D_VERSION: str = "0.2.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -78,7 +78,7 @@ func read_claim_actor(t: &cluster.Tables, claim_id: []u8, mut out: []mut u8) -> 
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <version|doctor|self-check|status|server|agent|apply|submit|get|events|snapshot|images|reconcile|claim|fork|exec|call|suspend|resume|route> [options]")
+        eprintln("usage: kudanetes <version|doctor|self-check|status|server|agent|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -121,6 +121,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     var cost_micros = 0i64
     var lease_ttl = 60000i64
     var since_rev = 0u64
+    var step_arg = ""
     var pos_args: [32]str
     var pos_cnt = 0usize
     var flags = true
@@ -212,6 +213,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
             let sv = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
             if sv > 0 { since_rev = sv as u64 }
         }
+        else if flags && arg == "--step" {
+            i = i + 1
+            if i >= argc { return 2 }
+            step_arg = os.argv(i)
+        }
         else if flags && arg == "-f" {
             i = i + 1
             if i >= argc { return 2 }
@@ -224,7 +230,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
 
     if sub == "server" || sub == "serve" {
-        cluster.InitRaft(node_num, token, peers[0..peer_cnt])
+        cluster.InitRaftWithAddr(node_num, listen, token, peers[0..peer_cnt])
         return cluster.ServeHTTP(cdir, listen)
     }
     if sub == "agent" {
@@ -278,6 +284,58 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/std
         println("{}", str.from_bytes(g_out[0..plen]))
         if rc == 0 { return 0 }
         return 1
+    }
+    if sub == "logs" {
+        if pos_cnt == 0 { eprintln("usage: kudanetes logs <run-id> [--step STEP_ID]"); return 2 }
+        let n = cluster.WriteJobLogsJSON(&t, pos_args[0].as_bytes(), step_arg.as_bytes(), g_out[0..g_out.len])
+        println("{}", str.from_bytes(g_out[0..n]))
+        return 0
+    }
+    if sub == "cancel" {
+        if pos_cnt == 0 { eprintln("usage: kudanetes cancel <run-id>"); return 2 }
+        let ok = cluster.CancelAsyncJob(cdir, &mut t, pos_args[0].as_bytes())
+        let _ = cluster.Save(cdir)
+        if ok { println("{\"cancelled\":true}"); return 0 }
+        println("{\"cancelled\":false}")
+        return 1
+    }
+    if sub == "approve" {
+        if pos_cnt == 0 { eprintln("usage: kudanetes approve <run-id> [--step STEP_ID]"); return 2 }
+        let ok = cluster.ApproveAsyncJob(cdir, &mut t, pos_args[0].as_bytes(), step_arg.as_bytes(), now_ms)
+        let _ = cluster.Save(cdir)
+        if ok { println("{\"approved\":true}"); return 0 }
+        println("{\"approved\":false}")
+        return 1
+    }
+    if sub == "session" {
+        if pos_cnt < 2 { eprintln("usage: kudanetes session <start|exec|stop> <actor-id> [-- <cmd>...]"); return 2 }
+        let action = pos_args[0]
+        let aid = pos_args[1].as_bytes()
+        if action == "start" {
+            let rc = cluster.StartActorSession(cdir, &mut t, aid, now_ms)
+            let _ = cluster.Save(cdir)
+            if rc != 0 { eprintln("kudanetes session start failed (code {})", rc); return rc }
+            println("session started for {}", pos_args[1])
+            return 0
+        }
+        if action == "stop" {
+            cluster.StopActorSession(cdir, aid)
+            println("session stopped for {}", pos_args[1])
+            return 0
+        }
+        if action == "exec" {
+            if pos_cnt < 3 { eprintln("usage: kudanetes session exec <actor-id> -- <cmd> [args...]"); return 2 }
+            var argv_s: [30]str
+            var ac = 0usize
+            for k in 2usize..pos_cnt { argv_s[ac] = pos_args[k]; ac = ac + 1 }
+            var slen = 0usize
+            let rc = cluster.ExecActorSession(cdir, &mut t, aid, argv_s[0..ac], cost_micros, now_ms, g_exec_out[0..g_exec_out.len], &mut slen)
+            let _ = cluster.Save(cdir)
+            print("{}", str.from_bytes(g_exec_out[0..slen]))
+            return rc
+        }
+        eprintln("usage: kudanetes session <start|exec|stop> <actor-id> [-- <cmd>...]")
+        return 2
     }
     if sub == "images" {
         if pos_cnt == 0 || pos_args[0] == "list" {

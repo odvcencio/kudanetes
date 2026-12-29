@@ -1,4 +1,5 @@
-// Kudanetes 4-tier kernel isolation runners:
+// Kudanetes 5-tier kernel isolation runners:
+//   - "gvisor":    runsc OCI 1.0.2 user-space kernel sandbox (multi-tenant safe)
 //   - "oci":       rootless /usr/bin/crun OCI 1.0.2 container (no containerd, no shim)
 //   - "cells":     /home/draco/.local/bin/cells micro-runtime (Landlock + overlayfs)
 //   - "namespace": /usr/bin/unshare user+pid+uts+ipc[+net] namespaces
@@ -6,6 +7,7 @@
 pkg cluster
 
 import (
+    deltadb.storage
     std.json
     std.text
 )
@@ -21,6 +23,7 @@ var g_oci_cid: [128]u8
 var g_oci_cid2: [144]u8
 var g_oci_host: [128]u8
 var g_oci_cmd_join: [8192]u8
+var g_oci_eg_abs: [640]u8
 var g_oci_out: [65536]u8
 
 func BytesHasSub(hay: []u8, needle: []u8) -> bool {
@@ -44,8 +47,22 @@ func find_cells_bin() -> str uses /fs:ro {
     return ""
 }
 
-func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro {
+func find_runsc_bin() -> str uses /fs:ro, /env:ro {
+    let env_bin = os.env("KUDANETES_RUNSC_BIN") ?? ""
+    if env_bin.len > 0 && fs.exists(env_bin) { return env_bin }
+    if fs.exists("/usr/local/bin/runsc") { return "/usr/local/bin/runsc" }
+    if fs.exists("/usr/bin/runsc") { return "/usr/bin/runsc" }
+    return ""
+}
+
+func has_criu() -> bool uses /fs:ro {
+    return fs.exists("/usr/sbin/criu") || fs.exists("/usr/bin/criu")
+}
+
+func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro {
     let has_crun = fs.exists("/usr/bin/crun")
+    let has_runsc = find_runsc_bin().len > 0
+    let criu_ok = has_criu()
     let cells_bin = find_cells_bin()
     let has_cells = cells_bin.len > 0
     let has_unshare = fs.exists("/usr/bin/unshare")
@@ -62,12 +79,16 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro {
     json.StrVal(&mut w, dst, b"linux")
     json.Key(&mut w, dst, b"crun_oci")
     json.BoolVal(&mut w, dst, has_crun)
+    json.Key(&mut w, dst, b"gvisor_runsc")
+    json.BoolVal(&mut w, dst, has_runsc)
+    json.Key(&mut w, dst, b"criu_checkpoint")
+    json.BoolVal(&mut w, dst, criu_ok)
     json.Key(&mut w, dst, b"cells_runtime")
     json.BoolVal(&mut w, dst, has_cells)
     json.Key(&mut w, dst, b"user_namespaces")
     json.BoolVal(&mut w, dst, has_unshare)
     json.Key(&mut w, dst, b"network_isolation")
-    json.BoolVal(&mut w, dst, has_crun || has_unshare)
+    json.BoolVal(&mut w, dst, has_crun || has_runsc || has_unshare)
     json.Key(&mut w, dst, b"cgroup_v2")
     json.BoolVal(&mut w, dst, has_cgroup)
     json.Key(&mut w, dst, b"fuse_overlayfs")
@@ -77,7 +98,7 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro {
     json.Key(&mut w, dst, b"default_isolation")
     json.StrVal(&mut w, dst, def_iso)
     json.Key(&mut w, dst, b"multi_tenant_safe")
-    json.BoolVal(&mut w, dst, false)
+    json.BoolVal(&mut w, dst, has_runsc || has_kvm)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -204,10 +225,9 @@ func PrepareCrunBundle(
     mut oci_dir_len: &mut usize,
     mut cid_out: []mut u8,
     mut cid_len: &mut usize,
-) -> bool uses /fs:rw, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /clock:ro {
     *oci_dir_len = 0
     *cid_len = 0
-    if !fs.exists("/usr/bin/crun") { return false }
     var gid = 1000u64
     let uid = current_uid(&mut gid)
 
@@ -220,11 +240,15 @@ func PrepareCrunBundle(
     let oci_dir = str.from_bytes(g_oci_path1[0..p])
     let _ = fs.mkdir_all(oci_dir)
 
-    let subdirs = ["rootfs/bin", "rootfs/usr", "rootfs/lib", "rootfs/lib64", "rootfs/sbin", "rootfs/proc", "rootfs/dev", "rootfs/etc", "rootfs/tmp", "rootfs/work"]
+    let subdirs = ["rootfs/bin", "rootfs/usr", "rootfs/lib", "rootfs/lib64", "rootfs/sbin", "rootfs/proc", "rootfs/dev", "rootfs/etc", "rootfs/tmp", "rootfs/work", "rootfs/run/k8d/egress"]
     for i in 0usize..subdirs.len {
         let sp = c_join(oci_dir, subdirs[i], g_oci_path2[0..512])
         let _ = fs.mkdir_all(sp)
     }
+
+    var eg_dir_b: [512]u8
+    let eg_dir_n = PrepareActorEgressSpool(cluster_dir, actor_id, eg_dir_b[0..512])
+    let eg_abs = abs_path_for_mount(str.from_bytes(eg_dir_b[0..eg_dir_n]), g_oci_eg_abs[0..640])
 
     let ws_abs = abs_path_for_mount(ws, g_oci_ws_abs[0..640])
     var rf_abs = b""[0..0]
@@ -274,6 +298,8 @@ func PrepareCrunBundle(
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"HOME=/work")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_ISOLATION=oci")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_DIR=/run/k8d/egress")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_CALL=/run/k8d/egress/call")
     for i in 0usize..env_extras.len {
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], env_extras[i].as_bytes())
     }
@@ -343,6 +369,21 @@ func PrepareCrunBundle(
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"bind")
     json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], ws_abs)
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+    json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rw")
+    json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+
+    // Bind host-serviced airgapped L7 egress spool rw into /run/k8d/egress.
+    json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/run/k8d/egress")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"bind")
+    json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+    json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], eg_abs)
     json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
     json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
@@ -545,6 +586,245 @@ func exec_via_namespace(
     }
     var n = 0usize
     let rc = proc.run("/usr/bin/env", wrap[0..wn], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    *out_len = c_copy(out_buf, g_oci_out[0..n])
+    return rc
+}
+
+// exec_via_runsc_gvisor runs an OCI 1.0.2 bundle under gVisor's runsc user-space kernel.
+func exec_via_runsc_gvisor(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    custom_rootfs: []u8,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
+    *out_len = 0
+    let runsc_bin = find_runsc_bin()
+    if runsc_bin.len == 0 {
+        let msg = b"EUS5202: runsc not found for gvisor isolation"
+        *out_len = c_copy(out_buf, msg)
+        return 127
+    }
+    var od_buf: [512]u8
+    var od_n = 0usize
+    var cid_n = 0usize
+    if !PrepareCrunBundle(cluster_dir, actor_id, ws, custom_rootfs, argv, env_extras, airgap, od_buf[0..512], &mut od_n, g_oci_cid[0..128], &mut cid_n) {
+        let msg = b"failed to write oci config.json for gvisor"
+        *out_len = c_copy(out_buf, msg)
+        return 1
+    }
+    let oci_dir = str.from_bytes(od_buf[0..od_n])
+    var args: [7]str
+    args[0] = "--rootless"
+    if airgap { args[1] = "--network=none" } else { args[1] = "--network=host" }
+    args[2] = "run"
+    args[3] = "-bundle"
+    args[4] = oci_dir
+    args[5] = str.from_bytes(g_oci_cid[0..cid_n])
+    var n = 0usize
+    let rc = proc.run(runsc_bin, args[0..6], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    *out_len = c_copy(out_buf, g_oci_out[0..n])
+    return rc
+}
+
+// --- Persistent Warm Container Daemon Sessions (crun run -d / crun exec / CRIU) ---
+
+func session_cid_path(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {
+    var base_b: [512]u8
+    let base = actor_base_dir(cluster_dir, actor_id, base_b[0..512])
+    return c_join(base, ".sess.cid", dst)
+}
+
+func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /clock:ro {
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 { return -1 }
+    var cid_path_b: [512]u8
+    let cid_path = session_cid_path(cluster_dir, actor_id, cid_path_b[0..512])
+    if fs.exists(cid_path) { return 0 }
+    if !fs.exists("/usr/bin/crun") { return 127 }
+
+    var img_b: [256]u8
+    var img_n = 0usize
+    var tmpl_b: [128]u8
+    let tmpl_n = deltadb_get(t.Actors, arow, 1, tmpl_b[0..128])
+    var airgap = true
+    if tmpl_n > 0 {
+        let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
+        if trow >= 0 {
+            img_n = deltadb_get(t.Templates, trow, 1, img_b[0..256])
+            var gw_b: [128]u8
+            let gw_n = deltadb_get(t.Templates, trow, 3, gw_b[0..128])
+            if gw_n > 0 {
+                let grow = FindRowByKey(t.Gateways, gw_b[0..gw_n])
+                if grow >= 0 {
+                    var ab: [1024]u8
+                    let an = deltadb_get(t.Gateways, grow, 1, ab[0..1024])
+                    airgap = !c_eq(ab[0..an], b"*")
+                }
+            }
+        }
+    }
+    var ws_b: [512]u8
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
+    var rf_b: [512]u8
+    let rf_n = ResolveTemplateRootfs(cluster_dir, img_b[0..img_n], rf_b[0..512])
+    var sleep_argv: [3]str
+    sleep_argv[0] = "/bin/sh"
+    sleep_argv[1] = "-c"
+    sleep_argv[2] = "trap 'exit 0' TERM INT; while true; do sleep 60; done"
+    var empty_env: [1]str
+    var od_b: [512]u8
+    var od_n = 0usize
+    var cid_n = 0usize
+    if !PrepareCrunBundle(cluster_dir, actor_id, ws, rf_b[0..rf_n], sleep_argv[0..3], empty_env[0..0], airgap, od_b[0..512], &mut od_n, g_oci_cid[0..128], &mut cid_n) {
+        return 1
+    }
+    let oci_dir = str.from_bytes(od_b[0..od_n])
+    var cid_s = str.from_bytes(g_oci_cid[0..cid_n])
+    var sh_args: [5]str
+    sh_args[0] = "-c"
+    sh_args[1] = "/usr/bin/crun run -d -b \"$1\" \"$2\" </dev/null >/dev/null 2>&1"
+    sh_args[2] = "_"
+    sh_args[3] = oci_dir
+    sh_args[4] = cid_s
+    var n = 0usize
+    var rc = proc.run("/bin/sh", sh_args[0..5], b"", g_oci_out[0..4096], &mut n, 10000) ?? -1i32
+    if rc != 0 {
+        var cp = c_copy(g_oci_cid2[0..144], g_oci_cid[0..cid_n])
+        cp = cp + c_copy(g_oci_cid2[cp..144], b"-ncg")
+        cid_s = str.from_bytes(g_oci_cid2[0..cp])
+        sh_args[1] = "/usr/bin/crun --cgroup-manager=disabled run -d -b \"$1\" \"$2\" </dev/null >/dev/null 2>&1"
+        sh_args[4] = cid_s
+        n = 0usize
+        rc = proc.run("/bin/sh", sh_args[0..5], b"", g_oci_out[0..4096], &mut n, 10000) ?? -1i32
+    }
+    if rc != 0 { return rc }
+    let _ = fs.write_file(cid_path, cid_s.as_bytes())
+    var nb: [32]u8
+    let _ = deltadb_set_int_rev(t, arow, 6, now_ms)
+    let _ = nb
+    RecordWatchEvent(t, b"SESSION_ON", b"Actor", actor_id, cid_s.as_bytes())
+    return 0
+}
+
+func deltadb_set_int_rev(t: &mut Tables, row: i32, cid: i32, val: i64) -> i32 {
+    var nb: [32]u8
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(row, cid, fmt_i64(val, nb[0..32]))
+    return storage.TblSetCell(row, 7, fmt_u64(rev, nb[0..32]))
+}
+
+func StopActorSession(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec {
+    var cid_path_b: [512]u8
+    let cid_path = session_cid_path(cluster_dir, actor_id, cid_path_b[0..512])
+    if !fs.exists(cid_path) { return }
+    var cb: [160]u8
+    let cn = read_file_bytes(cid_path, cb[0..160])
+    if cn > 0 {
+        let cid_s = str.from_bytes(cb[0..cn as usize])
+        if has_criu() {
+            let base = actor_base_dir(cluster_dir, actor_id, g_oci_path1[0..512])
+            let ck_dir = c_join(base, "criu_img", g_oci_path3[0..512])
+            let _ = fs.mkdir_all(ck_dir)
+            var ck_args: [4]str
+            ck_args[0] = "checkpoint"
+            ck_args[1] = "--image-path"
+            ck_args[2] = ck_dir
+            ck_args[3] = cid_s
+            var cn_out = 0usize
+            let _ = proc.run("/usr/bin/crun", ck_args[0..4], b"", g_oci_out[0..4096], &mut cn_out, 5000) ?? -1i32
+        }
+        var n = 0usize
+        var kargs: [3]str
+        kargs[0] = "kill"
+        kargs[1] = cid_s
+        kargs[2] = "KILL"
+        let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_oci_out[0..4096], &mut n, 3000) ?? -1i32
+        kargs[0] = "delete"
+        kargs[1] = "-f"
+        kargs[2] = cid_s
+        let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_oci_out[0..4096], &mut n, 3000) ?? -1i32
+    }
+    fs.unlink(cid_path)
+}
+
+func ExecActorSession(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    argv: []str,
+    cost_micros: i64,
+    now_ms: i64,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *out_len = 0
+    if argv.len == 0 { return 1 }
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 {
+        *out_len = c_copy(out_buf, b"actor not found")
+        return 1
+    }
+    // Charge Gateway budget if bound.
+    if cost_micros > 0 {
+        var tmpl_b: [128]u8
+        let tmpl_n = deltadb_get(t.Actors, arow, 1, tmpl_b[0..128])
+        if tmpl_n > 0 {
+            let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
+            if trow >= 0 {
+                var gw_b: [128]u8
+                let gw_n = deltadb_get(t.Templates, trow, 3, gw_b[0..128])
+                if gw_n > 0 {
+                    let grow = FindRowByKey(t.Gateways, gw_b[0..gw_n])
+                    if grow >= 0 {
+                        var ab: [1024]u8
+                        let an = deltadb_get(t.Gateways, grow, 1, ab[0..1024])
+                        var sb: [512]u8
+                        let sn = deltadb_get(t.Gateways, grow, 2, sb[0..512])
+                        let bud = GetCellInt(grow, 3)
+                        let sp = GetCellInt(grow, 4)
+                        if bud > 0 && sp + cost_micros > bud {
+                            *out_len = c_copy(out_buf, b"EUS5101: gateway budget exceeded")
+                            return 52
+                        }
+                        let _ = UpsertGateway(t, gw_b[0..gw_n], ab[0..an], sb[0..sn], bud, sp + cost_micros)
+                    }
+                }
+            }
+        }
+    }
+    var cid_path_b: [512]u8
+    let cid_path = session_cid_path(cluster_dir, actor_id, cid_path_b[0..512])
+    if !fs.exists(cid_path) {
+        let src = StartActorSession(cluster_dir, t, actor_id, now_ms)
+        if src != 0 {
+            *out_len = c_copy(out_buf, b"failed to start persistent session")
+            return src
+        }
+    }
+    var cb: [160]u8
+    let cn = read_file_bytes(cid_path, cb[0..160])
+    if cn <= 0 {
+        *out_len = c_copy(out_buf, b"session cid unreadable")
+        return 1
+    }
+    let cid_s = str.from_bytes(cb[0..cn as usize])
+    var eargs: [40]str
+    var ec = 0usize
+    eargs[ec] = "exec"; ec = ec + 1
+    eargs[ec] = "--cwd"; ec = ec + 1
+    eargs[ec] = "/work"; ec = ec + 1
+    eargs[ec] = cid_s; ec = ec + 1
+    for i in 0usize..argv.len {
+        if ec < 40 { eargs[ec] = argv[i]; ec = ec + 1 }
+    }
+    var n = 0usize
+    let rc = proc.run("/usr/bin/crun", eargs[0..ec], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
+    let _ = deltadb_set_int_rev(t, arow, 6, now_ms)
     *out_len = c_copy(out_buf, g_oci_out[0..n])
     return rc
 }

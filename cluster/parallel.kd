@@ -82,7 +82,7 @@ func StartLocalAsync(
     airgap: bool,
     argv: []str,
     extra_env: []str,
-) -> bool uses /fs:rw, /proc:exec, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /env:ro, /clock:ro {
     if argv.len == 0 { return false }
     let base = actor_base_dir(cluster_dir, actor_id, g_par_p6[0..512])
     let _ = fs.mkdir_all(base)
@@ -97,6 +97,34 @@ func StartLocalAsync(
 
     var ws_b: [512]u8
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
+
+    if isolation == "gvisor" {
+        let runsc_bin = find_runsc_bin()
+        if runsc_bin.len == 0 { return false }
+        let rf_n = ResolveTemplateRootfs(cluster_dir, image, g_par_rf[0..512])
+        var od_n = 0usize
+        var cid_n = 0usize
+        if !PrepareCrunBundle(cluster_dir, actor_id, ws, g_par_rf[0..rf_n], argv, extra_env, airgap, g_par_p5[0..512], &mut od_n, g_par_cid[0..128], &mut cid_n) {
+            return false
+        }
+        let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
+        var net_flag = "--network=none"
+        if !airgap { net_flag = "--network=host" }
+        var launch: [10]str
+        launch[0] = "-c"
+        launch[1] = "(\"$1\" --rootless \"$2\" run -bundle \"$3\" \"$4\" >\"$5\" 2>&1; printf \"%d\" $? >\"$6.tmp\" && mv \"$6.tmp\" \"$6\") </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$7\""
+        launch[2] = "_"
+        launch[3] = runsc_bin
+        launch[4] = net_flag
+        launch[5] = str.from_bytes(g_par_p5[0..od_n])
+        launch[6] = str.from_bytes(g_par_cid[0..cid_n])
+        launch[7] = out_path
+        launch[8] = rc_path
+        launch[9] = pid_path
+        var n = 0usize
+        let rc = proc.run("/bin/sh", launch[0..10], b"", g_par_out[0..4096], &mut n, 5000) ?? -1i32
+        return rc == 0
+    }
 
     if isolation == "oci" && fs.exists("/usr/bin/crun") {
         let rf_n = ResolveTemplateRootfs(cluster_dir, image, g_par_rf[0..512])
@@ -383,7 +411,7 @@ func ExecuteClusterRace(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     *winner_step_idx = -1
     *out_len = 0
     var node_idxs: [16]usize
@@ -453,6 +481,9 @@ func ExecuteClusterRace(
         for b in 0usize..bcnt {
             if done[b] { continue }
             any_alive = true
+            if !is_rem[b] {
+                let _ = ServiceActorEgressSpool(cluster_dir, t, child_ids[b][0..child_lens[b]])
+            }
             var b_done = false
             var b_rc = 0i32
             var b_len = 0usize
@@ -475,6 +506,21 @@ func ExecuteClusterRace(
                     *out_len = c_copy(out_buf, g_par_branch_out[b][0..b_len])
                     *total_cost = *total_cost + costs[b]
                     let wni = node_idxs[b]
+                    // Promote winning branch CoW workspace into base_actor_id before cleanup.
+                    var wdig: [64]u8
+                    var wdn = 0usize
+                    if is_rem[b] {
+                        wdn = pull_remote_checkpoint(cluster_dir, t, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..child_lens[b]], now_ms, wdig[0..64])
+                    } else {
+                        wdn = CheckpointActorWorkspace(cluster_dir, t, child_ids[b][0..child_lens[b]], now_ms, wdig[0..64])
+                    }
+                    if wdn == 64 {
+                        let _ = MergeCheckpointIntoActor(cluster_dir, base_actor_id, wdig[0..64])
+                        let barow = FindRowByKey(t.Actors, base_actor_id)
+                        if barow >= 0 {
+                            let _ = storage.TblSetCell(barow, 5, wdig[0..64])
+                        }
+                    }
                     RecordWatchEvent(t, b"RACE_WON", b"Actor", child_ids[b][0..child_lens[b]], job.Steps[wni].ID[0..job.Steps[wni].IDLen])
                     break
                 }
@@ -517,7 +563,7 @@ func ExecuteClusterWave(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     var bcnt = ready_idxs.len
     if bcnt > 16 { bcnt = 16 }
     var child_ids: [16][128]u8
@@ -574,6 +620,9 @@ func ExecuteClusterWave(
         for b in 0usize..bcnt {
             if done[b] { continue }
             any_alive = true
+            if !is_rem[b] {
+                let _ = ServiceActorEgressSpool(cluster_dir, t, child_ids[b][0..child_lens[b]])
+            }
             var b_done = false
             var b_rc = 0i32
             var b_len = 0usize
@@ -595,6 +644,36 @@ func ExecuteClusterWave(
         if !any_alive { break }
         WaitPollMs(15u32)
         attempts = attempts + 1
+    }
+
+    // Merge successful branch workspace deltas back into base_actor_id in deterministic order
+    // so downstream DAG steps (local or remote) see all upstream files.
+    var merged_any = false
+    for b in 0usize..bcnt {
+        if rcs[b] == 0 {
+            var bdig: [64]u8
+            var bdn = 0usize
+            if is_rem[b] {
+                bdn = pull_remote_checkpoint(cluster_dir, t, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..child_lens[b]], now_ms, bdig[0..64])
+            } else {
+                bdn = CheckpointActorWorkspace(cluster_dir, t, child_ids[b][0..child_lens[b]], now_ms, bdig[0..64])
+            }
+            if bdn == 64 {
+                if MergeCheckpointIntoActor(cluster_dir, base_actor_id, bdig[0..64]) {
+                    merged_any = true
+                }
+            }
+        }
+    }
+    if merged_any {
+        var new_base_dig: [64]u8
+        let nbn = CheckpointActorWorkspace(cluster_dir, t, base_actor_id, now_ms, new_base_dig[0..64])
+        if nbn == 64 {
+            let barow = FindRowByKey(t.Actors, base_actor_id)
+            if barow >= 0 {
+                let _ = storage.TblSetCell(barow, 5, new_base_dig[0..64])
+            }
+        }
     }
 
     var failed = false

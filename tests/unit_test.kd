@@ -5,7 +5,7 @@ import (
     kudanetes.cluster
 )
 
-func test_core_cluster() -> i32 uses /fs:rw, /net:rw, /clock:ro {
+func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     var out: [512]u8
     let crc = cluster.SelfCheck(out[0..512])
     if crc != 0 { return 100 + crc }
@@ -69,10 +69,48 @@ func test_core_cluster() -> i32 uses /fs:rw, /net:rw, /clock:ro {
     let pn_len = cluster.RenderClusterShimuPage(p_req, 27usize, "/ui/gateways", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if pn_len < 50 || cluster.BytesHasSub(html[0..pn_len], b"<!doctype html>") { return 603 }
     if !cluster.BytesHasSub(html[0..pn_len], b"yaml-gw") { return 604 }
+    let j_req = b"GET /ui/jobs HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
+    let jn_len = cluster.RenderClusterShimuPage(j_req, 23usize, "/ui/jobs", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if jn_len < 50 || !cluster.BytesHasSub(html[0..jn_len], b"Raft Status") { return 605 }
+    let m_req = b"GET /ui/mcp HTTP/1.1\r\nX-Shimu-Nav: 1\r\n\r\n"
+    let mn_len = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
+    if mn_len < 50 || !cluster.BytesHasSub(html[0..mn_len], b"k8d_claim_sandbox") { return 606 }
+
+    // v0.2.0: incremental row-delta export/apply round-trip (job_steps + pools).
+    let base_rev = t.Revision
+    let _ = cluster.UpsertJobStep(&mut t, b"run-u", b"s1", b"ok", b"a1", b"n1", 0, 1, 2, 50, b"", b"step-out")
+    var dlt: [32768]u8
+    let dlen = cluster.ExportChangesSinceRevJSON(&t, base_rev, dlt[0..32768])
+    if dlen < 10 || !cluster.BytesHasSub(dlt[0..dlen], b"job_steps") { return 701 }
+    var t2: cluster.Tables
+    if !cluster.Init(&mut t2) { return 702 }
+    if !cluster.ApplyChangesDeltaJSON(&mut t2, dlt[0..dlen], t.Revision) { return 703 }
+    var sk: [128]u8
+    let skn = cluster.MakeStepKey(b"run-u", b"s1", sk[0..128])
+    if cluster.FindRowByKey(t2.JobSteps, sk[0..skn]) < 0 { return 704 }
+
+    // v0.2.0: richer JobSpec fields (retries, timeout_ms, gate, template, async).
+    let jrich = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"rj\",\"async\":true,\"steps\":[{\"id\":\"s1\",\"argv\":[\"echo\",\"1\"],\"template\":\"coder\",\"timeout_ms\":5000,\"retries\":3,\"gate\":true}]}"
+    if !cluster.ParseJobSpecJSON(jrich, &mut cluster.g_job) { return 710 }
+    if !cluster.g_job.Async || !cluster.g_job.Steps[0].Gate || cluster.g_job.Steps[0].MaxRetries != 3 || cluster.g_job.Steps[0].TimeoutMs != 5000 { return 711 }
+
+    // v0.2.0: out-of-band Gateway secret header formatting (PATH exists in every env).
+    var shdr: [1024]u8
+    let shn = cluster.BuildGatewaySecretHeaders(b"Authorization:PATH", shdr[0..1024])
+    if shn == 0 || !cluster.BytesHasSub(shdr[0..shn], b"Authorization:") { return 720 }
+
+    // v0.2.0: built-in MCP JSON-RPC 2.0 handler.
+    var mcp_resp: [32768]u8
+    let mi = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", 1000i64, mcp_resp[0..32768])
+    if mi == 0 || !cluster.BytesHasSub(mcp_resp[0..mi], b"protocolVersion") { return 730 }
+    let ml = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", 1000i64, mcp_resp[0..32768])
+    if ml == 0 || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_submit_job") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_gateway_egress") { return 731 }
+    let mc = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_status\",\"arguments\":{}}}", 1000i64, mcp_resp[0..32768])
+    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.6.0") { return 732 }
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     let rc = test_core_cluster()
     if rc != 0 {
         eprintln("FAIL kudanetes unit test code={}", rc)

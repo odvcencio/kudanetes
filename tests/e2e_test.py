@@ -52,6 +52,16 @@ def wait_http(url, timeout=5.0):
 
 
 def unmount_all_overlays(root_dir):
+    if os.path.exists("/usr/bin/crun"):
+        for r, _dirs, files in os.walk(root_dir):
+            if ".sess.cid" in files:
+                try:
+                    cid = open(os.path.join(r, ".sess.cid")).read().strip()
+                    if cid:
+                        subprocess.run(["/usr/bin/crun", "kill", cid, "KILL"], capture_output=True)
+                        subprocess.run(["/usr/bin/crun", "delete", "-f", cid], capture_output=True)
+                except Exception:
+                    pass
     if not os.path.exists("/usr/bin/fusermount3"):
         return
     for r, _dirs, files in os.walk(root_dir):
@@ -132,8 +142,8 @@ def main():
                 procs.append(subprocess.Popen([k8d, "server", "--dir", d_srv, "--listen", f"127.0.0.1:{p_srv}", "--token", tok, "--node-num", "1", "--peer", f"127.0.0.1:{p_fol}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                 wait_http(f"http://127.0.0.1:{p_fol}/healthz")
                 wait_http(f"http://127.0.0.1:{p_srv}/healthz")
-                procs.append(subprocess.Popen([k8d, "agent", "--dir", d_w1, "--server", f"127.0.0.1:{p_srv}", "--listen", f"127.0.0.1:{p_w1}", "--node-id", "worker-1", "--isolation", "oci", "--capacity", "4", "--token", tok], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-                procs.append(subprocess.Popen([k8d, "agent", "--dir", d_w2, "--server", f"127.0.0.1:{p_srv}", "--listen", f"127.0.0.1:{p_w2}", "--node-id", "worker-2", "--isolation", "oci", "--capacity", "4", "--token", tok], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                procs.append(subprocess.Popen([k8d, "agent", "--dir", d_w1, "--server", f"127.0.0.1:{p_srv}", "--listen", f"127.0.0.1:{p_w1}", "--node-id", "worker-1", "--isolation", "oci", "--capacity", "8", "--token", tok], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                procs.append(subprocess.Popen([k8d, "agent", "--dir", d_w2, "--server", f"127.0.0.1:{p_srv}", "--listen", f"127.0.0.1:{p_w2}", "--node-id", "worker-2", "--isolation", "oci", "--capacity", "8", "--token", tok], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 
                 def k8d_post(port, path, body):
                     req = urllib.request.Request(
@@ -227,6 +237,121 @@ def main():
                 elapsed = time.time() - t0
                 assert r_res["status"] == "ok" and "WINNER_K8D" in r_res["stdout"] and r_res.get("winner_node") == "quick", r_res
                 assert elapsed < 2.5, f"expected race cancellation < 2.5s, took {elapsed:.2f}s"
+
+                # v0.2.0: CoW DAG workspace lineage across parallel remote workers
+                lineage_job = {
+                    "apiVersion": "kudanetes.io/v1alpha1",
+                    "kind": "Job",
+                    "name": "lineage-dag",
+                    "isolation": "oci",
+                    "steps": [
+                        {"id": "step-a", "command": "echo alpha-file > a.txt"},
+                        {"id": "step-b", "command": "echo beta-file > b.txt"},
+                        {"id": "step-merge", "command": "cat a.txt b.txt", "after": ["step-a", "step-b"]},
+                    ],
+                }
+                l_res = k8d_post(p_srv, "/api/v1/jobs/submit", lineage_job)
+                assert l_res["status"] == "ok" and "alpha-file" in l_res["stdout"] and "beta-file" in l_res["stdout"], l_res
+
+                # v0.2.0: winning race overlay promotion into downstream DAG step
+                race_promo = {
+                    "apiVersion": "kudanetes.io/v1alpha1",
+                    "kind": "Job",
+                    "name": "race-promo",
+                    "isolation": "oci",
+                    "steps": [
+                        {"id": "fast", "command": "echo patch-fast > winner.txt && echo WIN", "race": True},
+                        {"id": "slow", "command": "sleep 5 && echo SLOW", "race": True},
+                        {"id": "verify", "command": "cat winner.txt", "after": ["fast"]},
+                    ],
+                }
+                rp_res = k8d_post(p_srv, "/api/v1/jobs/submit", race_promo)
+                assert rp_res["status"] == "ok" and "patch-fast" in rp_res["node_outputs"].get("verify", ""), rp_res
+
+                # v0.2.0: Async job lifecycle (202 Accepted, gate, approve, logs, cancel) + SSE events
+                def k8d_post_status(port, path, body):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode(),
+                        headers={"Content-Type": "application/json", "X-Kudanetes-Token": tok},
+                    )
+                    try:
+                        r = urllib.request.urlopen(req, timeout=5.0)
+                        return r.status, json.loads(r.read().decode())
+                    except urllib.error.HTTPError as e:
+                        raw = e.read().decode()
+                        try:
+                            return e.code, json.loads(raw)
+                        except Exception:
+                            return e.code, {"raw": raw}
+
+                async_gate_job = {
+                    "apiVersion": "kudanetes.io/v1alpha1",
+                    "kind": "Job",
+                    "name": "gated-async",
+                    "isolation": "local",
+                    "steps": [
+                        {"id": "prep", "command": "echo prep-ok"},
+                        {"id": "deploy", "command": "echo deploy-ok", "after": ["prep"], "gate": True},
+                    ],
+                }
+                st_a, ar = k8d_post_status(p_srv, "/api/v1/jobs/submit?async=1", async_gate_job)
+                assert st_a == 202 and ar["async"] is True, (st_a, ar)
+                arid = ar["run_id"]
+                deadline = time.time() + 5.0
+                gated_ok = False
+                while time.time() < deadline:
+                    logs = json.loads(wait_http(f"http://127.0.0.1:{p_srv}/api/v1/jobs/logs?run_id={arid}"))
+                    if any(s["step_id"] == "deploy" and s["status"] == "gated" for s in logs.get("steps", [])):
+                        gated_ok = True
+                        break
+                    time.sleep(0.05)
+                assert gated_ok, "expected deploy step to reach gated status"
+                ap_res = k8d_post(p_srv, "/api/v1/jobs/approve", {"run_id": arid, "step_id": "deploy"})
+                assert ap_res["approved"] is True, ap_res
+                deadline = time.time() + 5.0
+                done_ok = False
+                while time.time() < deadline:
+                    logs = json.loads(wait_http(f"http://127.0.0.1:{p_srv}/api/v1/jobs/logs?run_id={arid}"))
+                    if logs.get("status") == "ok":
+                        done_ok = True
+                        break
+                    time.sleep(0.05)
+                assert done_ok, "expected gated async job to finish ok"
+
+                long_job = {
+                    "apiVersion": "kudanetes.io/v1alpha1",
+                    "kind": "Job",
+                    "name": "cancel-me",
+                    "isolation": "local",
+                    "steps": [{"id": "snooze", "command": "sleep 30"}],
+                }
+                st_c, cr = k8d_post_status(p_srv, "/api/v1/jobs/submit?async=1", long_job)
+                assert st_c == 202, (st_c, cr)
+                crid = cr["run_id"]
+                time.sleep(0.1)
+                ca_res = k8d_post(p_srv, "/api/v1/jobs/cancel", {"run_id": crid})
+                assert ca_res["cancelled"] is True, ca_res
+                c_logs = json.loads(wait_http(f"http://127.0.0.1:{p_srv}/api/v1/jobs/logs?run_id={crid}"))
+                assert c_logs["status"] == "cancelled", c_logs
+
+                sse_req = urllib.request.Request(f"http://127.0.0.1:{p_srv}/api/v1/events?stream=1")
+                with urllib.request.urlopen(sse_req, timeout=3.0) as sr:
+                    ct = sr.headers.get("Content-Type", "")
+                    sbody = sr.read().decode()
+                    assert "text/event-stream" in ct and "event: watch" in sbody and "data: [" in sbody, (ct, sbody[:200])
+
+                # v0.2.0: Built-in MCP JSON-RPC 2.0 server (POST /mcp)
+                m_init = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+                assert m_init["result"]["protocolVersion"] == "2024-11-05", m_init
+                m_list = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+                assert len(m_list["result"]["tools"]) == 10, m_list
+                m_stat = k8d_post(p_srv, "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "k8d_status", "arguments": {}}})
+                assert m_stat["result"]["isError"] is False and "deltadb-v0.6.0" in m_stat["result"]["content"][0]["text"], m_stat
+                m_ui = wait_http(f"http://127.0.0.1:{p_srv}/ui/jobs")
+                assert "Raft Status" in m_ui and "Job Steps" in m_ui, m_ui[:200]
+                m_mcp_ui = wait_http(f"http://127.0.0.1:{p_srv}/ui/mcp")
+                assert "k8d_gateway_egress" in m_mcp_ui, m_mcp_ui[:200]
             finally:
                 for pr in procs:
                     pr.terminate()
@@ -235,6 +360,145 @@ def main():
                         pr.wait(timeout=3)
                     except Exception:
                         pr.kill()
+
+            # 5. v0.2.0: Airgapped OCI Egress Spool Bridge + Out-of-Band Secret Header Injection
+            sec_env = os.environ.copy()
+            sec_env["K8D_E2E_SECRET"] = "top-secret-token"
+            eg_dir = os.path.join(tmp, "k8d_egress_oob")
+            seen_auth = []
+
+            class _AuthEchoH(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    seen_auth.append(self.headers.get("Authorization", ""))
+                    ln = int(self.headers.get("Content-Length", "0"))
+                    data = self.rfile.read(ln)
+                    body = json.dumps({"ok": True, "echo": data.decode()}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def log_message(self, *args):
+                    pass
+
+            auth_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _AuthEchoH)
+            auth_port = auth_srv.server_address[1]
+            threading.Thread(target=auth_srv.serve_forever, daemon=True).start()
+            try:
+                eg_man = os.path.join(tmp, "eg_man.json")
+                open(eg_man, "w").write(json.dumps({
+                    "gateways": [{"name": "gw-oob", "allowlist": "127.0.0.1", "secrets": "Authorization:K8D_E2E_SECRET", "budget_micros": 1000, "spent_micros": 0}],
+                    "pools": [{"name": "eg-pool", "isolation": "oci", "warm_target": 0, "max_capacity": 4, "status": "Ready"}],
+                    "templates": [{"name": "eg-tmpl", "image": "local", "gateway": "gw-oob", "pool": "eg-pool", "idle_timeout_ms": 60000}],
+                }))
+                subprocess.run([k8d, "apply", "--dir", eg_dir, "-f", eg_man], env=sec_env, check=True, capture_output=True)
+                eg_claim = json.loads(subprocess.run([k8d, "claim", "--dir", eg_dir, "--template", "eg-tmpl", "--pool", "eg-pool", "--format", "json"], env=sec_env, check=True, capture_output=True, text=True).stdout)
+                eg_aid = eg_claim["actor_id"]
+                eg_cmd = f"env | grep -q top-secret-token && exit 99; /bin/sh /run/k8d/egress/call POST http://127.0.0.1:{auth_port}/v1 300 hello"
+                eg_ex = json.loads(subprocess.run([k8d, "exec", "--dir", eg_dir, "--format", "json", eg_aid, "--", "/bin/sh", "-c", eg_cmd], env=sec_env, check=True, capture_output=True, text=True).stdout)
+                assert eg_ex["exit_code"] == 0 and "hello" in eg_ex["stdout"], eg_ex
+                assert seen_auth == ["Bearer top-secret-token"], seen_auth
+                gws_after = json.loads(run_cmd([k8d, "get", "--dir", eg_dir, "-o", "json", "gateways"], check=True).stdout)
+                assert gws_after[0]["spent_micros"] == 300, gws_after
+            finally:
+                auth_srv.shutdown()
+
+            # 6. v0.2.0: Persistent Container Session + gvisor missing-runsc diagnostic
+            run_cmd([k8d, "session", "start", "--dir", kdir, kaid], check=True)
+            s_ex1 = run_cmd([k8d, "session", "exec", "--dir", kdir, kaid, "--", "/bin/sh", "-c", "echo live-state > /tmp/sess.txt && echo ok"], check=True)
+            assert "ok" in s_ex1.stdout, s_ex1.stdout
+            s_ex2 = run_cmd([k8d, "session", "exec", "--dir", kdir, kaid, "--", "/bin/cat", "/tmp/sess.txt"], check=True)
+            assert "live-state" in s_ex2.stdout, s_ex2.stdout
+            run_cmd([k8d, "session", "stop", "--dir", kdir, kaid], check=True)
+
+            gv_dir = os.path.join(tmp, "k8d_gv")
+            gv_man = os.path.join(tmp, "gv.json")
+            open(gv_man, "w").write(json.dumps({
+                "pools": [{"name": "gv-pool", "isolation": "gvisor", "warm_target": 0, "max_capacity": 2, "status": "Ready"}],
+                "templates": [{"name": "gv-tmpl", "image": "local", "pool": "gv-pool", "idle_timeout_ms": 60000}],
+            }))
+            run_cmd([k8d, "apply", "--dir", gv_dir, "-f", gv_man], check=True)
+            gv_c = json.loads(run_cmd([k8d, "claim", "--dir", gv_dir, "--template", "gv-tmpl", "--pool", "gv-pool", "--format", "json"], check=True).stdout)
+            gv_r = run_cmd([k8d, "exec", "--dir", gv_dir, gv_c["actor_id"], "--", "/bin/sh", "-c", "echo hi"])
+            assert gv_r.returncode == 127 and "EUS5202" in gv_r.stdout, (gv_r.returncode, gv_r.stdout, gv_r.stderr)
+
+            # 7. v0.2.0: 3-Node Autonomous Raft Failover + Incremental WAL + 307 Redirect
+            rp1, rp2, rp3 = free_port(), free_port(), free_port()
+            rtok = "raft-e2e-tok"
+            rd1, rd2, rd3 = os.path.join(tmp, "r1"), os.path.join(tmp, "r2"), os.path.join(tmp, "r3")
+            rprocs = []
+            try:
+                rprocs.append(subprocess.Popen([k8d, "server", "--dir", rd2, "--listen", f"127.0.0.1:{rp2}", "--token", rtok, "--node-num", "2", "--peer", f"127.0.0.1:{rp1}", "--peer", f"127.0.0.1:{rp3}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                rprocs.append(subprocess.Popen([k8d, "server", "--dir", rd3, "--listen", f"127.0.0.1:{rp3}", "--token", rtok, "--node-num", "3", "--peer", f"127.0.0.1:{rp1}", "--peer", f"127.0.0.1:{rp2}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                rprocs.append(subprocess.Popen([k8d, "server", "--dir", rd1, "--listen", f"127.0.0.1:{rp1}", "--token", rtok, "--node-num", "1", "--peer", f"127.0.0.1:{rp2}", "--peer", f"127.0.0.1:{rp3}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                for p in (rp1, rp2, rp3):
+                    wait_http(f"http://127.0.0.1:{p}/healthz")
+                time.sleep(0.4)
+
+                # Apply on leader node-1 -> incremental WAL append to node-2 and node-3
+                req_ap = urllib.request.Request(
+                    f"http://127.0.0.1:{rp1}/api/v1/apply",
+                    data=json.dumps({"kind": "WorkerPool", "name": "raft-pool-1", "isolation": "local", "warm_target": 0, "max_capacity": 4}).encode(),
+                    headers={"Content-Type": "application/json", "X-Kudanetes-Token": rtok},
+                )
+                ap1 = json.loads(urllib.request.urlopen(req_ap, timeout=5.0).read().decode())
+                assert ap1["applied"] == 1, ap1
+                for fp in (rp2, rp3):
+                    pools_f = json.loads(wait_http(f"http://127.0.0.1:{fp}/api/v1/pools"))
+                    assert any(p["name"] == "raft-pool-1" for p in pools_f), (fp, pools_f)
+
+                # Mutating POST to follower node-2 returns 307 pointing at node-1
+                class _NoRedir(urllib.request.HTTPRedirectHandler):
+                    def redirect_request(self, req, fp, code, msg, headers, newurl):
+                        return None
+                opener = urllib.request.build_opener(_NoRedir)
+                req_f = urllib.request.Request(
+                    f"http://127.0.0.1:{rp2}/api/v1/apply",
+                    data=json.dumps({"kind": "WorkerPool", "name": "x", "isolation": "local"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Kudanetes-Token": rtok},
+                )
+                try:
+                    opener.open(req_f, timeout=3.0)
+                    raise AssertionError("expected 307 redirect from follower")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 307 and f"127.0.0.1:{rp1}" in e.headers.get("Location", ""), (e.code, e.headers.get("Location"))
+
+                # Kill leader node-1 -> surviving quorum elects new leader autonomously
+                rprocs[2].terminate()
+                rprocs[2].wait(timeout=3)
+                new_leader = None
+                surv_follower = None
+                deadline = time.time() + 4.5
+                while time.time() < deadline:
+                    s2 = json.loads(wait_http(f"http://127.0.0.1:{rp2}/api/v1/raft/status"))
+                    s3 = json.loads(wait_http(f"http://127.0.0.1:{rp3}/api/v1/raft/status"))
+                    if s2["role"] == "leader" and s2["term"] >= 2:
+                        new_leader, surv_follower = rp2, rp3
+                        break
+                    if s3["role"] == "leader" and s3["term"] >= 2:
+                        new_leader, surv_follower = rp3, rp2
+                        break
+                    time.sleep(0.1)
+                assert new_leader is not None, "no new Raft leader elected after leader kill"
+
+                req_ap2 = urllib.request.Request(
+                    f"http://127.0.0.1:{new_leader}/api/v1/apply",
+                    data=json.dumps({"kind": "WorkerPool", "name": "post-failover-pool", "isolation": "local", "warm_target": 0, "max_capacity": 4}).encode(),
+                    headers={"Content-Type": "application/json", "X-Kudanetes-Token": rtok},
+                )
+                assert json.loads(urllib.request.urlopen(req_ap2, timeout=5.0).read().decode())["applied"] == 1
+                pools_surv = json.loads(wait_http(f"http://127.0.0.1:{surv_follower}/api/v1/pools"))
+                assert any(p["name"] == "post-failover-pool" for p in pools_surv), pools_surv
+            finally:
+                for pr in rprocs:
+                    try:
+                        pr.terminate()
+                        pr.wait(timeout=3)
+                    except Exception:
+                        try:
+                            pr.kill()
+                        except Exception:
+                            pass
         finally:
             unmount_all_overlays(tmp)
 

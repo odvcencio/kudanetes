@@ -1,6 +1,6 @@
 // Shimu-powered SSR + partial-navigation Web UI for standalone Kudanetes (k8d).
 // Supports full HTML documents and `X-Shimu-Nav: 1` partial fragments across
-// /ui, /ui/actors, /ui/gateways, and /ui/events with strict escaping via x.web.
+// /ui, /ui/actors, /ui/jobs, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via x.web.
 pkg cluster
 
 import (
@@ -38,7 +38,9 @@ func RenderClusterShimuPage(
 
     var title = b"Kudanetes (k8d) Cluster"
     if route_path == "/ui/actors" { title = b"Kudanetes Actors & Services" }
+    else if route_path == "/ui/jobs" { title = b"Kudanetes Jobs & Raft" }
     else if route_path == "/ui/gateways" { title = b"Kudanetes Gateways & Checkpoints" }
+    else if route_path == "/ui/mcp" { title = b"Kudanetes MCP Server" }
     else if route_path == "/ui/events" { title = b"Kudanetes Watch Events" }
 
     var n = 0usize
@@ -55,7 +57,9 @@ func RenderClusterShimuPage(
         n = k8d_put(out, n, b"</style></head><body><header><a href='/ui' data-shimu-link class='brand'>Kudanetes</a><nav aria-label='Primary'>")
         n = nav.Link(out, n, b"/ui", b"Cluster", route_path == "/ui" || route_path == "/", true)
         n = nav.Link(out, n, b"/ui/actors", b"Actors", route_path == "/ui/actors", true)
+        n = nav.Link(out, n, b"/ui/jobs", b"Jobs", route_path == "/ui/jobs", true)
         n = nav.Link(out, n, b"/ui/gateways", b"Gateways", route_path == "/ui/gateways", true)
+        n = nav.Link(out, n, b"/ui/mcp", b"MCP", route_path == "/ui/mcp", true)
         n = nav.Link(out, n, b"/ui/events", b"Events", route_path == "/ui/events", false)
         n = k8d_put(out, n, b"</nav></header><main id='main' tabindex='-1'>")
     }
@@ -71,6 +75,24 @@ func RenderClusterShimuPage(
         n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Sandbox Claims</strong><pre class='k8d-pre'>")
         let cn = WriteResourceJSON(t, "claims", g_k8d_ui_json[0..g_k8d_ui_json.len])
         n = web.Escaped(out, n, g_k8d_ui_json[0..cn])
+        n = k8d_put(out, n, b"</pre></div>")
+    } else if route_path == "/ui/jobs" {
+        n = k8d_put(out, n, b"<div class='eyebrow'>Async DAGs &amp; Raft Consensus</div><h1>Jobs &amp; Steps</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Raft Status</strong><pre class='k8d-pre'>")
+        let rn = WriteRaftStatusJSON(t, g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..rn])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Workflow Runs</strong><pre class='k8d-pre'>")
+        let runn = WriteResourceJSON(t, "runs", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..runn])
+        n = k8d_put(out, n, b"</pre></div><div class='k8d-card'><strong>Job Steps</strong><pre class='k8d-pre'>")
+        let stn = WriteResourceJSON(t, "steps", g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..stn])
+        n = k8d_put(out, n, b"</pre></div>")
+    } else if route_path == "/ui/mcp" {
+        n = k8d_put(out, n, b"<div class='eyebrow'>Built-In JSON-RPC 2.0 Agent Control</div><h1>MCP Server (POST /mcp)</h1>")
+        n = k8d_put(out, n, b"<div class='k8d-card'><strong>Tool Catalog (10 tools)</strong><pre class='k8d-pre'>")
+        let mn = WriteMCPToolsJSON(g_k8d_ui_json[0..g_k8d_ui_json.len])
+        n = web.Escaped(out, n, g_k8d_ui_json[0..mn])
         n = k8d_put(out, n, b"</pre></div>")
     } else if route_path == "/ui/gateways" {
         n = k8d_put(out, n, b"<div class='eyebrow'>Zero-Trust Egress &amp; Budgets</div><h1>Gateways &amp; Checkpoints</h1>")

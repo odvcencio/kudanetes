@@ -13,6 +13,11 @@ struct JobStep {
     Argv: [16][256]u8,
     ArgvLens: [16]usize,
     ArgvCount: usize,
+    Template: [128]u8,
+    TemplateLen: usize,
+    TimeoutMs: i64,
+    MaxRetries: i32,
+    Gate: bool,
     CostMicros: i64,
     InRace: bool,
 }
@@ -35,6 +40,7 @@ struct JobSpec {
     AllowlistLen: usize,
     BudgetMicros: i64,
     HasRace: bool,
+    Async: bool,
     StepCount: usize,
     Steps: [64]JobStep,
     EdgeCount: usize,
@@ -96,6 +102,7 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     else { job.AllowlistLen = c_copy(job.Allowlist[0..256], b"*") }
 
     job.BudgetMicros = j_i64(raw, b"budget_micros", 0i64)
+    job.Async = c_eq(j_str(raw, b"async"), b"true")
     let mode = j_str(raw, b"mode")
     let default_race = c_eq(mode, b"race")
 
@@ -126,6 +133,18 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
             job.Steps[si].IDLen = sp
         }
         job.Steps[si].CostMicros = j_i64(sobj, b"cost_micros", 0i64)
+        let stmpl = j_str(sobj, b"template")
+        if stmpl.len > 0 {
+            job.Steps[si].TemplateLen = json_unescape_copy(stmpl, job.Steps[si].Template[0..128])
+        } else {
+            job.Steps[si].TemplateLen = 0
+        }
+        job.Steps[si].TimeoutMs = j_i64(sobj, b"timeout_ms", 60000i64)
+        if job.Steps[si].TimeoutMs <= 0 { job.Steps[si].TimeoutMs = 60000i64 }
+        let mr = j_i64(sobj, b"retries", 0i64)
+        if mr > 0 && mr <= 10 { job.Steps[si].MaxRetries = mr as i32 }
+        else { job.Steps[si].MaxRetries = 0 }
+        job.Steps[si].Gate = c_eq(j_str(sobj, b"gate"), b"true")
         let race_raw = j_str(sobj, b"race")
         let in_race = default_race || c_eq(race_raw, b"true")
         job.Steps[si].InRace = in_race

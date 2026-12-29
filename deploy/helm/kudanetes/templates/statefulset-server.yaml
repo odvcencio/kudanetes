@@ -1,0 +1,106 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "kudanetes.fullname" . }}-server
+  labels:
+    {{- include "kudanetes.labels" . | nindent 4 }}
+    app.kubernetes.io/component: control-plane
+spec:
+  serviceName: {{ include "kudanetes.fullname" . }}-raft
+  replicas: {{ .Values.controlPlane.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kudanetes.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "kudanetes.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: control-plane
+    spec:
+      serviceAccountName: {{ include "kudanetes.serviceAccountName" . }}
+      containers:
+        - name: k8d-server
+          image: {{ include "kudanetes.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              ORDINAL="${POD_NAME##*-}"
+              NODE_NUM="$((ORDINAL + 1))"
+              PEERS=""
+              for i in $(seq 0 {{ sub (int .Values.controlPlane.replicas) 1 }}); do
+                if [ "$i" != "$ORDINAL" ]; then
+                  PEERS="$PEERS --peer {{ include "kudanetes.fullname" . }}-server-${i}.{{ include "kudanetes.fullname" . }}-raft.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.controlPlane.port }}"
+                fi
+              done
+              exec /usr/local/bin/kudanetes server \
+                --dir /var/lib/kudanetes \
+                --listen 0.0.0.0:{{ .Values.controlPlane.port }} \
+                --node-num "${NODE_NUM}" \
+                --token "${K8D_CLUSTER_TOKEN}" \
+                ${PEERS}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: K8D_CLUSTER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kudanetes.secretName" . }}
+                  key: {{ .Values.auth.tokenKey }}
+            {{- range $k, $v := .Values.gatewaySecrets }}
+            - name: {{ $k }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kudanetes.secretName" $ }}
+                  key: {{ $k }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.controlPlane.port }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/kudanetes
+            - name: manifests
+              mountPath: /var/lib/kudanetes/.eusocia/cluster/manifests
+              readOnly: true
+      volumes:
+        - name: manifests
+          configMap:
+            name: {{ include "kudanetes.fullname" . }}-manifests
+        {{- if not .Values.controlPlane.persistence.enabled }}
+        - name: state
+          emptyDir: {}
+        {{- end }}
+  {{- if .Values.controlPlane.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.controlPlane.persistence.storageClass }}
+        storageClassName: {{ .Values.controlPlane.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.controlPlane.persistence.size }}
+  {{- end }}

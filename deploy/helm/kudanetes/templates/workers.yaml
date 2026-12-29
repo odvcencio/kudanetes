@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: {{ .Values.worker.kind }}
+metadata:
+  name: {{ include "kudanetes.fullname" . }}-kudlet
+  labels:
+    {{- include "kudanetes.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  {{- if eq .Values.worker.kind "Deployment" }}
+  replicas: {{ .Values.worker.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "kudanetes.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "kudanetes.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: {{ include "kudanetes.serviceAccountName" . }}
+      {{- if .Values.worker.runtimeClassName }}
+      runtimeClassName: {{ .Values.worker.runtimeClassName | quote }}
+      {{- end }}
+      containers:
+        - name: kudlet
+          image: {{ include "kudanetes.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              exec /usr/local/bin/kudanetes agent \
+                --dir /var/lib/kudanetes \
+                --server {{ include "kudanetes.fullname" . }}-api.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }} \
+                --listen "${POD_IP}:{{ .Values.worker.port }}" \
+                --node-id "${POD_NAME}" \
+                --isolation {{ .Values.worker.isolation }} \
+                --capacity {{ .Values.worker.capacity }} \
+                --token "${K8D_CLUSTER_TOKEN}"
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: K8D_CLUSTER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "kudanetes.secretName" . }}
+                  key: {{ .Values.auth.tokenKey }}
+          ports:
+            - name: kudlet
+              containerPort: {{ .Values.worker.port }}
+          {{- if .Values.worker.enableFuse }}
+          securityContext:
+            privileged: true
+          {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: kudlet
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts:
+            - name: workspaces
+              mountPath: /var/lib/kudanetes
+            {{- if .Values.worker.enableFuse }}
+            - name: fuse
+              mountPath: /dev/fuse
+            {{- end }}
+      volumes:
+        - name: workspaces
+          emptyDir: {}
+        {{- if .Values.worker.enableFuse }}
+        - name: fuse
+          hostPath:
+            path: /dev/fuse
+            type: CharDevice
+        {{- end }}

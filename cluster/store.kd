@@ -50,6 +50,7 @@ struct Tables {
     WorkflowRuns: i32,
     Checkpoints: i32,
     Services: i32,
+    JobSteps: i32,
     Revision: u64,
     Ready: bool,
 }
@@ -119,8 +120,10 @@ func EnsureSchema(t: &mut Tables) -> bool {
     t.WorkflowRuns = storage.TblCreate(b"workflow_runs", true)
     t.Checkpoints = storage.TblCreate(b"checkpoints", true)
     t.Services = storage.TblCreate(b"services", true)
+    t.JobSteps = storage.TblCreate(b"job_steps", true)
     if t.Nodes < 0 || t.WorkerPools < 0 || t.Templates < 0 || t.Gateways < 0 ||
-        t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 || t.Services < 0 {
+        t.Actors < 0 || t.Claims < 0 || t.WorkflowRuns < 0 || t.Checkpoints < 0 ||
+        t.Services < 0 || t.JobSteps < 0 {
         return false
     }
 
@@ -205,7 +208,22 @@ func EnsureSchema(t: &mut Tables) -> bool {
     if !add_col(t.Services, b"protocol", 2, false) { return false }
     if !add_col(t.Services, b"revision", 1, false) { return false }
 
-    // Secondary hash indexes (7 <= TBL_IDX_MAX).
+    // 10. job_steps (per-step state, retries, workspace checkpoint, and logs)
+    if !add_col(t.JobSteps, b"step_key", 2, true) { return false }
+    if !add_col(t.JobSteps, b"run_id", 2, false) { return false }
+    if !add_col(t.JobSteps, b"step_id", 2, false) { return false }
+    if !add_col(t.JobSteps, b"status", 2, false) { return false }
+    if !add_col(t.JobSteps, b"actor_id", 2, false) { return false }
+    if !add_col(t.JobSteps, b"node_id", 2, false) { return false }
+    if !add_col(t.JobSteps, b"exit_code", 1, false) { return false }
+    if !add_col(t.JobSteps, b"attempts", 1, false) { return false }
+    if !add_col(t.JobSteps, b"max_retries", 1, false) { return false }
+    if !add_col(t.JobSteps, b"cost_micros", 1, false) { return false }
+    if !add_col(t.JobSteps, b"checkpoint", 2, false) { return false }
+    if !add_col(t.JobSteps, b"stdout", 2, false) { return false }
+    if !add_col(t.JobSteps, b"revision", 1, false) { return false }
+
+    // Secondary hash indexes (9 <= TBL_IDX_MAX).
     let _ = storage.TblCreateIndex(b"idx_actors_state", t.Actors, 3, true)
     let _ = storage.TblCreateIndex(b"idx_actors_pool", t.Actors, 2, true)
     let _ = storage.TblCreateIndex(b"idx_actors_node", t.Actors, 4, true)
@@ -213,6 +231,8 @@ func EnsureSchema(t: &mut Tables) -> bool {
     let _ = storage.TblCreateIndex(b"idx_claims_phase", t.Claims, 4, true)
     let _ = storage.TblCreateIndex(b"idx_nodes_status", t.Nodes, 6, true)
     let _ = storage.TblCreateIndex(b"idx_tmpls_pool", t.Templates, 4, true)
+    let _ = storage.TblCreateIndex(b"idx_steps_run", t.JobSteps, 1, true)
+    let _ = storage.TblCreateIndex(b"idx_steps_status", t.JobSteps, 3, true)
 
     t.Ready = true
     return true
@@ -267,6 +287,7 @@ func LoadOrInit(cluster_dir: str, t: &mut Tables) -> bool uses /fs:rw {
                     rev = max_rev_in_table(t.Claims, 6, rev)
                     rev = max_rev_in_table(t.WorkflowRuns, 5, rev)
                     rev = max_rev_in_table(t.Services, 7, rev)
+                    rev = max_rev_in_table(t.JobSteps, 12, rev)
                     t.Revision = rev
                     return true
                 }
@@ -504,6 +525,174 @@ func RecordCheckpoint(t: &mut Tables, digest: []u8, actor_id: []u8, kind: []u8, 
     let _ = storage.TblSetCell(row, 3, fmt_i64(size_bytes, nb[0..32]))
     let _ = storage.TblSetCell(row, 4, fmt_i64(created_ms, nb[0..32]))
     return row
+}
+
+func MakeStepKey(run_id: []u8, step_id: []u8, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, run_id)
+    if p < dst.len { dst[p] = 58u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], step_id)
+    return p
+}
+
+func UpsertJobStep(
+    t: &mut Tables,
+    run_id: []u8,
+    step_id: []u8,
+    status: []u8,
+    actor_id: []u8,
+    node_id: []u8,
+    exit_code: i64,
+    attempts: i64,
+    max_retries: i64,
+    cost_micros: i64,
+    checkpoint: []u8,
+    stdout_bytes: []u8,
+) -> i32 {
+    if !t.Ready { return -1 }
+    var sk: [256]u8
+    let skn = MakeStepKey(run_id, step_id, sk[0..256])
+    let row = upsert_row(t.JobSteps, sk[0..skn])
+    if row < 0 { return row }
+    var nb: [32]u8
+    var so = stdout_bytes
+    if so.len > 16384 { so = so[0..16384] }
+    let _ = storage.TblSetCell(row, 1, run_id)
+    let _ = storage.TblSetCell(row, 2, step_id)
+    let _ = storage.TblSetCell(row, 3, status)
+    let _ = storage.TblSetCell(row, 4, actor_id)
+    let _ = storage.TblSetCell(row, 5, node_id)
+    let _ = storage.TblSetCell(row, 6, fmt_i64(exit_code, nb[0..32]))
+    let _ = storage.TblSetCell(row, 7, fmt_i64(attempts, nb[0..32]))
+    let _ = storage.TblSetCell(row, 8, fmt_i64(max_retries, nb[0..32]))
+    let _ = storage.TblSetCell(row, 9, fmt_i64(cost_micros, nb[0..32]))
+    let _ = storage.TblSetCell(row, 10, checkpoint)
+    let _ = storage.TblSetCell(row, 11, so)
+    let rev = next_rev(t)
+    let _ = storage.TblSetCell(row, 12, fmt_u64(rev, nb[0..32]))
+    RecordWatchEvent(t, b"STEP", b"JobStep", sk[0..skn], status)
+    return row
+}
+
+// --- Incremental Row-Delta Replication Helpers ---
+
+var g_delta_cell: [32768]u8
+
+func export_table_changes(tid: i32, tname: []u8, col_cnt: i32, rev_cid: i32, since_rev: u64, mut w: &mut json.JsonBuf, mut dst: []mut u8) -> bool {
+    let n = storage.TblScan(tid, g_scan_rows[0..MAX_SCAN_ROWS])
+    for i in 0usize..n {
+        let row = g_scan_rows[i] as i32
+        let rv = GetCellInt(row, rev_cid)
+        if rv <= 0 || (rv as u64) <= since_rev { continue }
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"table")
+        json.StrVal(w, dst, tname)
+        json.Key(w, dst, b"cells")
+        json.ArrBegin(w, dst)
+        for c in 0i32..col_cnt {
+            let vn = storage.TblGetCell(row, c, g_delta_cell[0..g_delta_cell.len])
+            json.StrVal(w, dst, g_delta_cell[0..vn])
+        }
+        json.ArrEnd(w, dst)
+        json.ObjEnd(w, dst)
+        if w.overflow { return false }
+    }
+    return true
+}
+
+// ExportChangesSinceRevJSON emits compact JSON array of row deltas with revision > since_rev.
+// Returns 0 on buffer overflow so Raft replication falls back cleanly to a full TBS1 snapshot.
+func ExportChangesSinceRevJSON(t: &Tables, since_rev: u64, mut dst: []mut u8) -> usize {
+    if !t.Ready { return 0 }
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    if !export_table_changes(t.Nodes, b"cluster_nodes", 8, 7, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.WorkerPools, b"worker_pools", 6, 5, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Templates, b"actor_templates", 9, 8, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Gateways, b"gateways", 6, 5, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Actors, b"actors", 8, 7, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Claims, b"sandbox_claims", 7, 6, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.WorkflowRuns, b"workflow_runs", 6, 5, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.Services, b"services", 8, 7, since_rev, &mut w, dst) { return 0 }
+    if !export_table_changes(t.JobSteps, b"job_steps", 13, 12, since_rev, &mut w, dst) { return 0 }
+    json.ArrEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func resolve_table_by_bytes(t: &Tables, name: []u8) -> i32 {
+    if c_eq(name, b"cluster_nodes") || c_eq(name, b"nodes") { return t.Nodes }
+    if c_eq(name, b"worker_pools") || c_eq(name, b"pools") { return t.WorkerPools }
+    if c_eq(name, b"actor_templates") || c_eq(name, b"templates") { return t.Templates }
+    if c_eq(name, b"gateways") { return t.Gateways }
+    if c_eq(name, b"actors") { return t.Actors }
+    if c_eq(name, b"sandbox_claims") || c_eq(name, b"claims") { return t.Claims }
+    if c_eq(name, b"workflow_runs") || c_eq(name, b"runs") { return t.WorkflowRuns }
+    if c_eq(name, b"services") { return t.Services }
+    if c_eq(name, b"job_steps") || c_eq(name, b"steps") { return t.JobSteps }
+    return -1
+}
+
+// ApplyChangesDeltaJSON transactionally applies row deltas from Raft append.
+func ApplyChangesDeltaJSON(t: &mut Tables, ops_json: []u8, target_rev: u64) -> bool {
+    if !t.Ready { return false }
+    if ops_json.len < 2 || ops_json[0] != 91u8 { return false }
+    let tx = storage.TxBegin()
+    storage.TblSavepoint()
+    var ok = true
+    var pos = json.SkipWs(ops_json, 1)
+    while pos < ops_json.len && ops_json[pos] != 93u8 {
+        if ops_json[pos] == 44u8 {
+            pos = json.SkipWs(ops_json, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(ops_json, pos)
+        if rv.err != 0 { ok = false; break }
+        let obj = ops_json[rv.val.start..rv.val.end]
+        pos = json.SkipWs(ops_json, rv.val.end)
+        let tname = j_str(obj, b"table")
+        let tid = resolve_table_by_bytes(t, tname)
+        if tid < 0 { ok = false; break }
+        let cf = json.Field(obj, b"cells")
+        if cf.err != 0 || obj[cf.val.start] != 91u8 { ok = false; break }
+        var cp = json.SkipWs(obj, cf.val.start + 1)
+        var col = 0i32
+        var row = -1i32
+        while cp < cf.val.end && obj[cp] != 93u8 {
+            if obj[cp] == 44u8 {
+                cp = json.SkipWs(obj, cp + 1)
+                continue
+            }
+            let cv = json.ReadValue(obj, cp)
+            if cv.err != 0 { ok = false; break }
+            var raw = obj[cv.val.start..cv.val.end]
+            if raw.len >= 2 && raw[0] == 34u8 && raw[raw.len - 1] == 34u8 {
+                raw = raw[1..raw.len - 1]
+            }
+            let un = json_unescape_copy(raw, g_delta_cell[0..g_delta_cell.len])
+            if col == 0 {
+                row = upsert_row(tid, g_delta_cell[0..un])
+                if row < 0 { ok = false; break }
+            } else if row >= 0 {
+                let _ = storage.TblSetCell(row, col, g_delta_cell[0..un])
+            }
+            col = col + 1
+            cp = json.SkipWs(obj, cv.val.end)
+        }
+        if !ok { break }
+    }
+    if !ok {
+        storage.TblUndo()
+        if tx >= 0 { storage.TxRollback(tx) }
+        return false
+    }
+    if target_rev > t.Revision {
+        t.Revision = target_rev
+    }
+    storage.TblRelease()
+    if tx >= 0 {
+        let _ = storage.TxCommitCheckSsi(tx)
+    }
+    return true
 }
 
 // --- JSON Manifest Applier ---
@@ -766,6 +955,8 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Checkpoints) as u64)
     json.Key(&mut w, dst, b"services")
     json.U64Val(&mut w, dst, storage.TblRowCount(t.Services) as u64)
+    json.Key(&mut w, dst, b"steps")
+    json.U64Val(&mut w, dst, storage.TblRowCount(t.JobSteps) as u64)
     json.ObjEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
@@ -782,6 +973,7 @@ func resolve_table(t: &Tables, kind: str) -> i32 {
     if kind == "runs" || kind == "run" { return t.WorkflowRuns }
     if kind == "checkpoints" || kind == "checkpoint" { return t.Checkpoints }
     if kind == "services" || kind == "service" { return t.Services }
+    if kind == "steps" || kind == "step" || kind == "job_steps" { return t.JobSteps }
     return -1
 }
 
@@ -888,11 +1080,14 @@ func SelfCheck(mut dst: []mut u8) -> i32 {
     let rn = RouteTemplateByCapabilities(&t, b"kuda,linux,sql", route_out[0..64])
     if rn == 0 || !c_eq(route_out[0..rn], b"kuda-coder") { return 24 }
 
-    // 9th table (services) + RaftBallotTerm safety check.
+    // 9th table (services), 10th table (job_steps), + RaftBallotTerm safety check.
     if UpsertService(&mut t, b"coder-svc", b"kuda-coder", b"default", 0, 4, 8080, b"http") < 0 { return 25 }
     if RaftBallotTerm(10u64, 10u64) { return 26 }
     if RaftBallotTerm(10u64, 11u64) { return 27 }
     if !RaftBallotTerm(10u64, 9u64) { return 28 }
+    if UpsertJobStep(&mut t, b"run-1", b"build", b"ok", b"actor-1", b"node-a", 0, 1, 2, 120, b"", b"built") < 0 { return 29 }
+    var srows: [4]u32
+    if storage.TblSelectEq(t.JobSteps, 1, b"run-1", srows[0..4]) != 1 { return 30 }
 
     let _ = WriteStatusJSON(&t, dst)
     return 0

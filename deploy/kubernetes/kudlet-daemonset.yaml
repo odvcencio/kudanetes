@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: k8d-kudlet
+  namespace: kudanetes-system
+  labels:
+    app.kubernetes.io/name: kudanetes
+    app.kubernetes.io/component: worker
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kudanetes
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kudanetes
+        app.kubernetes.io/component: worker
+    spec:
+      containers:
+        - name: kudlet
+          image: ghcr.io/odvcencio/kudanetes:v0.2.0
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              exec /usr/local/bin/kudanetes agent \
+                --dir /var/lib/kudanetes \
+                --server k8d-api.kudanetes-system.svc.cluster.local:6443 \
+                --listen "${POD_IP}:7896" \
+                --node-id "${NODE_NAME}" \
+                --isolation namespace \
+                --capacity 16 \
+                --token "${K8D_CLUSTER_TOKEN}"
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: K8D_CLUSTER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kudanetes-auth
+                  key: cluster-token
+          ports:
+            - name: kudlet
+              containerPort: 7896
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 7896
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          volumeMounts:
+            - name: workspaces
+              mountPath: /var/lib/kudanetes
+      volumes:
+        - name: workspaces
+          emptyDir: {}

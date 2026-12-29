@@ -1,17 +1,25 @@
 // Kudanetes Raft replication & ballot-term safety layer backed by deltadb.raft.
-// Cherry-picks RaftBallotTerm safety invariant from DeltaDB's working tree:
-// a campaign cannot cite a log entry from its own or a higher election term.
+// Enforces RaftBallotTerm strict leader-term descent, supports incremental JSON
+// row-delta WAL replication with TBS1 snapshot fallback, autonomous heartbeats,
+// majority-quorum leader election, and follower 307 redirects.
 pkg cluster
 
 import (
     deltadb.raft
     std.crypto
+    std.json
 )
 
 struct RaftConfig {
     NodeNum: u64,
     Term: u64,
+    LastLogTerm: u64,
     VotedFor: u64,
+    LeaderID: u64,
+    LeaderAddr: [128]u8,
+    LeaderAddrLen: usize,
+    ListenAddr: [128]u8,
+    ListenAddrLen: usize,
     Token: [128]u8,
     TokenLen: usize,
     Peers: [8][128]u8,
@@ -20,11 +28,16 @@ struct RaftConfig {
     ReplicatedRev: u64,
     Role: [16]u8,
     RoleLen: usize,
+    LastHeartbeatMs: i64,
+    LastBroadcastMs: i64,
+    ElectionTimeoutMs: i64,
     Enabled: bool,
 }
 
 var g_raft: RaftConfig
 var g_raft_resp: [4096]u8
+var g_raft_req: [131072]u8
+var g_raft_ops: [114688]u8
 var g_raft_snap_buf: [2097152]u8
 
 // RaftBallotTerm enforces strict leader-term descent: a candidate increments its
@@ -58,12 +71,14 @@ func RaftGrantVote(
     return true
 }
 
-func InitRaft(node_num: u64, token: str, peers: []str) {
+func InitRaftWithAddr(node_num: u64, listen_addr: str, token: str, peers: []str) {
     var num = node_num
     if num == 0u64 { num = 1u64 }
     g_raft.NodeNum = num
     g_raft.Term = 1u64
+    g_raft.LastLogTerm = 0u64
     g_raft.VotedFor = 0u64
+    g_raft.ListenAddrLen = c_copy(g_raft.ListenAddr[0..128], listen_addr.as_bytes())
     g_raft.TokenLen = c_copy(g_raft.Token[0..128], token.as_bytes())
     g_raft.PeerCount = 0
     for i in 0usize..peers.len {
@@ -73,14 +88,63 @@ func InitRaft(node_num: u64, token: str, peers: []str) {
             g_raft.PeerCount = idx + 1
         }
     }
+    g_raft.LastHeartbeatMs = 0i64
+    g_raft.LastBroadcastMs = 0i64
+    g_raft.ElectionTimeoutMs = 900i64 + (((num * 230u64) % 700u64) as i64)
     if num == 1u64 {
         g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"leader")
+        g_raft.LeaderID = num
+        g_raft.LeaderAddrLen = c_copy(g_raft.LeaderAddr[0..128], listen_addr.as_bytes())
+        g_raft.LastLogTerm = 1u64
     } else {
         g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"follower")
+        g_raft.LeaderID = 0u64
+        g_raft.LeaderAddrLen = 0
     }
     g_raft.Enabled = true
     raft.RaftSetSecret(g_raft.Token[0..g_raft.TokenLen])
     raft.ReplReset(num, g_raft.Term)
+}
+
+func InitRaft(node_num: u64, token: str, peers: []str) {
+    InitRaftWithAddr(node_num, "", token, peers)
+}
+
+func RaftIsLeader() -> bool {
+    if !g_raft.Enabled || g_raft.PeerCount == 0 {
+        return true
+    }
+    return c_eq(g_raft.Role[0..g_raft.RoleLen], b"leader")
+}
+
+func RaftLeaderAddr(mut dst: []mut u8) -> usize {
+    return c_copy(dst, g_raft.LeaderAddr[0..g_raft.LeaderAddrLen])
+}
+
+func WriteRaftStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"node_num")
+    json.U64Val(&mut w, dst, g_raft.NodeNum)
+    json.Key(&mut w, dst, b"role")
+    json.StrVal(&mut w, dst, g_raft.Role[0..g_raft.RoleLen])
+    json.Key(&mut w, dst, b"term")
+    json.U64Val(&mut w, dst, g_raft.Term)
+    json.Key(&mut w, dst, b"last_log_term")
+    json.U64Val(&mut w, dst, g_raft.LastLogTerm)
+    json.Key(&mut w, dst, b"leader_id")
+    json.U64Val(&mut w, dst, g_raft.LeaderID)
+    json.Key(&mut w, dst, b"leader_addr")
+    json.StrVal(&mut w, dst, g_raft.LeaderAddr[0..g_raft.LeaderAddrLen])
+    json.Key(&mut w, dst, b"peers")
+    json.U64Val(&mut w, dst, g_raft.PeerCount as u64)
+    json.Key(&mut w, dst, b"revision")
+    json.U64Val(&mut w, dst, t.Revision)
+    json.Key(&mut w, dst, b"replicated_rev")
+    json.U64Val(&mut w, dst, g_raft.ReplicatedRev)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
 }
 
 func VerifyClusterToken(provided: []u8) -> bool {
@@ -132,4 +196,281 @@ func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /n
         g_raft.ReplicatedRev = rev
     }
     return acks
+}
+
+func replicate_snapshot_to_peer(cluster_dir: str, peer_idx: usize, rev: u64) -> bool uses /fs:ro, /net:rw, /clock:ro {
+    var pbuf: [512]u8
+    let spath = c_join(cluster_dir, "state.tbs1", pbuf[0..512])
+    let sn = read_file_bytes(spath, g_raft_snap_buf[0..2097152])
+    if sn <= 0 { return false }
+    let addr = str.from_bytes(g_raft.Peers[peer_idx][0..g_raft.PeerLens[peer_idx]])
+    var status = 0i32
+    let _ = HttpCall(
+        addr,
+        b"POST",
+        b"/api/v1/raft/replicate",
+        g_raft.Token[0..g_raft.TokenLen],
+        b"application/octet-stream",
+        g_raft_snap_buf[0..sn as usize],
+        g_raft_resp[0..4096],
+        &mut status,
+    )
+    if status == 200 {
+        let _ = raft.ReplAckPeer((peer_idx + 1) as u32, g_raft.Term, rev)
+        return true
+    }
+    return false
+}
+
+// ReplicateToPeers ships incremental row-delta JSON over POST /api/v1/raft/append,
+// falling back automatically to a full TBS1 snapshot if a peer lags or deltas overflow.
+func ReplicateToPeers(cluster_dir: str, t: &Tables, prev_rev: u64, new_rev: u64) -> u32 uses /fs:ro, /net:rw, /clock:ro {
+    if !g_raft.Enabled || g_raft.PeerCount == 0 {
+        return 0u32
+    }
+    let lsn = raft.ReplAppend(clock.wall_ns(), new_rev)
+    let _ = raft.ReplFlushDurable(lsn)
+
+    var ops_n = 0usize
+    var is_hb = (new_rev == prev_rev)
+    if !is_hb {
+        ops_n = ExportChangesSinceRevJSON(t, prev_rev, g_raft_ops[0..g_raft_ops.len])
+        if ops_n == 0 {
+            return ReplicateSnapshotToPeers(cluster_dir, new_rev)
+        }
+    }
+
+    var w = json.JsonInit(g_raft_req.len)
+    json.ObjBegin(&mut w, g_raft_req[0..g_raft_req.len])
+    json.Key(&mut w, g_raft_req[0..g_raft_req.len], b"term")
+    json.U64Val(&mut w, g_raft_req[0..g_raft_req.len], g_raft.Term)
+    json.Key(&mut w, g_raft_req[0..g_raft_req.len], b"leader_id")
+    json.U64Val(&mut w, g_raft_req[0..g_raft_req.len], g_raft.NodeNum)
+    json.Key(&mut w, g_raft_req[0..g_raft_req.len], b"leader_addr")
+    json.StrVal(&mut w, g_raft_req[0..g_raft_req.len], g_raft.ListenAddr[0..g_raft.ListenAddrLen])
+    json.Key(&mut w, g_raft_req[0..g_raft_req.len], b"prev_rev")
+    json.U64Val(&mut w, g_raft_req[0..g_raft_req.len], prev_rev)
+    json.Key(&mut w, g_raft_req[0..g_raft_req.len], b"rev")
+    json.U64Val(&mut w, g_raft_req[0..g_raft_req.len], new_rev)
+    if ops_n > 0 {
+        json.Key(&mut w, g_raft_req[0..g_raft_req.len], b"ops")
+        if w.pos + ops_n < g_raft_req.len {
+            let copied = c_copy(g_raft_req[w.pos..g_raft_req.len], g_raft_ops[0..ops_n])
+            w.pos = w.pos + copied
+        } else {
+            w.overflow = true
+        }
+    }
+    json.ObjEnd(&mut w, g_raft_req[0..g_raft_req.len])
+    if w.overflow {
+        return ReplicateSnapshotToPeers(cluster_dir, new_rev)
+    }
+
+    var acks = 0u32
+    for i in 0usize..g_raft.PeerCount {
+        let addr = str.from_bytes(g_raft.Peers[i][0..g_raft.PeerLens[i]])
+        var status = 0i32
+        let _ = HttpCall(
+            addr,
+            b"POST",
+            b"/api/v1/raft/append",
+            g_raft.Token[0..g_raft.TokenLen],
+            b"application/json",
+            g_raft_req[0..w.pos],
+            g_raft_resp[0..4096],
+            &mut status,
+        )
+        if status == 200 {
+            let _ = raft.ReplAckPeer((i + 1) as u32, g_raft.Term, lsn)
+            acks = acks + 1u32
+        } else if status == 409 && BytesHasSub(g_raft_resp[0..4096], b"need_snapshot") {
+            if replicate_snapshot_to_peer(cluster_dir, i, new_rev) {
+                acks = acks + 1u32
+            }
+        }
+    }
+    if acks > 0u32 && new_rev > g_raft.ReplicatedRev {
+        g_raft.ReplicatedRev = new_rev
+    }
+    return acks
+}
+
+func HandleRaftAppend(
+    cluster_dir: str,
+    t: &mut Tables,
+    req_body: []u8,
+    now_ms: i64,
+    mut resp_out: []mut u8,
+    mut status_out: &mut i32,
+) -> usize uses /fs:rw {
+    let term = j_i64(req_body, b"term", 0i64) as u64
+    let leader_id = j_i64(req_body, b"leader_id", 0i64) as u64
+    let leader_addr = j_str(req_body, b"leader_addr")
+    let prev_rev = j_i64(req_body, b"prev_rev", 0i64) as u64
+    let new_rev = j_i64(req_body, b"rev", 0i64) as u64
+
+    if term < g_raft.Term {
+        *status_out = 409
+        var w = json.JsonInit(resp_out.len)
+        json.ObjBegin(&mut w, resp_out)
+        json.Key(&mut w, resp_out, b"ok")
+        json.BoolVal(&mut w, resp_out, false)
+        json.Key(&mut w, resp_out, b"term")
+        json.U64Val(&mut w, resp_out, g_raft.Term)
+        json.ObjEnd(&mut w, resp_out)
+        return w.pos
+    }
+
+    if term > g_raft.Term {
+        g_raft.Term = term
+        g_raft.VotedFor = 0u64
+    }
+    g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"follower")
+    g_raft.LeaderID = leader_id
+    if leader_addr.len > 0 {
+        g_raft.LeaderAddrLen = c_copy(g_raft.LeaderAddr[0..128], leader_addr)
+    }
+    g_raft.LastHeartbeatMs = now_ms
+
+    let of = json.Field(req_body, b"ops")
+    if of.err != 0 || req_body[of.val.start] != 91u8 {
+        if new_rev > t.Revision {
+            *status_out = 409
+            return c_copy(resp_out, b"{\"ok\":false,\"need_snapshot\":true}")
+        }
+        *status_out = 200
+        var w = json.JsonInit(resp_out.len)
+        json.ObjBegin(&mut w, resp_out)
+        json.Key(&mut w, resp_out, b"ok")
+        json.BoolVal(&mut w, resp_out, true)
+        json.Key(&mut w, resp_out, b"term")
+        json.U64Val(&mut w, resp_out, g_raft.Term)
+        json.Key(&mut w, resp_out, b"revision")
+        json.U64Val(&mut w, resp_out, t.Revision)
+        json.ObjEnd(&mut w, resp_out)
+        return w.pos
+    }
+
+    if prev_rev != t.Revision {
+        *status_out = 409
+        var w = json.JsonInit(resp_out.len)
+        json.ObjBegin(&mut w, resp_out)
+        json.Key(&mut w, resp_out, b"ok")
+        json.BoolVal(&mut w, resp_out, false)
+        json.Key(&mut w, resp_out, b"need_snapshot")
+        json.BoolVal(&mut w, resp_out, true)
+        json.Key(&mut w, resp_out, b"revision")
+        json.U64Val(&mut w, resp_out, t.Revision)
+        json.ObjEnd(&mut w, resp_out)
+        return w.pos
+    }
+
+    let ops = req_body[of.val.start..of.val.end]
+    if !ApplyChangesDeltaJSON(t, ops, new_rev) {
+        *status_out = 409
+        return c_copy(resp_out, b"{\"ok\":false,\"need_snapshot\":true}")
+    }
+    g_raft.LastLogTerm = term
+    let _ = Save(cluster_dir)
+    *status_out = 200
+    var w = json.JsonInit(resp_out.len)
+    json.ObjBegin(&mut w, resp_out)
+    json.Key(&mut w, resp_out, b"ok")
+    json.BoolVal(&mut w, resp_out, true)
+    json.Key(&mut w, resp_out, b"incremental")
+    json.BoolVal(&mut w, resp_out, true)
+    json.Key(&mut w, resp_out, b"revision")
+    json.U64Val(&mut w, resp_out, t.Revision)
+    json.ObjEnd(&mut w, resp_out)
+    return w.pos
+}
+
+// RaftTick sends leader heartbeats every 250 ms and triggers autonomous majority-quorum
+// leader elections when a follower misses heartbeats beyond ElectionTimeoutMs.
+func RaftTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:ro, /net:rw, /clock:ro {
+    if !g_raft.Enabled || g_raft.PeerCount == 0 {
+        return
+    }
+    if g_raft.LastHeartbeatMs == 0i64 {
+        g_raft.LastHeartbeatMs = now_ms
+        g_raft.LastBroadcastMs = now_ms
+        return
+    }
+    if RaftIsLeader() {
+        if now_ms - g_raft.LastBroadcastMs >= 250i64 {
+            g_raft.LastBroadcastMs = now_ms
+            let _ = ReplicateToPeers(cluster_dir, t, t.Revision, t.Revision)
+        }
+        return
+    }
+    if now_ms - g_raft.LastHeartbeatMs < g_raft.ElectionTimeoutMs {
+        return
+    }
+
+    // Start election with strict RaftBallotTerm safety (cand_log_term < new_term).
+    var cand_log_term = g_raft.LastLogTerm
+    g_raft.Term = g_raft.Term + 1u64
+    if cand_log_term >= g_raft.Term {
+        cand_log_term = g_raft.Term - 1u64
+    }
+    g_raft.VotedFor = g_raft.NodeNum
+    g_raft.LastHeartbeatMs = now_ms
+    g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"candidate")
+
+    var vbuf: [256]u8
+    var vw = json.JsonInit(256)
+    json.ObjBegin(&mut vw, vbuf[0..256])
+    json.Key(&mut vw, vbuf[0..256], b"term")
+    json.U64Val(&mut vw, vbuf[0..256], g_raft.Term)
+    json.Key(&mut vw, vbuf[0..256], b"candidate_id")
+    json.U64Val(&mut vw, vbuf[0..256], g_raft.NodeNum)
+    json.Key(&mut vw, vbuf[0..256], b"last_log_term")
+    json.U64Val(&mut vw, vbuf[0..256], cand_log_term)
+    json.Key(&mut vw, vbuf[0..256], b"last_log_index")
+    json.U64Val(&mut vw, vbuf[0..256], t.Revision)
+    json.ObjEnd(&mut vw, vbuf[0..256])
+
+    var votes = 1usize
+    let quorum = ((g_raft.PeerCount + 1usize) / 2usize) + 1usize
+    for i in 0usize..g_raft.PeerCount {
+        let addr = str.from_bytes(g_raft.Peers[i][0..g_raft.PeerLens[i]])
+        var status = 0i32
+        let rn = HttpCall(
+            addr,
+            b"POST",
+            b"/api/v1/raft/vote",
+            g_raft.Token[0..g_raft.TokenLen],
+            b"application/json",
+            vbuf[0..vw.pos],
+            g_raft_resp[0..4096],
+            &mut status,
+        )
+        if status == 200 && rn > 0 {
+            if c_eq(j_str(g_raft_resp[0..rn], b"granted"), b"true") {
+                votes = votes + 1
+            } else {
+                let pterm = j_i64(g_raft_resp[0..rn], b"term", 0i64) as u64
+                if pterm > g_raft.Term {
+                    g_raft.Term = pterm
+                    g_raft.VotedFor = 0u64
+                    g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"follower")
+                    return
+                }
+            }
+        }
+    }
+    if votes >= quorum {
+        g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"leader")
+        g_raft.LeaderID = g_raft.NodeNum
+        var la_tmp: [128]u8
+        let la_n = c_copy(la_tmp[0..128], g_raft.ListenAddr[0..g_raft.ListenAddrLen])
+        g_raft.LeaderAddrLen = c_copy(g_raft.LeaderAddr[0..128], la_tmp[0..la_n])
+        g_raft.LastLogTerm = g_raft.Term
+        g_raft.LastBroadcastMs = now_ms
+        var nb: [32]u8
+        RecordWatchEvent(t, b"LEADER_ELECTED", b"Raft", fmt_u64(g_raft.NodeNum, nb[0..32]), g_raft.ListenAddr[0..g_raft.ListenAddrLen])
+        let _ = ReplicateToPeers(cluster_dir, t, t.Revision, t.Revision)
+    } else {
+        g_raft.RoleLen = c_copy(g_raft.Role[0..16], b"follower")
+    }
 }

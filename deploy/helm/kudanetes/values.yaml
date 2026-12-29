@@ -1,0 +1,99 @@
+image:
+  repository: ghcr.io/odvcencio/kudanetes
+  tag: ""
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+
+auth:
+  # Set to a strong secret in production or reference an existing Secret.
+  token: "change-me-k8d-token"
+  existingSecret: ""
+  tokenKey: "cluster-token"
+
+# Out-of-band API secrets injected by Gateway (HeaderName:ENV_VAR).
+# Raw values are never exposed inside sandbox containers.
+gatewaySecrets: {}
+  # K8D_API_KEY: "replace-me"
+
+controlPlane:
+  replicas: 3
+  port: 6443
+  persistence:
+    enabled: true
+    size: 5Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+worker:
+  # DaemonSet (one kudlet per node) or Deployment (fixed replica count).
+  kind: DaemonSet
+  replicas: 2
+  port: 7896
+  # Supported: namespace | oci | gvisor | local
+  isolation: namespace
+  capacity: 16
+  # Optional Kubernetes runtimeClassName (e.g. "gvisor" when using runsc nodes).
+  runtimeClassName: ""
+  # Mount /dev/fuse for rootless fuse-overlayfs CoW fork() layers when isolation is oci/gvisor.
+  enableFuse: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+service:
+  type: ClusterIP
+  port: 6443
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: k8d.example.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+# Auto-synced declarative manifests placed in /var/lib/kudanetes/.eusocia/cluster/manifests.
+bootstrapManifests:
+  00-bootstrap.yaml: |
+    ---
+    kind: WorkerPool
+    name: default
+    isolation: namespace
+    warm_target: 0
+    max_capacity: 32
+    status: Ready
+    ---
+    kind: ActorTemplate
+    name: coder
+    image: local
+    pool: default
+    idle_timeout_ms: 60000
+    capabilities: "sh,linux,code"
+    ---
+    kind: Service
+    name: coder-svc
+    template: coder
+    pool: default
+    min_scale: 0
+    max_scale: 8
+    port: 8080
+    protocol: http

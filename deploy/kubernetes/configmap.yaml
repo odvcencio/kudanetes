@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kudanetes-bootstrap-manifests
+  namespace: kudanetes-system
+data:
+  00-bootstrap.yaml: |
+    ---
+    kind: Gateway
+    name: default-gw
+    allowlist: "api.openai.com,api.anthropic.com,*.internal"
+    secrets: "Authorization:K8D_API_KEY"
+    budget_micros: 50000000
+    ---
+    kind: WorkerPool
+    name: default
+    isolation: namespace
+    warm_target: 0
+    max_capacity: 32
+    status: Ready
+    ---
+    kind: ActorTemplate
+    name: coder
+    image: local
+    gateway: default-gw
+    pool: default
+    idle_timeout_ms: 60000
+    capabilities: "sh,linux,code"
+    ---
+    kind: Service
+    name: coder-svc
+    template: coder
+    pool: default
+    min_scale: 0
+    max_scale: 8
+    port: 8080
+    protocol: http
