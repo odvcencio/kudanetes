@@ -479,7 +479,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         eprintln("kudanetes server: failed to load cluster state from {}", cluster_dir)
         return 1
     }
-    // k3s-style auto-apply manifests from <cluster_dir>/manifests on startup.
+    // Auto-apply declarative manifests from <cluster_dir>/manifests on startup.
     let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
     let boot_ms = (clock.wall_ns() / 1000000u64) as i64
     if SyncManifestsDir(cluster_dir, man_dir, &mut t, boot_ms) > 0 {

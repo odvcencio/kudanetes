@@ -1,4 +1,4 @@
-// Persistent DeltaDB-backed Kubernetes/Agent-Substrate orchestration state plane.
+// Persistent DeltaDB-backed agent sandbox, pool, service, and job state plane.
 // Models ClusterNode, WorkerPool, ActorTemplate, Gateway, Actor, SandboxClaim,
 // WorkflowRun, and Checkpoint over deltadb.storage ACID tables with TBS1 CRC-32C
 // snapshots, secondary hash indexes, savepoints, and deltadb.vector QJL routing.

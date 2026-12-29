@@ -1,4 +1,4 @@
-// k3s-style declarative YAML/.k8d/JSON manifest loader and auto-sync watcher.
+// Declarative YAML/.k8d/JSON manifest loader and manifests/ directory auto-sync.
 // Converts multi-document YAML (`---`) with flat `key: value` pairs into a JSON
 // array accepted by ApplyManifestJSON, tracking applied SHA-256 digests so
 // unchanged manifests are never re-applied unnecessarily.

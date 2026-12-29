@@ -1,4 +1,4 @@
-// Level-triggered Kubernetes-style Reconciliation Controller over DeltaDB.
+// Level-triggered reconciliation controller over DeltaDB.
 // Manages node lease expiry, zero-cost idle actor checkpoint+eviction,
 // warm-pool sizing from golden snapshots, and indexed SandboxClaim binding.
 pkg cluster

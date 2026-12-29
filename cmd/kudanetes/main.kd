@@ -1,4 +1,4 @@
-// Kudanetes (k8d): ultra-tiny, zero-GC, agent-native Kubernetes/k3s alternative
+// Kudanetes (k8d): tiny, zero-GC, agent-native sandbox and job orchestrator
 // in pure Kuda 0.16.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
 pkg main
 

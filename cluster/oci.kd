@@ -425,7 +425,7 @@ func PrepareCrunBundle(
 }
 
 // exec_via_crun_oci runs argv inside a rootless OCI 1.0.2 container via /usr/bin/crun
-// with zero containerd daemon, zero per-pod Go shim overhead, and cgroup v2 limits.
+// with zero containerd daemon, zero per-sandbox shim overhead, and cgroup v2 limits.
 func exec_via_crun_oci(
     cluster_dir: str,
     actor_id: []u8,
