@@ -501,9 +501,8 @@ func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64
 }
 
 func gw_req_header(req_buf: []u8, hdr_off: usize, name: []u8) -> []u8 {
-    if hdr_off >= req_buf.len { return b"" }
-    let hbuf = req_buf[hdr_off..req_buf.len]
-    return http.RequestHeader(hbuf, hbuf.len, name) ?? b""
+    if hdr_off == 0 || req_buf.len == 0 { return b"" }
+    return http.RequestHeader(req_buf, req_buf.len, name) ?? b""
 }
 
 func extract_request_token(req_buf: []u8, hdr_off: usize) -> []u8 {

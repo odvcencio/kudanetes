@@ -3,6 +3,7 @@ pkg main
 
 import (
     kudanetes.cluster
+    std.http
 )
 
 func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
@@ -396,6 +397,11 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let _ = cluster.UpsertActor(&mut t, b"ut-exec-actor", b"ut-exec-tmpl", b"default", b"active", b"ut-node", b"", 2000i64)
     let mcp_ex_ok = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"exec_in_actor\",\"arguments\":{\"actor_id\":\"ut-exec-actor\",\"argv\":[\"/bin/echo\",\"mcp-exec-v10\"]}}}", 2000i64, mcp_resp[0..32768])
     if mcp_ex_ok == 0 || !cluster.BytesHasSub(mcp_resp[0..mcp_ex_ok], b"\"isError\":false") || !cluster.BytesHasSub(mcp_resp[0..mcp_ex_ok], b"mcp-exec-v10") || !cluster.BytesHasSub(mcp_resp[0..mcp_ex_ok], b"ut-exec-actor") { return 1024 }
+
+    // Verify first-header lookup via http.RequestHeader on full wire buffer (regression for gw_req_header).
+    let first_hdr_wire = b"GET /api/v1/status HTTP/1.1\r\nX-Kudanetes-Token: secret-first\r\nHost: x\r\n\r\n"
+    let first_hdr_val = http.RequestHeader(first_hdr_wire, first_hdr_wire.len, b"X-Kudanetes-Token") ?? b""
+    if first_hdr_val.len != 12 || !cluster.BytesHasSub(first_hdr_val, b"secret-first") { return 1025 }
     return 0
 }
 
