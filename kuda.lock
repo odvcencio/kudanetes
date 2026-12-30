@@ -108,11 +108,11 @@ unsafe_rows = []
 [[package]]
 name = "kudanetes"
 module = "github.com/odvcencio/kudanetes"
-version = "0.21.0"
+version = "0.22.1"
 source = "root"
 commit = ""
-manifest_sha256 = "0bb5be3b80b2627876e6aede98022d4a2ef25259b8a960f4686c41002e11e24d"
-tree_sha256 = "0850145b8fb9673d8448e1120cb0ec3eb25da11a21f0990695a68e318d4286ff"
+manifest_sha256 = "e539ce003c5718d1c5176faad17549efd5b2341857050820b6827cbf0378e6a4"
+tree_sha256 = "e55732fe07f4f678c43a4dfb32ec33a3f769391d118da3a9d2db3b0c2115cd62"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
@@ -120,7 +120,7 @@ unsafe_rows = []
 "cluster/agent.kd" = "951056e48285c9ca965dab1df1f6f599998ea9c4f4f8bde5fef6f1bfcefc5b69"
 "cluster/async_jobs.kd" = "e2c6e768105e5a2e0401756558cd527a588e1582dccee1e674323aa214459f1c"
 "cluster/cell_exec.kd" = "a69719def7c61ddf366acbf2e78137fac934ab4edfe15ef727987cd2ab47ac58"
-"cluster/cells_dataplane.kd" = "0613f75fc0d947603f8eda548635f8747fa2a6151dad024b7de999d4f693aa80"
+"cluster/cells_dataplane.kd" = "10978cb80986ca6bd6cfcef54e05d7291f262cffb820fb9d6e86591b3974ee4a"
 "cluster/controller.kd" = "1c6b14f6c87f70ed0698a1eac58be90f1575eeb93223fc43f921a09067860fd7"
 "cluster/cron_artifacts.kd" = "f2b6e8b31e838dda3d9c8113d9a48a16cf15dc5a8ada3a8f12d5e06152b4a5aa"
 "cluster/egress.kd" = "48597e84813c26f0885c77f6eaa58796fe0fdd8c70ae034d800f41d6113ca280"
