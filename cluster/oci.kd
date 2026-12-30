@@ -41,11 +41,8 @@ func BytesHasSub(hay: []u8, needle: []u8) -> bool {
     return false
 }
 
-func find_cells_bin() -> str uses /fs:ro {
-    if fs.exists("/home/draco/.local/bin/cells") { return "/home/draco/.local/bin/cells" }
-    if fs.exists("/usr/local/bin/cells") { return "/usr/local/bin/cells" }
-    if fs.exists("/usr/bin/cells") { return "/usr/bin/cells" }
-    return ""
+func find_cells_bin() -> str uses /fs:ro, /env:ro {
+    return FindCellsCliBin(g_dp_cbin[0..512])
 }
 
 func find_runsc_bin() -> str uses /fs:ro, /env:ro {
@@ -64,8 +61,14 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     let has_crun = fs.exists("/usr/bin/crun")
     let has_runsc = find_runsc_bin().len > 0
     let criu_ok = has_criu()
+    let has_zygote = FindCellsZygoteBin(g_dp_zbin[0..512]).len > 0
+    let has_shim = FindCellsShimBin(g_dp_sbin[0..512]).len > 0
     let cells_bin = find_cells_bin()
-    let has_cells = cells_bin.len > 0
+    let has_cells = has_zygote || has_shim || cells_bin.len > 0
+    var dp_mode: []u8 = b"none"
+    if has_zygote { dp_mode = b"zygote" }
+    else if has_shim { dp_mode = b"shim" }
+    else if cells_bin.len > 0 { dp_mode = b"cli" }
     let has_unshare = fs.exists("/usr/bin/unshare")
     let has_kvm = fs.exists("/dev/kvm")
     let has_cgroup = fs.exists("/sys/fs/cgroup/cgroup.controllers")
@@ -88,6 +91,12 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     json.BoolVal(&mut w, dst, criu_ok)
     json.Key(&mut w, dst, b"cells_runtime")
     json.BoolVal(&mut w, dst, has_cells)
+    json.Key(&mut w, dst, b"cells_zygote")
+    json.BoolVal(&mut w, dst, has_zygote)
+    json.Key(&mut w, dst, b"cells_shim")
+    json.BoolVal(&mut w, dst, has_shim)
+    json.Key(&mut w, dst, b"cells_dataplane")
+    json.StrVal(&mut w, dst, dp_mode)
     json.Key(&mut w, dst, b"sealed_runtime")
     json.BoolVal(&mut w, dst, true)
     json.Key(&mut w, dst, b"landlock_abi")
@@ -668,31 +677,8 @@ func exec_via_cells(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
-    let bin = find_cells_bin()
-    if bin.len == 0 {
-        return exec_via_crun_oci(cluster_dir, actor_id, ws, b"", argv, env_extras, airgap, out_buf, out_len)
-    }
-    var cp = 0usize
-    for i in 0usize..argv.len {
-        if i > 0 && cp < 8192 { g_oci_cmd_join[cp] = 32u8; cp = cp + 1 }
-        cp = cp + c_copy(g_oci_cmd_join[cp..8192], argv[i].as_bytes())
-    }
-    var args: [12]str
-    var ac = 0usize
-    args[ac] = "run"; ac = ac + 1
-    args[ac] = "--dir"; ac = ac + 1
-    args[ac] = ws; ac = ac + 1
-    if airgap {
-        args[ac] = "--network"; ac = ac + 1
-        args[ac] = "none"; ac = ac + 1
-    }
-    args[ac] = "--"; ac = ac + 1
-    args[ac] = str.from_bytes(g_oci_cmd_join[0..cp]); ac = ac + 1
-    var n = 0usize
-    let rc = proc.run(bin, args[0..ac], b"", g_oci_out[0..g_oci_out.len], &mut n, 60000) ?? -1i32
-    *out_len = c_copy(out_buf, g_oci_out[0..n])
-    return rc
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    return ExecViaCellsDataplane(cluster_dir, actor_id, ws, argv, env_extras, airgap, out_buf, out_len)
 }
 
 func exec_via_namespace(

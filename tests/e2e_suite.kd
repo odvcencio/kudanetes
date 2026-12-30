@@ -39,6 +39,7 @@ var g_e2e_pids: [64]i32
 var g_e2e_pid_cnt: usize = 0
 var g_e2e_big_blk: [65536]u8
 var g_e2e_dl_chunk: [32768]u8
+var g_e2e_mounts: [262144]u8
 
 func sha256_bytes(data: []u8, mut out: []mut u8) -> usize {
     var d: crypto.Sha256Digest
@@ -302,6 +303,77 @@ func kill_all_bg() uses /proc:exec {
         g_e2e_pids[i] = 0
     }
     g_e2e_pid_cnt = 0
+}
+
+func unmount_e2e_overlays(prefix: str) uses /fs:ro, /proc:exec {
+    let fd = fs.open_ro("/proc/mounts") ?? -1i32
+    if fd < 0 { return }
+    var mn: usize = 0
+    while mn < g_e2e_mounts.len {
+        let rr = fs.read_fd(fd, g_e2e_mounts[mn..g_e2e_mounts.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        mn = mn + rr.val
+    }
+    fs.close(fd)
+    if mn == 0 { return }
+    let data = g_e2e_mounts[0..mn]
+    let pfx = prefix.as_bytes()
+    var pos = 0usize
+    while pos < data.len {
+        var eol = pos
+        while eol < data.len && data[eol] != 10u8 { eol = eol + 1 }
+        let line = data[pos..eol]
+        pos = eol + 1
+        var sp1 = 0usize
+        while sp1 < line.len && line[sp1] != 32u8 { sp1 = sp1 + 1 }
+        if sp1 >= line.len { continue }
+        var mp_s = sp1 + 1
+        var mp_e = mp_s
+        while mp_e < line.len && line[mp_e] != 32u8 { mp_e = mp_e + 1 }
+        let mp = line[mp_s..mp_e]
+        if mp.len >= pfx.len {
+            var match_pfx = true
+            for k in 0usize..pfx.len {
+                if mp[k] != pfx[k] { match_pfx = false; break }
+            }
+            if match_pfx {
+                var uargs: [3]str
+                uargs[0] = "-u"
+                uargs[1] = "-z"
+                uargs[2] = str.from_bytes(mp)
+                var un = 0usize
+                let _ = proc.run("/usr/bin/fusermount3", uargs[0..3], b"", g_e2e_out[0..256], &mut un, 5000u32)
+            }
+        }
+    }
+}
+
+func clean_e2e_prefix_in_tmp() uses /fs:rw {
+    let raw_n = fs.list("/tmp", g_e2e_mounts[0..g_e2e_mounts.len]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = ((g_e2e_mounts[off + 16] as usize) | ((g_e2e_mounts[off + 17] as usize) << 8))
+        if reclen < 19 || off + reclen > raw_n { break }
+        let dtype = g_e2e_mounts[off + 18]
+        var end = off + 19
+        while end < off + reclen && g_e2e_mounts[end] != 0u8 { end = end + 1 }
+        let nm = g_e2e_mounts[off + 19..end]
+        off = off + reclen
+        if nm.len >= 8 &&
+            nm[0] == 107u8 && nm[1] == 56u8 && nm[2] == 100u8 && nm[3] == 95u8 &&
+            nm[4] == 101u8 && nm[5] == 50u8 && nm[6] == 101u8 && nm[7] == 95u8 {
+            var pb: [512]u8
+            let pfx = b"/tmp/"
+            var pp = b_copy(pb[0..512], pfx)
+            pp = pp + b_copy(pb[pp..512], nm)
+            let full = str.from_bytes(pb[0..pp])
+            if dtype == 4u8 {
+                let _ = stdfs.RemoveAll(full)
+            } else {
+                fs.unlink(full)
+            }
+        }
+    }
 }
 
 func fmt_addr(port: i64, mut dst: []mut u8) -> str {
@@ -3965,7 +4037,38 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         kill_all_bg(); eprintln("FAIL: async job with image expected 202, got {}: {}", aj_img_st, str.from_bytes(g_e2e_body[0..out_n])); return 567
     }
 
+    // 35v. Cells v0.6.0 zero-alloc warm zygote dataplane integration.
+    var doc_cmd: [3]str = ["doctor", "--format", "json"]
+    if run_bin(k8d, doc_cmd[0..3], 5000u32, &mut out_n) != 0 ||
+        !b_has(g_e2e_out[0..out_n], b"\"cells_zygote\":true") ||
+        !b_has(g_e2e_out[0..out_n], b"\"cells_dataplane\":\"zygote\"") {
+        kill_all_bg(); eprintln("FAIL: doctor missing cells_zygote/zygote: {}", str.from_bytes(g_e2e_out[0..out_n])); return 568
+    }
+    let cf_st = http_post(v21_ep, b"/api/v1/functions", b"", b"", b"{\"name\":\"cellfn\",\"isolation\":\"cells\",\"idle_sec\":60,\"argv\":[\"/bin/sh\",\"-c\",\"echo $K8D_FN_NAME:$CE_TYPE:$K8D_FN_BODY:$KUDANETES_ISOLATION\"]}", &mut out_n)
+    if cf_st != 201 {
+        kill_all_bg(); eprintln("FAIL: deploy cells fn expected 201, got {}: {}", cf_st, str.from_bytes(g_e2e_body[0..out_n])); return 569
+    }
+    for ci in 0usize..2 {
+        let cfi_st = http_post(v21_ep, b"/fn/cellfn", b"", b"ce-type: cells.test\r\n", b"hello-cells", &mut out_n)
+        if cfi_st != 200 || !b_has(g_e2e_body[0..out_n], b"cellfn:cells.test:hello-cells:cells") {
+            kill_all_bg(); eprintln("FAIL: invoke cells fn iter={} status={} body={}", ci, cfi_st, str.from_bytes(g_e2e_body[0..out_n])); return 570
+        }
+        var hdr_b: [64]u8
+        if cluster.HttpLastHeader(b"X-K8d-Duration-Us", hdr_b[0..64]) == 0 {
+            kill_all_bg(); eprintln("FAIL: missing X-K8d-Duration-Us on /fn/cellfn"); return 571
+        }
+        if cluster.HttpLastHeader(b"X-K8d-Cells-Zygote-Us", hdr_b[0..64]) == 0 {
+            kill_all_bg(); eprintln("FAIL: missing X-K8d-Cells-Zygote-Us on /fn/cellfn"); return 572
+        }
+    }
+    let met_c_st = http_get_st(v21_ep, b"/metrics", &mut out_n)
+    if met_c_st != 200 || !b_has(g_e2e_body[0..out_n], b"kudanetes_cells_zygote_execs_total ") {
+        kill_all_bg(); eprintln("FAIL: missing kudanetes_cells_zygote_execs_total in /metrics"); return 573
+    }
+
     kill_all_bg()
+    unmount_e2e_overlays("/tmp/k8d_e2e_")
+    clean_e2e_prefix_in_tmp()
     println("ALL KUDANETES E2E TESTS PASSED")
     return 0
 }

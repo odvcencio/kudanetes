@@ -198,6 +198,14 @@ func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     p = met_i64(dst, p, GpuTotalCount() as i64)
     p = met_put(dst, p, b"\n# TYPE kudanetes_gpus_leased gauge\nkudanetes_gpus_leased ")
     p = met_i64(dst, p, GpuLeasedCount() as i64)
+    var zg_execs = 0u64
+    var zg_last_ns = 0u64
+    var zg_active = false
+    CellsZygoteStats(&mut zg_execs, &mut zg_last_ns, &mut zg_active)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_cells_zygote_execs_total counter\nkudanetes_cells_zygote_execs_total ")
+    p = met_u64(dst, p, zg_execs)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_cells_zygote_last_duration_ns gauge\nkudanetes_cells_zygote_last_duration_ns ")
+    p = met_u64(dst, p, zg_last_ns)
     p = met_put(dst, p, b"\n")
     return p
 }

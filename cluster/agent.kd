@@ -13,6 +13,11 @@ var g_cli_hdrs: [4096]u8
 var g_cli_req_hdr: [4096]u8
 var g_cli_resp: [2162688]u8
 var g_cli_resp_hdr_len: usize = 0
+var g_cli_last_err: i32 = 0
+
+func HttpLastErr() -> i32 {
+    return g_cli_last_err
+}
 var g_cli_tls: tls.Conn
 var g_cli_mtls_enabled: bool = false
 var g_cli_mtls_ready: bool = false
@@ -211,6 +216,7 @@ func cli_tls_do_custom(
 ) -> usize uses /net:rw, /clock:ro, /rand:ro {
     *status_out = 0
     g_cli_resp_hdr_len = 0
+    g_cli_last_err = 0
     if peer_ca_pem.len == 0 || cli_cert_der.len == 0 || cli_key_priv32.len != 32 { return 0 }
     let fd = net.dial_timeout(host_port, timeout_ms) ?? -1i32
     if fd < 0 { return 0 }
@@ -369,6 +375,7 @@ func HttpCallWithHeadersTimeout(
 ) -> usize uses /net:rw, /clock:ro, /rand:ro {
     *status_out = 0
     g_cli_resp_hdr_len = 0
+    g_cli_last_err = 0
     var p = 0usize
     if token.len > 0 {
         p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], b"X-Kudanetes-Token: ")
@@ -390,8 +397,13 @@ func HttpCallWithHeadersTimeout(
         else if str.starts_with(addr, "http://") { hp = str.slice(addr, 7, addr.len) }
         return cli_tls_do(hp, method, path, g_cli_hdrs[0..p], body, resp_body, status_out, timeout_ms)
     }
-    let res = http.Do(addr, method, path, g_cli_hdrs[0..p], body, g_cli_resp[0..g_cli_resp.len], timeout_ms)
+    var hp_plain = addr
+    if str.starts_with(addr, "http://") {
+        hp_plain = str.slice(addr, 7, addr.len)
+    }
+    let res = http.Do(hp_plain, method, path, g_cli_hdrs[0..p], body, g_cli_resp[0..g_cli_resp.len], timeout_ms)
     if res.err != 0 {
+        g_cli_last_err = res.err
         return 0
     }
     g_cli_resp_hdr_len = res.val.headerEnd as usize

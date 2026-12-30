@@ -51,6 +51,9 @@ func v21_handle_functions(
         let rc = FnDeploy(cluster_dir, t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
         let plen = cstr_len(g_http_resp[0..g_http_resp.len])
         if rc == 0 {
+            if BytesHasSub(req.body, b"\"cells\"") {
+                let _ = CellsZygoteWarmup()
+            }
             let _ = Save(cluster_dir)
             let _ = gw_send_json(conn, 201, b"", g_http_resp[0..plen])
         } else if rc == -3 {
@@ -141,6 +144,13 @@ func v21_handle_functions(
         else { hp = hp + c_copy(g_v21_hdr[hp..512], b"false") }
         hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Duration-Ms: ")
         hp = hp + c_copy(g_v21_hdr[hp..512], fmt_i64(dur_ms, nb[0..32]))
+        hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Duration-Us: ")
+        hp = hp + c_copy(g_v21_hdr[hp..512], fmt_u64(FnLastDurationUs(), nb[0..32]))
+        let z_ns = CellsZygoteLastDurNs()
+        if z_ns > 0u64 {
+            hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Cells-Zygote-Us: ")
+            hp = hp + c_copy(g_v21_hdr[hp..512], fmt_u64(z_ns / 1000u64, nb[0..32]))
+        }
         hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\n")
         if rc == -1 {
             let _ = gw_send_json(conn, 404, g_v21_hdr[0..hp], b"{\"error\":\"function not found\"}")

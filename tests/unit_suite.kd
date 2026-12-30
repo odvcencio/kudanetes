@@ -1735,6 +1735,66 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     // Astra Round-4 FINDING-005: max_scale=0 yields 0 from FnScaleGate and is rejected by FnDeploy.
     if cluster.FnScaleGate(0i32, 0i32, 0i32, 1000i64, 30000i64) != 0i32 { return 1582 }
     if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"zmax-fn\",\"min_scale\":0,\"max_scale\":0,\"argv\":[\"/bin/true\"]}", 1007i64, fn_resp[0..4096]) != -1 { return 1583 }
+
+    // Cells v0.6.0 zero-alloc dataplane wire round-trip + live warm zygote execution.
+    var dp_req: [3840]u8
+    let dp_rn = cluster.DpEncodeTestReq(77u64, cluster.DP_FLAG_NO_NEW_PRIVS | cluster.DP_FLAG_SECCOMP, b"/bin/echo", b"hi", b"K=V", dp_req[0..3840])
+    if dp_rn != 3840 { return 1590 }
+    if dp_req[0] != 0x43u8 || dp_req[1] != 0x45u8 || dp_req[7] != 0x31u8 { return 1591 }
+    var dp_r1 = cluster.DpCellResp.{
+        Magic: cluster.DP_CELL_RESP_MAGIC,
+        ReqID: 77u64,
+        ExitCode: 7i32,
+        TermSignal: 0i32,
+        InitStep: 0i32,
+        InitErrno: 0i32,
+        DurationNs: 420000u64,
+        PeakRssBytes: 0u64,
+        UserCpuUs: 10u64,
+        SysCpuUs: 5u64,
+    }
+    var dp_rbuf: [64]u8
+    if !cluster.DpEncodeResp(&dp_r1, dp_rbuf[0..64]) { return 1592 }
+    var dp_r2: cluster.DpCellResp
+    if !cluster.DpDecodeResp(dp_rbuf[0..64], &mut dp_r2) { return 1593 }
+    if dp_r2.ReqID != 77u64 || dp_r2.ExitCode != 7i32 || dp_r2.DurationNs != 420000u64 { return 1594 }
+    var zbin_b: [512]u8
+    let zbin = cluster.FindCellsZygoteBin(zbin_b[0..512])
+    if zbin.len > 0 {
+        let dp_dir = "/tmp/k8d_unit_cells_dp"
+        let _ = stdfs.RemoveAll(dp_dir)
+        let _ = fs.mkdir_all(dp_dir)
+        let dp_ws = "/tmp/k8d_unit_cells_dp/actors/dp-a1/workspace"
+        let _ = fs.mkdir_all(dp_ws)
+        var dp_argv: [3]str = ["/bin/sh", "-c", "echo DP=$DP_VAL:$KUDANETES_ISOLATION && pwd"]
+        var dp_env: [1]str = ["DP_VAL=z060"]
+        var dp_out: [4096]u8
+        var dp_olen: usize = 0
+        let rc1 = cluster.ExecViaCellsDataplane(dp_dir, b"dp-a1", dp_ws, dp_argv[0..3], dp_env[0..1], false, dp_out[0..4096], &mut dp_olen)
+        if rc1 != 0 || !cluster.BytesHasSub(dp_out[0..dp_olen], b"DP=z060:cells") || !cluster.BytesHasSub(dp_out[0..dp_olen], dp_ws.as_bytes()) {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(dp_dir)
+            return 1595
+        }
+        var dp_argv2: [3]str = ["/bin/sh", "-c", "echo AIRGAP=$DP_VAL && exit 9"]
+        let rc2 = cluster.ExecViaCellsDataplane(dp_dir, b"dp-a1", dp_ws, dp_argv2[0..3], dp_env[0..1], true, dp_out[0..4096], &mut dp_olen)
+        if rc2 != 9 || !cluster.BytesHasSub(dp_out[0..dp_olen], b"AIRGAP=z060") {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(dp_dir)
+            return 1596
+        }
+        var z_execs = 0u64
+        var z_last = 0u64
+        var z_active = false
+        cluster.CellsZygoteStats(&mut z_execs, &mut z_last, &mut z_active)
+        if z_execs < 2u64 || z_last == 0u64 || !z_active {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(dp_dir)
+            return 1597
+        }
+        cluster.CellsZygoteShutdown()
+        let _ = stdfs.RemoveAll(dp_dir)
+    }
     return 0
 }
 

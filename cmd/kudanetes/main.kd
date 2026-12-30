@@ -3792,7 +3792,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             eprintln("k8d: failed to load client mTLS credentials")
             return 1
         }
-    } else if !no_mtls_flag && sub != "up" && sub != "server" && sub != "serve" && sub != "agent" && sub != "ingress" && sub != "mesh" && sub != "init" && sub != "down" && sub != "version" && sub != "help" && sub != "--help" && sub != "-h" {
+    } else if !no_mtls_flag && sub != "up" && sub != "server" && sub != "serve" && sub != "agent" && sub != "join" && sub != "ingress" && sub != "mesh" && sub != "init" && sub != "down" && sub != "version" && sub != "help" && sub != "--help" && sub != "-h" {
         let _ = cluster.SetClientMtlsDir(dir)
     }
     if pod_name.len == 0 {
@@ -4360,6 +4360,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         let jrn = cluster.HttpCallWithHeaders(server_addr, b"POST", b"/api/v1/cluster/join", b"", b"application/json", jhdr[0..jhp], g_doc[0..bw.pos], g_out[0..g_out.len], &mut jst)
         if jst < 200 || jst >= 300 {
             if jrn > 0 { eprintln("{}", str.from_bytes(g_out[0..jrn])) }
+            else { eprintln("k8d join: POST /api/v1/cluster/join to {} failed (status={}, err={})", server_addr, jst, cluster.HttpLastErr()) }
             return 1
         }
         var jpki_b: [512]u8

@@ -111,7 +111,7 @@ func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/
     // the host disables unprivileged user namespaces.
     if env.Bool("KUDANETES_CELL_UNSHARE", false) {
         let airgap = env.Bool("KUDANETES_CELL_AIRGAP", false)
-        let sr = proc.cell_spaces(airgap)
+        let sr = proc.cell_spaces(!airgap)
         if sr.err != 0 {
             eprintln("k8d _cell-exec: warning cell_spaces err={} (falling back to Landlock-only)", sr.err)
         }
