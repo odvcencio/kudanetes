@@ -14,7 +14,7 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
   - **Identity-Routed PQ Service Mesh (`cluster/svc_mesh.kd`, `k8d svc-mesh <register|list|call|rm>`)**: strict `require_mtls` enforcement (even for admin callers over plaintext), CN allowlists, HTTP/function/federated targets, and remote `--server` routing.
   - **Native GPU Leasing (`cluster/gpu.kd`, `k8d gpu`)**: probes `/dev/nvidia*`, `/dev/kfd`, and `/sys/class/drm` directly (explicit `K8D_SIMULATED_GPUS=1..8` for CI), atomic exclusive leasing & rollback, strict `ParseJobSpecJSON` validation (`0..8`, rejecting negative/non-integer/out-of-range), and `StepAliases` propagating leased real device paths into async OCI `config.json`.
   - **Pure Compile-Time K8s YAML Bridge (`cluster/k8s_import.kd`, `k8d import k8s <file> [--apply] [--skip-secrets]`)**: zero-capability YAML translation (Deployment/Job/CronJob/Secret, redacted secrets, handles missing trailing newline); `--apply` fails closed on redacted secrets (unless `--skip-secrets`) and any apply/persistence error.
-  - **Battle-Test Fixes & 12 Formal Proofs (`tests/verify_ingress.kd`)**: fixed slot leak in `ReleaseJobActor`, serialized PKI startup race (reaping stale `.init.lock` before complete-file check), fed execution refund `422`, negotiated `pq_group` on `/healthz`, RFC 9110 `426 Upgrade Required` via Kuda `0.21.0`, and 12/12 non-tautological `kuda verify` proofs.
+  - **Battle-Test Fixes & 12 Formal Proofs (`tests/verify_ingress.kd`)**: fixed slot leak in `ReleaseJobActor`, serialized PKI startup race (reaping stale `.init.lock` before complete-file check), fed execution refund `422`, negotiated `pq_group` on `/healthz`, RFC 9110 `426 Upgrade Required` via Kuda `0.21.0` (also bringing RFC 7301 ALPN/mTLS and `std.plan9` symlink refusal `P9_ELOOP`), and 12/12 non-tautological `kuda verify` proofs.
 - **Zero-Trust Post-Quantum Federated Compute (`v0.20.0`)**:
   - Configurable cluster identity (`--cluster-id`, `--region`, `--tier`, `--cost-micros`), multi-CA trust bundle (`PkiTrustBundlePem()`), and confused-deputy-proof multi-CA RBAC (`PeerIssuerCommonName` verified against local `PkiCaCn()` so a peer-signed `CN=k8d-admin` is never granted local admin).
   - Mutual CA peering (`k8d fed peer|peers|remove|status|probe|dispatch|pull-artifact`), Hybrid PQ `X25519MLKEM768` probing, formally proved `FedPlacementGate` and `FedEscrowGate` (`tests/verify_ingress.kd` 7/7 PROVED), short-lived single-use delegated SPIFFE SVIDs (wiped and revoked in CRL immediately after dispatch), exact micro-USD escrow (`402 EUS5101`), zero-hop federated artifact pull, 9P `/fed/{peers,capacity,ctl}`, 22-tool MCP (`k8d_fed_peers`, `k8d_fed_dispatch`), and Prometheus federation counters.
@@ -53,7 +53,7 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 - **HMAC-SHA256 webhook ingress**: `POST /api/v1/webhooks/<name>` authenticates `X-Hub-Signature-256` / `X-Kudanetes-Signature-256` in constant time against `os.env(secret_env)` and enqueues async `Job`s (`GET /api/v1/webhooks` lists triggers).
 - **Event-driven async `Job` engine**: non-blocking `net.accept_timeout` control loop running autonomous `ReconcileOnce` ticks, `202 Accepted` async jobs (`POST /api/v1/jobs/submit?async=1`), per-step retries, timeouts, approval gates (`kudanetes approve`), cancellation (`kudanetes cancel`), and step logs (`kudanetes logs`).
 - **Pure-Kuda HTTP/1.1 client (`std.http.Do` / `std.http.DoToFile` / `std.http.ResponseHeader`)**: control-plane and worker RPCs use `std.http.Do` and `std.http.ResponseHeader` (`cluster/agent.kd`), and streaming `/v2/` blob pull-through uses `std.http.DoToFile` (`cluster/rootfs.kd`) with atomic temp-file promotion and zero raw socket boilerplate.
-- **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 20 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`, `k8d_put_artifact`, `k8d_get_artifact`, `k8d_drain_node`, `list_webhooks`, `list_registry_images`, `run_oneshot_job`, `get_cluster_events`, `exec_in_actor`, `list_secrets`, `list_cron_jobs`).
+- **Built-in MCP server (`POST /mcp`)**: authenticated JSON-RPC 2.0 endpoint exposing 30 tools (`k8d_status`, `k8d_claim_sandbox`, `k8d_fork_sandbox`, `k8d_exec_sandbox`, `k8d_suspend_sandbox`, `k8d_call_service`, `k8d_submit_job`, `k8d_job_logs`, `k8d_cancel_job`, `k8d_gateway_egress`, `k8d_put_artifact`, `k8d_get_artifact`, `k8d_drain_node`, `list_webhooks`, `list_registry_images`, `run_oneshot_job`, `get_cluster_events`, `exec_in_actor`, `list_secrets`, `list_cron_jobs`, `k8d_fed_peers`, `k8d_fed_dispatch`, `k8d_fn_deploy`, `k8d_fn_invoke`, `k8d_fn_traffic`, `k8d_vol_list`, `k8d_vol_snapshot`, `k8d_svc_mesh_list`, `k8d_gpu_list`, `k8d_import_k8s`).
 - **Node maintenance, heartbeats, liveness eviction & `Service` autoscaling**: periodic `kudlet` heartbeats (`POST /api/v1/nodes/heartbeat`), automatic eviction of stale non-local worker nodes (`NotReady` + `node.not_ready` event after `KUDANETES_NODE_TIMEOUT_MS`, default `30000 ms`, skipped by scheduler placement), zero-downtime `cordon`/`uncordon`/`drain` (`POST /api/v1/nodes/*`), `Service` `min_scale` pre-warming, and remote `--server` CLI mode with automatic `307` Raft follower redirects.
 - **Live 9P2000.L Cluster Filesystem (`cluster/p9_server.kd`, `std.plan9`)**: `k8d server --p9 <addr|unix:path>` (auto-enabled on `unix:<dir>/.k8d/k8d.9p.sock` by `k8d up`) handles `Tstatfs` for Linux `mount -t 9p` compatibility and exposes live DeltaDB state over 9P2000.L (`/ctl`, `/status`, `/events`, `/nodes/<id>/{status,ctl}`, `/actors/<id>/{status,ctl,workspace/...}` read-only live workspace browsing, `/jobs/{clone,<id>/{ctl,status,stdout}}`, `/artifacts/<run_id>/<name>`, metadata-only `/secrets`, `/registry`, `/net/egress/{clone,<id>/{ctl,body,resp}}` allowlist/budget-enforced egress, and `/factotum/{keys,sign,verify,seal,open}`). Drive it directly via `k8d 9p <ls|cat|write|submit>` or run jobs over a locally exported directory via **`k8d cpu --mount <dir> [--rw] -- <cmd...>`** (`std.plan9.ExportDirHandleFrame`, zero Docker, zero `rsync`).
 - **Native `std.factotum` Adoption & Airgapped Factotum Socket (`cluster/secrets.kd`, `cluster/factotum_sock.kd`)**: `SyncFactotumVault`, `FactotumSignHMAC`, `FactotumVerifyHMAC`, `FactotumSealAEAD`, and `FactotumOpenAEAD` are backed directly by `std.factotum` (always wiping vaults immediately after use). `k8d up` / `k8d server` runs a dedicated `<dir>/.k8d/factotum.sock` served by `std.factotum.HandleFrame`, automatically wired into `SealInfo.Factotum` binaries via `KUDANETES_FACTOTUM_SOCK` even on airgapped gateways (`airgap == true`, zero `/net`, zero `/env`). Authenticated admin routes cover `POST /api/v1/factotum/{sign,verify,seal,open}` (hex-encoded nonces/ciphertexts, zero raw secret exposure). Optional per-step `"namespace": { "binds": [...], "out": "/out", "factotum": [...] }` bindings materialize upstream step outputs read-only into `<ws>/in/<dep_id>` and scrub declared `factotum` secret values from stdout/logs.
@@ -63,7 +63,7 @@ The name points to the control-loop model—worker pools, node agents (`kudlet`)
 - **Pure-Kuda rootfs cache & OCI v2 puller**: `dir:`, `/`, `tar:` (`.tar` and `.tar.gz` via `std.tar` + `std.flate`), `cell:`, and `oci://`/`http://`/`https://` (`std.https`, `kudanetes images pull|list`, `/kudlet/v1/image/put`).
 - **Drop-in `manifests/` auto-sync**: multi-document YAML/`.k8d`/JSON loader with SHA-256 digest tracking applied automatically on boot and `reconcile`.
 - **Scale-to-zero `Service` mesh & wake-on-request**: transparent checkpoint restore on invoke and live cross-node actor migration.
-- **Shimu SSR + partial-navigation UI**: `/ui`, `/ui/actors`, `/ui/jobs`, `/ui/registry`, `/ui/gateways`, `/ui/mcp`, and `/ui/events` (`X-Shimu-Nav: 1`). The `/ui` overview surfaces **Secrets (metadata only)** and **Cron Schedules** counts alongside cluster status, nodes, pools, and registry images; `/ui/mcp` lists the 20-tool catalog; `/ui/events` displays the live typed cluster event ring (`id`, `kind`, `subject`, `detail`, `ts_ms`) with hints for `k8d events --follow` and `/api/v1/events?stream=1`.
+- **Shimu SSR + partial-navigation UI**: `/ui`, `/ui/actors`, `/ui/jobs`, `/ui/registry`, `/ui/gateways`, `/ui/mcp`, and `/ui/events` (`X-Shimu-Nav: 1`). The `/ui` overview surfaces **Secrets (metadata only)** and **Cron Schedules** counts alongside cluster status, nodes, pools, and registry images; `/ui/mcp` lists the 30-tool catalog; `/ui/events` displays the live typed cluster event ring (`id`, `kind`, `subject`, `detail`, `ts_ms`) with hints for `k8d events --follow` and `/api/v1/events?stream=1`.
 
 ## Quickstart
 
@@ -135,7 +135,7 @@ kubectl apply -k deploy/kubernetes
 
 ```toml
 [dependencies]
-kudanetes = "github.com/odvcencio/kudanetes@v0.4.0"
+kudanetes = "github.com/odvcencio/kudanetes@v0.21.0"
 ```
 
 ```kuda
@@ -147,11 +147,15 @@ Workflow compilers such as [Eusocia](https://github.com/odvcencio/eusocia) targe
 ## Verify
 
 ```sh
+kuda lock --verify
+kuda verify tests/verify_ingress.kd
 kuda run build.kd -- build
 kuda run build.kd -- test
 kuda run build.kd -- e2e
 kuda run build.kd -- release
 ```
+
+`build.kd` selects the compiler via `KUDA` (e.g., `KUDA=/path/to/kuda /path/to/kuda run build.kd -- build`), falling back to `$HOME/.local/bin/kuda`, `/usr/local/bin/kuda`, `/usr/bin/kuda`, or `kuda` on `PATH`.
 
 ## License
 

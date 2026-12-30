@@ -39,7 +39,7 @@ func b_copy(mut dst: []mut u8, src: []u8) -> usize {
     return n
 }
 
-func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /io/stdout:wo, /io/stderr:wo {
+func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var method = "GET"
     var url = ""
     var cost_micros = 0i64
