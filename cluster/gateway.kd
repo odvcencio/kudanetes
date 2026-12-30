@@ -5,6 +5,7 @@ import (
     deltadb.storage
     std.env
     std.fs as stdfs
+    std.hex
     std.http
     std.json
     std.text
@@ -21,6 +22,10 @@ var g_srv_last_reconcile_ms: i64 = 0
 var g_srv_p9_addr: [160]u8
 var g_srv_p9_addr_len: usize = 0
 var g_factotum_payload: [65536]u8
+var g_factotum_nonce: [64]u8
+var g_factotum_aad: [1024]u8
+var g_factotum_bin: [65536]u8
+var g_factotum_hex: [131072]u8
 var g_sse_hdr: [128]u8
 
 // SetServerP9Addr configures the optional 9P2000.L listener address (TCP
@@ -375,6 +380,31 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     }
     let _ = EmitClusterEvent(now_ms, b"job.submitted", run_id_b[0..rp], pipe)
 
+    // Optional Plan 9 remote workspace mount (pull before steps run).
+    var p9_ws_b: [512]u8
+    var p9_ws = ""
+    if job.HasP9Mount && job.P9MountAddrLen > 0 {
+        p9_ws = EnsureActorWorkspace(cluster_dir, actor_id_b[0..actor_id_n], p9_ws_b[0..512])
+        let maddr = str.from_bytes(job.P9MountAddr[0..job.P9MountAddrLen])
+        if !PullP9Mount(maddr, p9_ws, 5000u32) {
+            let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
+            let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"p9_mount pull failed")
+            let _ = Save(cluster_dir)
+            var ew = json.JsonInit(out_json.len)
+            json.ObjBegin(&mut ew, out_json)
+            json.Key(&mut ew, out_json, b"run_id")
+            json.StrVal(&mut ew, out_json, run_id_b[0..rp])
+            json.Key(&mut ew, out_json, b"status")
+            json.StrVal(&mut ew, out_json, b"domain_failed")
+            json.Key(&mut ew, out_json, b"error")
+            json.StrVal(&mut ew, out_json, b"p9_mount pull failed")
+            json.ObjEnd(&mut ew, out_json)
+            if ew.pos < out_json.len { out_json[ew.pos] = 0u8 }
+            else if out_json.len > 0 { out_json[out_json.len - 1] = 0u8 }
+            return 1
+        }
+    }
+
     var done: [64]bool
     for i in 0usize..64 {
         done[i] = false
@@ -507,6 +537,14 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         progress = true
     }
 
+    // Optional Plan 9 read-write workspace push-back after successful completion.
+    if !failed && job.HasP9Mount && job.P9MountRW && job.P9MountAddrLen > 0 {
+        let maddr = str.from_bytes(job.P9MountAddr[0..job.P9MountAddrLen])
+        if !PushP9Mount(maddr, p9_ws, 5000u32) {
+            failed = true
+        }
+    }
+
     var final_status = b"ok"
     if failed { final_status = b"domain_failed" }
     let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, final_status, total_cost)
@@ -607,6 +645,9 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/secrets" ||
         str.starts_with(ps, "/api/v1/secrets/") ||
         ps == "/api/v1/factotum/sign" ||
+        ps == "/api/v1/factotum/verify" ||
+        ps == "/api/v1/factotum/seal" ||
+        ps == "/api/v1/factotum/open" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -848,6 +889,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             eprintln("kudanetes server: warning - failed to bind 9P2000.L on {}", p9_addr)
         }
     }
+    var fact_sock_b: [512]u8
+    var eff_fact_sock = ConfiguredFactotumSock()
+    if eff_fact_sock.len == 0 && p9_enabled {
+        eff_fact_sock = DeriveFactotumSockFromClusterDir(cluster_dir, fact_sock_b[0..512])
+    }
+    let fact_enabled = eff_fact_sock.len > 0 && FactotumServerStart(eff_fact_sock)
+    if fact_enabled {
+        println("kudanetes factotum: unix:{}", eff_fact_sock)
+    }
     println("kudanetes control plane: http://{}", listen_addr)
     while true {
         let tick_ms = (clock.wall_ns() / 1000000u64) as i64
@@ -855,9 +905,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if p9_enabled {
             let _ = P9ServerStep(cluster_dir, &mut t, tick_ms)
         }
+        if fact_enabled {
+            let _ = FactotumServerStep(&t)
+        }
 
         var accept_ms = 50u32
-        if p9_enabled { accept_ms = 10u32 }
+        if p9_enabled || fact_enabled { accept_ms = 10u32 }
         let conn = net.accept_timeout(listener.fd, accept_ms) ?? -1i32
         if conn < 0 { continue }
         let req_opt = srv_read_http_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
@@ -870,7 +923,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.14.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.15.0\"}")
             net.close(conn)
             continue
         }
@@ -1045,6 +1098,133 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..512], b"hmac_sha256")
             json.StrVal(&mut w, g_http_resp[0..512], sig_hex[0..64])
             json.ObjEnd(&mut w, g_http_resp[0..512])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/factotum/verify" && req.method == http.Method.Post {
+            var fname_b: [128]u8
+            let fname_n = json_unescape_copy(j_str(req.body, b"secret"), fname_b[0..128])
+            var fns_b: [128]u8
+            var fns_n = json_unescape_copy(j_str(req.body, b"namespace"), fns_b[0..128])
+            if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
+            let pf = json.Field(req.body, b"payload")
+            let sig_in = j_str(req.body, b"hmac_sha256")
+            if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || pf.err != 0 || sig_in.len != 64 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum verify request (secret, payload, and 64-char hmac_sha256 required)\"}")
+                net.close(conn)
+                continue
+            }
+            if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                net.close(conn)
+                continue
+            }
+            let pay_raw = strip_quotes(req.body[pf.val.start..pf.val.end])
+            let pay_n = json_unescape_copy(pay_raw, g_factotum_payload[0..g_factotum_payload.len])
+            let valid = FactotumVerifyHMAC(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_payload[0..pay_n], sig_in)
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_http_resp[0..256])
+            json.Key(&mut w, g_http_resp[0..256], b"secret")
+            json.StrVal(&mut w, g_http_resp[0..256], fname_b[0..fname_n])
+            json.Key(&mut w, g_http_resp[0..256], b"valid")
+            json.BoolVal(&mut w, g_http_resp[0..256], valid)
+            json.ObjEnd(&mut w, g_http_resp[0..256])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/factotum/seal" && req.method == http.Method.Post {
+            var fname_b: [128]u8
+            let fname_n = json_unescape_copy(j_str(req.body, b"secret"), fname_b[0..128])
+            var fns_b: [128]u8
+            var fns_n = json_unescape_copy(j_str(req.body, b"namespace"), fns_b[0..128])
+            if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
+            let nhex = j_str(req.body, b"nonce_hex")
+            let pf = json.Field(req.body, b"plaintext")
+            if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || nhex.len == 0 || pf.err != 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum seal request (secret, nonce_hex, and plaintext required)\"}")
+                net.close(conn)
+                continue
+            }
+            if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                net.close(conn)
+                continue
+            }
+            let nr = hex.Decode(nhex, g_factotum_nonce[0..64])
+            if nr.err != 0 || nr.val == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid nonce_hex\"}")
+                net.close(conn)
+                continue
+            }
+            let aad_raw = j_str(req.body, b"aad")
+            let aad_n = json_unescape_copy(aad_raw, g_factotum_aad[0..1024])
+            let pt_raw = strip_quotes(req.body[pf.val.start..pf.val.end])
+            let pt_n = json_unescape_copy(pt_raw, g_factotum_payload[0..g_factotum_payload.len])
+            let sn = FactotumSealAEAD(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_nonce[0..nr.val], g_factotum_aad[0..aad_n], g_factotum_payload[0..pt_n], g_factotum_bin[0..g_factotum_bin.len])
+            if sn == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"aead seal failed\"}")
+                net.close(conn)
+                continue
+            }
+            let hn = hex.Encode(g_factotum_bin[0..sn], g_factotum_hex[0..g_factotum_hex.len]) ?? 0usize
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"secret")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], fname_b[0..fname_n])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"nonce_hex")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], nhex)
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"sealed_hex")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_factotum_hex[0..hn])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/factotum/open" && req.method == http.Method.Post {
+            var fname_b: [128]u8
+            let fname_n = json_unescape_copy(j_str(req.body, b"secret"), fname_b[0..128])
+            var fns_b: [128]u8
+            var fns_n = json_unescape_copy(j_str(req.body, b"namespace"), fns_b[0..128])
+            if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
+            let nhex = j_str(req.body, b"nonce_hex")
+            let shex = j_str(req.body, b"sealed_hex")
+            if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || nhex.len == 0 || shex.len == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum open request (secret, nonce_hex, and sealed_hex required)\"}")
+                net.close(conn)
+                continue
+            }
+            if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                net.close(conn)
+                continue
+            }
+            let nr = hex.Decode(nhex, g_factotum_nonce[0..64])
+            let sr = hex.Decode(shex, g_factotum_bin[0..g_factotum_bin.len])
+            if nr.err != 0 || nr.val == 0 || sr.err != 0 || sr.val == 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid hex input\"}")
+                net.close(conn)
+                continue
+            }
+            let aad_raw = j_str(req.body, b"aad")
+            let aad_n = json_unescape_copy(aad_raw, g_factotum_aad[0..1024])
+            let pn = FactotumOpenAEAD(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_nonce[0..nr.val], g_factotum_aad[0..aad_n], g_factotum_bin[0..sr.val], g_factotum_payload[0..g_factotum_payload.len])
+            if pn < 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"aead open failed\"}")
+                net.close(conn)
+                continue
+            }
+            var w = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"secret")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], fname_b[0..fname_n])
+            json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"plaintext")
+            json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_factotum_payload[0..pn as usize])
+            json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
             net.close(conn)
             continue
@@ -1309,7 +1489,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/api/v1/status" {
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
             let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
-        } else if ps == "/api/v1/jobs/logs" && req.method == http.Method.Get {
+        } else if (ps == "/api/v1/jobs/logs" || ps == "/api/v1/jobs/status") && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let sid = query_param(req.target, b"step")
             let n = WriteJobLogsJSON(&t, rid, sid, g_http_resp[0..g_http_resp.len])

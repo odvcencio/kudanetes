@@ -1,0 +1,277 @@
+// Pure-Kuda Plan 9 remote workspace mount helpers (PullP9Mount / PushP9Mount)
+// used by `k8d cpu --mount <dir> [--rw]` jobs with zero Docker/rsync/shell.
+pkg cluster
+
+import (
+    std.plan9 as p9
+)
+
+var g_p9m_dir_bufs: [6][16384]u8
+var g_p9m_file_buf: [524288]u8
+var g_p9m_list_bufs: [6][65536]u8
+var g_p9m_req: [32768]u8
+var g_p9m_resp: [32768]u8
+
+func p9m_join_rel(prefix: []u8, nm: []u8, mut dst: []mut u8) -> usize {
+    var p = 0usize
+    if prefix.len > 0 {
+        p = c_copy(dst, prefix)
+        if p < dst.len { dst[p] = 47u8; p = p + 1 }
+    }
+    p = p + c_copy(dst[p..dst.len], nm)
+    return p
+}
+
+func p9m_walk_abs(c: &mut p9.Client, rel_path: []u8, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro {
+    var cur = c.root_fid
+    var owned = false
+    var batch: [16]str
+    var batch_len: usize = 0
+    var i: usize = 0
+    while i <= rel_path.len {
+        let start = i
+        while i < rel_path.len && rel_path[i] != 47u8 { i = i + 1 }
+        if i > start {
+            let seg = rel_path[start..i]
+            if !c_eq(seg, b".") {
+                if c_eq(seg, b"..") {
+                    if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+                    fail p9.P9_EINVAL as i32
+                }
+                batch[batch_len] = str.from_bytes(seg)
+                batch_len = batch_len + 1
+                if batch_len == 16 {
+                    let nf = p9.ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+                    if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+                    cur = nf?
+                    owned = true
+                    batch_len = 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    if batch_len > 0 || !owned {
+        let nf = p9.ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+        if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+        cur = nf?
+    }
+    return cur
+}
+
+func p9m_pull_dir(
+    c: &mut p9.Client,
+    local_root: str,
+    rel_prefix: []u8,
+    depth: usize,
+    timeout_ms: u32,
+) -> bool uses /fs:rw, /net:rw, /clock:ro {
+    if depth >= 6 { return true }
+    let fid_r = p9m_walk_abs(c, rel_prefix, timeout_ms)
+    if fid_r.err != 0 { return false }
+    let fid = fid_r.val
+    defer { let _ = p9.ClientClunk(c, fid, timeout_ms) }
+    let opr = p9.ClientOpen(c, fid, p9.P9_DOTL_RDONLY, timeout_ms)
+    if opr.err != 0 { return false }
+
+    var d_off: u64 = 0u64
+    var ok = true
+    while ok {
+        let rn = p9.ClientReaddir(c, fid, d_off, g_p9m_dir_bufs[depth][0..16384], timeout_ms)
+        if rn.err != 0 { return false }
+        if rn.val == 0 { break }
+        var pos: usize = 0
+        while pos < rn.val {
+            let er = p9.ReadDirent(g_p9m_dir_bufs[depth][0..rn.val], pos, &mut pos)
+            if er.err != 0 { break }
+            let ent = er.val
+            let nm = p9.DirentName(g_p9m_dir_bufs[depth][0..rn.val], &ent)
+            d_off = ent.offset
+            if nm.len == 0 || c_eq(nm, b".") || c_eq(nm, b"..") { continue }
+            if has_byte(nm, 47u8) || has_byte(nm, 0u8) { continue }
+            var child_rel: [256]u8
+            let cr_n = p9m_join_rel(rel_prefix, nm, child_rel[0..256])
+            let cr_s = child_rel[0..cr_n]
+            if !is_safe_rel_path(cr_s) { continue }
+            var local_p_b: [512]u8
+            let local_p = c_join(local_root, str.from_bytes(cr_s), local_p_b[0..512])
+            if ent.dtype == p9.P9_DT_DIR {
+                let _ = fs.mkdir_all(local_p)
+                if !p9m_pull_dir(c, local_root, cr_s, depth + 1, timeout_ms) {
+                    ok = false
+                    break
+                }
+            } else if ent.dtype == p9.P9_DT_REG || ent.dtype == 0u8 {
+                var rpath_b: [260]u8
+                rpath_b[0] = 47u8
+                let rp_n = 1usize + c_copy(rpath_b[1..260], cr_s)
+                let rf = p9.ClientReadFile(c, str.from_bytes(rpath_b[0..rp_n]), g_p9m_file_buf[0..g_p9m_file_buf.len], timeout_ms)
+                if rf.err != 0 {
+                    ok = false
+                    break
+                }
+                let wrote = fs.write_file(local_p, g_p9m_file_buf[0..rf.val]) ?? 0usize
+                if wrote != rf.val {
+                    ok = false
+                    break
+                }
+            }
+        }
+    }
+    return ok
+}
+
+// PullP9Mount pulls a remote 9P2000.L exported directory tree into local_ws.
+func PullP9Mount(addr: str, local_ws: str, timeout_ms: u32) -> bool uses /fs:rw, /net:rw, /clock:ro {
+    if addr.len == 0 || local_ws.len == 0 { return false }
+    let _ = fs.mkdir_all(local_ws)
+    let cr = p9.ClientDial(addr, timeout_ms)
+    if cr.err != 0 { return false }
+    var cli = cr.val
+    defer p9.ClientClose(&mut cli)
+    let hr = p9.ClientHandshake(&mut cli, 32768u32, b"k8d-cpu", b"", timeout_ms)
+    if hr.err != 0 { return false }
+    return p9m_pull_dir(&mut cli, local_ws, b"", 0usize, timeout_ms)
+}
+
+func p9m_rpc(c: &mut p9.Client, req: []u8, mut resp: []mut u8, timeout_ms: u32) -> !usize uses /net:rw, /clock:ro {
+    p9.WriteFrame(c.fd, req, timeout_ms)?
+    let n = p9.ReadFrame(c.fd, resp, timeout_ms)?
+    let hdr = p9.ParseHeader(resp[0..n])?
+    if hdr.msg_type == p9.P9_RLERROR {
+        let ecode = p9.DecodeRlerror(resp[0..n])?
+        fail ecode as i32
+    }
+    return n
+}
+
+func p9m_next_fid(c: &mut p9.Client) -> u32 {
+    let f = c.next_fid
+    c.next_fid = c.next_fid + 1u32
+    return f
+}
+
+func p9m_next_tag(c: &mut p9.Client) -> u16 {
+    let tg = c.next_tag
+    c.next_tag = c.next_tag + 1u16
+    if c.next_tag == p9.P9_NOTAG { c.next_tag = 1u16 }
+    return tg
+}
+
+func p9m_mkdir_remote(c: &mut p9.Client, parent_fid: u32, name: []u8, timeout_ms: u32) -> bool uses /net:rw, /clock:ro {
+    let tg = p9m_next_tag(c)
+    let rl = p9.EncodeTmkdir(g_p9m_req[0..g_p9m_req.len], tg, parent_fid, name, 0o755u32, 0u32)
+    if rl.err != 0 { return false }
+    let rr = p9m_rpc(c, g_p9m_req[0..rl.val], g_p9m_resp[0..g_p9m_resp.len], timeout_ms)
+    if rr.err != 0 {
+        if (rr.err as u32) == p9.P9_EEXIST { return true }
+        return false
+    }
+    let hr = p9.ParseHeader(g_p9m_resp[0..rr.val])
+    return hr.err == 0 && hr.val.msg_type == p9.P9_RMKDIR
+}
+
+func p9m_write_remote_file(c: &mut p9.Client, parent_fid: u32, name: []u8, data: []u8, timeout_ms: u32) -> bool uses /net:rw, /clock:ro {
+    // Walk parent_fid to a cloned fid first because Tlcreate consumes/binds the fid to the new file.
+    var empty_w: [1]str
+    let cf_r = p9.ClientWalk(c, parent_fid, empty_w[0..0], timeout_ms)
+    if cf_r.err != 0 { return false }
+    let fid = cf_r.val
+    defer { let _ = p9.ClientClunk(c, fid, timeout_ms) }
+
+    let flags = p9.P9_DOTL_WRONLY | 0x40u32 | 0x200u32 // O_CREAT | O_TRUNC
+    let tg = p9m_next_tag(c)
+    let rl = p9.EncodeTlcreate(g_p9m_req[0..g_p9m_req.len], tg, fid, name, flags, 0o644u32, 0u32)
+    if rl.err != 0 { return false }
+    let rr = p9m_rpc(c, g_p9m_req[0..rl.val], g_p9m_resp[0..g_p9m_resp.len], timeout_ms)
+    if rr.err != 0 { return false }
+    let hr = p9.ParseHeader(g_p9m_resp[0..rr.val])
+    if hr.err != 0 || hr.val.msg_type != p9.P9_RLCREATE { return false }
+
+    var chunk_max = 16384usize
+    if c.msize > 64u32 && ((c.msize - 64u32) as usize) < chunk_max {
+        chunk_max = (c.msize - 64u32) as usize
+    }
+    var off: usize = 0
+    while off < data.len {
+        var take = data.len - off
+        if take > chunk_max { take = chunk_max }
+        let wtg = p9m_next_tag(c)
+        let wrl = p9.EncodeTwrite(g_p9m_req[0..g_p9m_req.len], wtg, fid, off as u64, data[off..off + take])
+        if wrl.err != 0 { return false }
+        let wrr = p9m_rpc(c, g_p9m_req[0..wrl.val], g_p9m_resp[0..g_p9m_resp.len], timeout_ms)
+        if wrr.err != 0 { return false }
+        let whr = p9.ParseHeader(g_p9m_resp[0..wrr.val])
+        if whr.err != 0 || whr.val.msg_type != p9.P9_RWRITE { return false }
+        let dwr = p9.DecodeRwrite(g_p9m_resp[0..wrr.val])
+        if dwr.err != 0 || dwr.val == 0u32 { return false }
+        off = off + (dwr.val as usize)
+    }
+    return true
+}
+
+func p9m_is_skip_entry(nm: []u8) -> bool {
+    return is_internal_marker(nm) || c_eq(nm, b".k8d_steps") || c_eq(nm, b".cell.out") || c_eq(nm, b".k8d")
+}
+
+func p9m_push_dir(
+    c: &mut p9.Client,
+    local_root: str,
+    rel_prefix: []u8,
+    depth: usize,
+    timeout_ms: u32,
+) -> bool uses /fs:ro, /net:rw, /clock:ro {
+    if depth >= 6 { return true }
+    var cur_dir_b: [512]u8
+    var cur_dir = local_root
+    if rel_prefix.len > 0 {
+        cur_dir = c_join(local_root, str.from_bytes(rel_prefix), cur_dir_b[0..512])
+    }
+    let pfid_r = p9m_walk_abs(c, rel_prefix, timeout_ms)
+    if pfid_r.err != 0 { return false }
+    let pfid = pfid_r.val
+    defer { let _ = p9.ClientClunk(c, pfid, timeout_ms) }
+
+    let raw_n = fs.list(cur_dir, g_p9m_list_bufs[depth][0..65536]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = get_u16le(g_p9m_list_bufs[depth][0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { break }
+        let dtype = g_p9m_list_bufs[depth][off + 18]
+        var end = off + 19
+        while end < off + reclen && g_p9m_list_bufs[depth][end] != 0u8 { end = end + 1 }
+        let nm = g_p9m_list_bufs[depth][off + 19..end]
+        off = off + reclen
+        if nm.len == 0 || p9m_is_skip_entry(nm) { continue }
+        if has_byte(nm, 47u8) || has_byte(nm, 0u8) { continue }
+        var child_rel: [256]u8
+        let cr_n = p9m_join_rel(rel_prefix, nm, child_rel[0..256])
+        let cr_s = child_rel[0..cr_n]
+        if dtype == 4u8 {
+            if !p9m_mkdir_remote(c, pfid, nm, timeout_ms) { return false }
+            if !p9m_push_dir(c, local_root, cr_s, depth + 1, timeout_ms) { return false }
+        } else if dtype == 8u8 || dtype == 0u8 {
+            var local_p_b: [512]u8
+            let local_p = c_join(local_root, str.from_bytes(cr_s), local_p_b[0..512])
+            let fn_len = read_file_bytes(local_p, g_p9m_file_buf[0..g_p9m_file_buf.len])
+            if fn_len < 0 { return false }
+            if !p9m_write_remote_file(c, pfid, nm, g_p9m_file_buf[0..fn_len as usize], timeout_ms) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// PushP9Mount pushes created/modified regular files from local_ws back to a
+// writable remote 9P2000.L ExportDir server via Tmkdir/Tlcreate/Twrite/Tclunk.
+func PushP9Mount(addr: str, local_ws: str, timeout_ms: u32) -> bool uses /fs:ro, /net:rw, /clock:ro {
+    if addr.len == 0 || local_ws.len == 0 { return false }
+    let cr = p9.ClientDial(addr, timeout_ms)
+    if cr.err != 0 { return false }
+    var cli = cr.val
+    defer p9.ClientClose(&mut cli)
+    let hr = p9.ClientHandshake(&mut cli, 32768u32, b"k8d-cpu", b"", timeout_ms)
+    if hr.err != 0 { return false }
+    return p9m_push_dir(&mut cli, local_ws, b"", 0usize, timeout_ms)
+}

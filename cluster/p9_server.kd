@@ -6,6 +6,7 @@ pkg cluster
 import (
     deltadb.storage
     std.crypto
+    std.hex
     std.json
     std.plan9 as p9
 )
@@ -37,9 +38,26 @@ const (
     P9N_FACTOTUM_DIR: u8 = 24
     P9N_FACTOTUM_SIGN_DIR: u8 = 25
     P9N_FACTOTUM_SIGN_FILE: u8 = 26
+    P9N_FACTOTUM_KEYS: u8 = 27
+    P9N_FACTOTUM_VERIFY_DIR: u8 = 28
+    P9N_FACTOTUM_VERIFY_FILE: u8 = 29
+    P9N_FACTOTUM_SEAL_DIR: u8 = 30
+    P9N_FACTOTUM_SEAL_FILE: u8 = 31
+    P9N_FACTOTUM_OPEN_DIR: u8 = 32
+    P9N_FACTOTUM_OPEN_FILE: u8 = 33
+    P9N_NET_DIR: u8 = 34
+    P9N_NET_EGRESS_DIR: u8 = 35
+    P9N_NET_EGRESS_CLONE: u8 = 36
+    P9N_NET_EGRESS_SLOT_DIR: u8 = 37
+    P9N_NET_EGRESS_CTL: u8 = 38
+    P9N_NET_EGRESS_BODY: u8 = 39
+    P9N_NET_EGRESS_RESP: u8 = 40
+    P9N_ACTOR_WS_DIR: u8 = 41
+    P9N_ACTOR_WS_FILE: u8 = 42
 
     P9_JOB_SLOTS: usize = 16
     P9_FACTOTUM_SLOTS: usize = 32
+    P9_EGRESS_SLOTS: usize = 8
     P9_MAX_CONNS: usize = 8
     P9_RX_BUF_CAP: usize = 32768
     P9_TX_BUF_CAP: usize = 32768
@@ -62,6 +80,21 @@ struct P9FactotumSlot {
     NameLen: usize,
     Sig: [65]u8,
     SigLen: usize,
+    Verify: [8]u8,
+    VerifyLen: usize,
+    Sealed: [16384]u8,
+    SealedLen: usize,
+    Opened: [8192]u8,
+    OpenedLen: usize,
+}
+
+struct P9EgressSlot {
+    Used: bool,
+    Body: [16384]u8,
+    BodyLen: usize,
+    Resp: [65536]u8,
+    RespLen: usize,
+    LastStatus: i32,
 }
 
 struct P9Conn {
@@ -76,6 +109,16 @@ var g_p9_jobs: [16]P9JobSlot
 var g_p9_job_next: usize = 0
 var g_p9_factotum: [32]P9FactotumSlot
 var g_p9_factotum_next: usize = 0
+var g_p9_egress: [8]P9EgressSlot
+var g_p9_egress_next: usize = 0
+var g_p9_ws_list: [65536]u8
+var g_p9_ws_p1: [512]u8
+var g_p9_ws_p2: [512]u8
+var g_p9_eg_raw: [65536]u8
+var g_p9_fac_nonce: [64]u8
+var g_p9_fac_aad: [1024]u8
+var g_p9_fac_tmp: [8192]u8
+var g_p9_fac_hex: [16384]u8
 
 var g_p9_listen_fd: i32 = -1i32
 var g_p9_addr: [160]u8
@@ -122,8 +165,18 @@ func P9ResetState() {
         g_p9_factotum[i].Used = false
         g_p9_factotum[i].NameLen = 0
         g_p9_factotum[i].SigLen = 0
+        g_p9_factotum[i].VerifyLen = 0
+        g_p9_factotum[i].SealedLen = 0
+        g_p9_factotum[i].OpenedLen = 0
     }
     g_p9_factotum_next = 0
+    for i in 0usize..P9_EGRESS_SLOTS {
+        g_p9_egress[i].Used = false
+        g_p9_egress[i].BodyLen = 0
+        g_p9_egress[i].RespLen = 0
+        g_p9_egress[i].LastStatus = 0
+    }
+    g_p9_egress_next = 0
 }
 
 func p9_is_dir_kind(kind: u8) -> bool {
@@ -132,12 +185,19 @@ func p9_is_dir_kind(kind: u8) -> bool {
         kind == P9N_NODE_DIR ||
         kind == P9N_ACTORS_DIR ||
         kind == P9N_ACTOR_DIR ||
+        kind == P9N_ACTOR_WS_DIR ||
         kind == P9N_JOBS_DIR ||
         kind == P9N_JOB_DIR ||
         kind == P9N_ARTIFACTS_DIR ||
         kind == P9N_ARTIFACT_RUN_DIR ||
         kind == P9N_FACTOTUM_DIR ||
-        kind == P9N_FACTOTUM_SIGN_DIR
+        kind == P9N_FACTOTUM_SIGN_DIR ||
+        kind == P9N_FACTOTUM_VERIFY_DIR ||
+        kind == P9N_FACTOTUM_SEAL_DIR ||
+        kind == P9N_FACTOTUM_OPEN_DIR ||
+        kind == P9N_NET_DIR ||
+        kind == P9N_NET_EGRESS_DIR ||
+        kind == P9N_NET_EGRESS_SLOT_DIR
 }
 
 func p9_is_writable_kind(kind: u8) -> bool {
@@ -145,7 +205,12 @@ func p9_is_writable_kind(kind: u8) -> bool {
         kind == P9N_NODE_CTL ||
         kind == P9N_ACTOR_CTL ||
         kind == P9N_JOB_CTL ||
-        kind == P9N_FACTOTUM_SIGN_FILE
+        kind == P9N_FACTOTUM_SIGN_FILE ||
+        kind == P9N_FACTOTUM_VERIFY_FILE ||
+        kind == P9N_FACTOTUM_SEAL_FILE ||
+        kind == P9N_FACTOTUM_OPEN_FILE ||
+        kind == P9N_NET_EGRESS_CTL ||
+        kind == P9N_NET_EGRESS_BODY
 }
 
 func p9_make_qid(kind: u8, path: []u8) -> p9.P9Qid {
@@ -256,6 +321,50 @@ func p9_has_artifact_run(t: &Tables, run_id: []u8) -> bool {
     return cnt > 0u32
 }
 
+func p9_parse_egress_slot_id(seg: []u8) -> i32 {
+    if seg.len == 0 || seg.len > 2 { return -1 }
+    var v = 0i32
+    for i in 0usize..seg.len {
+        let b = seg[i]
+        if b < 48u8 || b > 57u8 { return -1 }
+        v = v * 10 + ((b - 48u8) as i32)
+    }
+    if v < 0 || (v as usize) >= P9_EGRESS_SLOTS { return -1 }
+    return v
+}
+
+func p9_alloc_egress_slot() -> usize {
+    let idx = g_p9_egress_next % P9_EGRESS_SLOTS
+    g_p9_egress_next = (g_p9_egress_next + 1usize) % P9_EGRESS_SLOTS
+    g_p9_egress[idx].Used = true
+    g_p9_egress[idx].BodyLen = 0
+    g_p9_egress[idx].RespLen = 0
+    g_p9_egress[idx].LastStatus = 0
+    return idx
+}
+
+func p9_actor_ws_host_path(cluster_dir: str, actor_id: []u8, nseg: i32, mut dst: []mut u8) -> str {
+    let ws = actor_workspace_path(cluster_dir, actor_id, g_p9_ws_p1[0..512])
+    var p = c_copy(dst, ws.as_bytes())
+    var idx = 3i32
+    while idx < nseg {
+        let seg = g_p9_segs[idx as usize][0..g_p9_seg_lens[idx as usize]]
+        if seg.len == 0 || c_eq(seg, b".") || c_eq(seg, b"..") || has_byte(seg, 47u8) || has_byte(seg, 0u8) {
+            return ""
+        }
+        if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+        p = p + c_copy(dst[p..dst.len], seg)
+        idx = idx + 1
+    }
+    return str.from_bytes(dst[0..p])
+}
+
+func p9_path_is_dir(host_path: str) -> bool uses /fs:ro {
+    var probe: [64]u8
+    let lr = fs.list(host_path, probe[0..64])
+    return lr.err == 0 || lr.err == 28 || lr.err == 22
+}
+
 func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
     if c_eq(s0, b"ctl") { return P9N_CTL }
     if c_eq(s0, b"status") { return P9N_STATUS }
@@ -267,6 +376,7 @@ func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
     if c_eq(s0, b"secrets") { return P9N_SECRETS }
     if c_eq(s0, b"registry") { return P9N_REGISTRY }
     if c_eq(s0, b"factotum") { return P9N_FACTOTUM_DIR }
+    if c_eq(s0, b"net") { return P9N_NET_DIR }
     return 0u8
 }
 
@@ -290,8 +400,16 @@ func p9_resolve_two(t: &Tables, s0: []u8, s1: []u8) -> u8 {
     if c_eq(s0, b"artifacts") && p9_has_artifact_run(t, s1) {
         return P9N_ARTIFACT_RUN_DIR
     }
-    if c_eq(s0, b"factotum") && c_eq(s1, b"sign") {
-        return P9N_FACTOTUM_SIGN_DIR
+    if c_eq(s0, b"factotum") {
+        if c_eq(s1, b"keys") { return P9N_FACTOTUM_KEYS }
+        if c_eq(s1, b"sign") { return P9N_FACTOTUM_SIGN_DIR }
+        if c_eq(s1, b"verify") { return P9N_FACTOTUM_VERIFY_DIR }
+        if c_eq(s1, b"seal") { return P9N_FACTOTUM_SEAL_DIR }
+        if c_eq(s1, b"open") { return P9N_FACTOTUM_OPEN_DIR }
+        return 0u8
+    }
+    if c_eq(s0, b"net") && c_eq(s1, b"egress") {
+        return P9N_NET_EGRESS_DIR
     }
     return 0u8
 }
@@ -305,6 +423,7 @@ func p9_resolve_three(t: &Tables, s0: []u8, s1: []u8, s2: []u8) -> u8 {
     if c_eq(s0, b"actors") && t.Ready && FindRowByKey(t.Actors, s1) >= 0 {
         if c_eq(s2, b"status") { return P9N_ACTOR_STATUS }
         if c_eq(s2, b"ctl") { return P9N_ACTOR_CTL }
+        if c_eq(s2, b"workspace") { return P9N_ACTOR_WS_DIR }
         return 0u8
     }
     if c_eq(s0, b"jobs") {
@@ -322,16 +441,27 @@ func p9_resolve_three(t: &Tables, s0: []u8, s1: []u8, s2: []u8) -> u8 {
         }
         return 0u8
     }
-    if c_eq(s0, b"factotum") && c_eq(s1, b"sign") && t.Ready {
+    if c_eq(s0, b"factotum") && t.Ready {
         if FindRowByKey(t.Secrets, s2) >= 0 {
-            return P9N_FACTOTUM_SIGN_FILE
+            if c_eq(s1, b"sign") { return P9N_FACTOTUM_SIGN_FILE }
+            if c_eq(s1, b"verify") { return P9N_FACTOTUM_VERIFY_FILE }
+            if c_eq(s1, b"seal") { return P9N_FACTOTUM_SEAL_FILE }
+            if c_eq(s1, b"open") { return P9N_FACTOTUM_OPEN_FILE }
+        }
+        return 0u8
+    }
+    if c_eq(s0, b"net") && c_eq(s1, b"egress") {
+        if c_eq(s2, b"clone") { return P9N_NET_EGRESS_CLONE }
+        let slot = p9_parse_egress_slot_id(s2)
+        if slot >= 0 && g_p9_egress[slot as usize].Used {
+            return P9N_NET_EGRESS_SLOT_DIR
         }
         return 0u8
     }
     return 0u8
 }
 
-func p9_resolve(t: &Tables, path: []u8, mut qid_out: &mut p9.P9Qid, mut kind_out: &mut u8) -> bool {
+func p9_resolve_ex(cluster_dir: str, t: &Tables, path: []u8, mut qid_out: &mut p9.P9Qid, mut kind_out: &mut u8) -> bool uses /fs:ro {
     let n = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
     if n < 0 { return false }
     var kind = 0u8
@@ -352,10 +482,33 @@ func p9_resolve(t: &Tables, path: []u8, mut qid_out: &mut p9.P9Qid, mut kind_out
             g_p9_segs[2][0..g_p9_seg_lens[2]],
         )
     }
+    if n == 4 && c_eq(g_p9_segs[0][0..g_p9_seg_lens[0]], b"net") && c_eq(g_p9_segs[1][0..g_p9_seg_lens[1]], b"egress") {
+        let slot = p9_parse_egress_slot_id(g_p9_segs[2][0..g_p9_seg_lens[2]])
+        if slot >= 0 && g_p9_egress[slot as usize].Used {
+            let s3 = g_p9_segs[3][0..g_p9_seg_lens[3]]
+            if c_eq(s3, b"ctl") { kind = P9N_NET_EGRESS_CTL }
+            else if c_eq(s3, b"body") { kind = P9N_NET_EGRESS_BODY }
+            else if c_eq(s3, b"resp") { kind = P9N_NET_EGRESS_RESP }
+        }
+    }
+    if kind == 0u8 && n >= 4 &&
+        c_eq(g_p9_segs[0][0..g_p9_seg_lens[0]], b"actors") &&
+        c_eq(g_p9_segs[2][0..g_p9_seg_lens[2]], b"workspace") &&
+        t.Ready && FindRowByKey(t.Actors, g_p9_segs[1][0..g_p9_seg_lens[1]]) >= 0 {
+        let hp = p9_actor_ws_host_path(cluster_dir, g_p9_segs[1][0..g_p9_seg_lens[1]], n, g_p9_ws_p2[0..512])
+        if hp.len > 0 && fs.exists(hp) {
+            if p9_path_is_dir(hp) { kind = P9N_ACTOR_WS_DIR }
+            else { kind = P9N_ACTOR_WS_FILE }
+        }
+    }
     if kind == 0u8 { return false }
     *kind_out = kind
     *qid_out = p9_make_qid(kind, path)
     return true
+}
+
+func p9_resolve(t: &Tables, path: []u8, mut qid_out: &mut p9.P9Qid, mut kind_out: &mut u8) -> bool uses /fs:ro {
+    return p9_resolve_ex("", t, path, qid_out, kind_out)
 }
 
 func p9_row_json(tid: i32, row: i32, mut dst: []mut u8) -> usize {
@@ -392,7 +545,7 @@ func p9_factotum_find(name: []u8) -> i32 {
     return -1
 }
 
-func p9_factotum_store(name: []u8, sig64: []u8) {
+func p9_factotum_ensure_slot(name: []u8) -> usize {
     var idx_i = p9_factotum_find(name)
     if idx_i < 0 {
         for i in 0usize..P9_FACTOTUM_SLOTS {
@@ -404,11 +557,39 @@ func p9_factotum_store(name: []u8, sig64: []u8) {
         g_p9_factotum_next = (g_p9_factotum_next + 1usize) % P9_FACTOTUM_SLOTS
     }
     let idx = idx_i as usize
+    if !g_p9_factotum[idx].Used {
+        g_p9_factotum[idx].SigLen = 0
+        g_p9_factotum[idx].VerifyLen = 0
+        g_p9_factotum[idx].SealedLen = 0
+        g_p9_factotum[idx].OpenedLen = 0
+    }
     g_p9_factotum[idx].Used = true
     g_p9_factotum[idx].NameLen = c_copy(g_p9_factotum[idx].Name[0..128], name)
+    return idx
+}
+
+func p9_factotum_store(name: []u8, sig64: []u8) {
+    let idx = p9_factotum_ensure_slot(name)
     var sp = c_copy(g_p9_factotum[idx].Sig[0..65], sig64)
     if sp < 65 { g_p9_factotum[idx].Sig[sp] = 10u8; sp = sp + 1 }
     g_p9_factotum[idx].SigLen = sp
+}
+
+func p9_split_first_tok(raw: []u8, mut tok_out: []mut u8, mut tok_len: &mut usize) -> []u8 {
+    var s = 0usize
+    while s < raw.len && (raw[s] == 32u8 || raw[s] == 9u8 || raw[s] == 10u8 || raw[s] == 13u8) {
+        s = s + 1
+    }
+    var e = s
+    while e < raw.len && raw[e] != 32u8 && raw[e] != 9u8 && raw[e] != 10u8 && raw[e] != 13u8 {
+        e = e + 1
+    }
+    *tok_len = c_copy(tok_out, raw[s..e])
+    var r = e
+    while r < raw.len && (raw[r] == 32u8 || raw[r] == 9u8 || raw[r] == 10u8 || raw[r] == 13u8) {
+        r = r + 1
+    }
+    return raw[r..raw.len]
 }
 
 func p9_alloc_job_slot() -> usize {
@@ -459,6 +640,25 @@ func p9_read_file_content(
     }
     if kind == P9N_ACTOR_CTL {
         return c_copy(dst, b"suspend\nfork <new_id>\n") as i64
+    }
+    if kind == P9N_FACTOTUM_KEYS {
+        let n = WriteFactotumKeysJSON(t, dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_NET_EGRESS_CLONE {
+        var slot: usize = 0
+        if *fid_node_id == 0u64 {
+            slot = p9_alloc_egress_slot()
+            *fid_node_id = (slot + 1) as u64
+        } else {
+            slot = (*fid_node_id - 1u64) as usize
+        }
+        var nb: [32]u8
+        let sb = fmt_u64(slot as u64, nb[0..32])
+        var p = c_copy(dst, sb)
+        if p < dst.len { dst[p] = 10u8; p = p + 1 }
+        return p as i64
     }
     if kind == P9N_JOBS_CLONE {
         var slot: usize = 0
@@ -528,6 +728,46 @@ func p9_read_file_content(
         if idx < 0 { return 0 }
         return c_copy(dst, g_p9_factotum[idx as usize].Sig[0..g_p9_factotum[idx as usize].SigLen]) as i64
     }
+    if kind == P9N_FACTOTUM_VERIFY_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        let idx = p9_factotum_find(sname)
+        if idx < 0 { return 0 }
+        return c_copy(dst, g_p9_factotum[idx as usize].Verify[0..g_p9_factotum[idx as usize].VerifyLen]) as i64
+    }
+    if kind == P9N_FACTOTUM_SEAL_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        let idx = p9_factotum_find(sname)
+        if idx < 0 { return 0 }
+        return c_copy(dst, g_p9_factotum[idx as usize].Sealed[0..g_p9_factotum[idx as usize].SealedLen]) as i64
+    }
+    if kind == P9N_FACTOTUM_OPEN_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        let idx = p9_factotum_find(sname)
+        if idx < 0 { return 0 }
+        return c_copy(dst, g_p9_factotum[idx as usize].Opened[0..g_p9_factotum[idx as usize].OpenedLen]) as i64
+    }
+    if kind == P9N_NET_EGRESS_BODY && nseg == 4 {
+        let slot = p9_parse_egress_slot_id(g_p9_segs[2][0..g_p9_seg_lens[2]])
+        if slot < 0 || !g_p9_egress[slot as usize].Used { return -2 }
+        let s = slot as usize
+        return c_copy(dst, g_p9_egress[s].Body[0..g_p9_egress[s].BodyLen]) as i64
+    }
+    if kind == P9N_NET_EGRESS_RESP && nseg == 4 {
+        let slot = p9_parse_egress_slot_id(g_p9_segs[2][0..g_p9_seg_lens[2]])
+        if slot < 0 || !g_p9_egress[slot as usize].Used { return -2 }
+        let s = slot as usize
+        return c_copy(dst, g_p9_egress[s].Resp[0..g_p9_egress[s].RespLen]) as i64
+    }
+    if kind == P9N_NET_EGRESS_CTL && nseg == 4 {
+        return c_copy(dst, b"METHOD URL [gw=<name>]\n") as i64
+    }
+    if kind == P9N_ACTOR_WS_FILE && nseg >= 4 {
+        let hp = p9_actor_ws_host_path(cluster_dir, g_p9_segs[1][0..g_p9_seg_lens[1]], nseg, g_p9_ws_p2[0..512])
+        if hp.len == 0 || !fs.exists(hp) { return -2 }
+        let got = read_file_bytes(hp, dst)
+        if got < 0 { return -2 }
+        return got
+    }
     return -1
 }
 
@@ -558,18 +798,19 @@ func p9_append_entry(
 }
 
 func p9_fill_dirents(
+    cluster_dir: str,
     t: &Tables,
     kind: u8,
     path: []u8,
     start_off: u64,
     max_bytes: usize,
     mut dst: []mut u8,
-) -> usize {
+) -> usize uses /fs:ro {
     var pos = 0usize
     var idx = 0usize
     if kind == P9N_ROOT {
-        var names: [10]str
-        var kinds: [10]u8
+        var names: [11]str
+        var kinds: [11]u8
         names[0] = "ctl"; kinds[0] = P9N_CTL
         names[1] = "status"; kinds[1] = P9N_STATUS
         names[2] = "events"; kinds[2] = P9N_EVENTS
@@ -580,7 +821,8 @@ func p9_fill_dirents(
         names[7] = "secrets"; kinds[7] = P9N_SECRETS
         names[8] = "registry"; kinds[8] = P9N_REGISTRY
         names[9] = "factotum"; kinds[9] = P9N_FACTOTUM_DIR
-        for i in 0usize..10 {
+        names[10] = "net"; kinds[10] = P9N_NET_DIR
+        for i in 0usize..11 {
             if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, kinds[i], path, names[i].as_bytes()) {
                 return pos
             }
@@ -619,7 +861,34 @@ func p9_fill_dirents(
     if kind == P9N_ACTOR_DIR {
         if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_STATUS, path, b"status") { return pos }
         idx = idx + 1
-        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_CTL, path, b"ctl")
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_CTL, path, b"ctl") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_WS_DIR, path, b"workspace")
+        return pos
+    }
+    if kind == P9N_ACTOR_WS_DIR {
+        let nseg = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
+        if nseg < 3 { return 0 }
+        let hp = p9_actor_ws_host_path(cluster_dir, g_p9_segs[1][0..g_p9_seg_lens[1]], nseg, g_p9_ws_p2[0..512])
+        if hp.len == 0 || !fs.exists(hp) { return 0 }
+        let raw_n = fs.list(hp, g_p9_ws_list[0..g_p9_ws_list.len]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= raw_n {
+            let reclen = get_u16le(g_p9_ws_list[0..raw_n], off + 16) as usize
+            if reclen < 19 || off + reclen > raw_n { break }
+            let dtype = g_p9_ws_list[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_p9_ws_list[end] != 0u8 { end = end + 1 }
+            let nm = g_p9_ws_list[off + 19..end]
+            off = off + reclen
+            if nm.len == 0 || c_eq(nm, b".") || c_eq(nm, b"..") { continue }
+            var ckind = P9N_ACTOR_WS_FILE
+            if dtype == 4u8 { ckind = P9N_ACTOR_WS_DIR }
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, ckind, path, nm) {
+                return pos
+            }
+            idx = idx + 1
+        }
         return pos
     }
     if kind == P9N_JOBS_DIR {
@@ -681,18 +950,54 @@ func p9_fill_dirents(
         return pos
     }
     if kind == P9N_FACTOTUM_DIR {
-        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_SIGN_DIR, path, b"sign")
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_KEYS, path, b"keys") { return pos }
+        idx = idx + 1
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_SIGN_DIR, path, b"sign") { return pos }
+        idx = idx + 1
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_VERIFY_DIR, path, b"verify") { return pos }
+        idx = idx + 1
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_SEAL_DIR, path, b"seal") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_OPEN_DIR, path, b"open")
         return pos
     }
-    if kind == P9N_FACTOTUM_SIGN_DIR && t.Ready {
+    if (kind == P9N_FACTOTUM_SIGN_DIR || kind == P9N_FACTOTUM_VERIFY_DIR || kind == P9N_FACTOTUM_SEAL_DIR || kind == P9N_FACTOTUM_OPEN_DIR) && t.Ready {
+        var fkind = P9N_FACTOTUM_SIGN_FILE
+        if kind == P9N_FACTOTUM_VERIFY_DIR { fkind = P9N_FACTOTUM_VERIFY_FILE }
+        else if kind == P9N_FACTOTUM_SEAL_DIR { fkind = P9N_FACTOTUM_SEAL_FILE }
+        else if kind == P9N_FACTOTUM_OPEN_DIR { fkind = P9N_FACTOTUM_OPEN_FILE }
         let n = storage.TblScan(t.Secrets, g_p9_scan[0..256])
         for i in 0usize..n {
             let kn = storage.TblGetCell(g_p9_scan[i] as i32, 0, g_p9_cell[0..512])
-            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_SIGN_FILE, path, g_p9_cell[0..kn]) {
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, fkind, path, g_p9_cell[0..kn]) {
                 return pos
             }
             idx = idx + 1
         }
+        return pos
+    }
+    if kind == P9N_NET_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_DIR, path, b"egress")
+        return pos
+    }
+    if kind == P9N_NET_EGRESS_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_CLONE, path, b"clone") { return pos }
+        idx = idx + 1
+        for s in 0usize..P9_EGRESS_SLOTS {
+            if !g_p9_egress[s].Used { continue }
+            var nb: [32]u8
+            let sb = fmt_u64(s as u64, nb[0..32])
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_SLOT_DIR, path, sb) { return pos }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_NET_EGRESS_SLOT_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_CTL, path, b"ctl") { return pos }
+        idx = idx + 1
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_BODY, path, b"body") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_RESP, path, b"resp")
         return pos
     }
     return 0
@@ -818,6 +1123,60 @@ func p9_exec_job_write(
     return 0u32
 }
 
+func p9_exec_egress_ctl(
+    t: &mut Tables,
+    slot: usize,
+    cmd_raw: []u8,
+    now_ms: i64,
+    mut mutated_out: &mut bool,
+) -> u32 uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+    if !g_p9_egress[slot].Used { return p9.P9_ENOENT }
+    let cmd = p9_trim_ws(cmd_raw)
+    var method_b: [16]u8
+    var method_n = 0usize
+    let rest1 = p9_split_first_tok(cmd, method_b[0..16], &mut method_n)
+    var url_b: [1024]u8
+    var url_n = 0usize
+    let rest2 = p9_split_first_tok(rest1, url_b[0..1024], &mut url_n)
+    if method_n == 0 || url_n == 0 { return p9.P9_EINVAL }
+    var gw_b: [128]u8
+    var gw_n = c_copy(gw_b[0..128], b"default-egress")
+    var opt_b: [192]u8
+    var opt_n = 0usize
+    var rem = rest2
+    while rem.len > 0 {
+        rem = p9_split_first_tok(rem, opt_b[0..192], &mut opt_n)
+        if opt_n > 3 && c_eq(opt_b[0..3], b"gw=") {
+            gw_n = c_copy(gw_b[0..128], opt_b[3..opt_n])
+        }
+    }
+    var http_st = 500i32
+    let rn = EgressForwardHTTPEx(
+        t,
+        gw_b[0..gw_n],
+        method_b[0..method_n],
+        url_b[0..url_n],
+        0i64,
+        g_p9_egress[slot].Body[0..g_p9_egress[slot].BodyLen],
+        true,
+        g_p9_eg_raw[0..g_p9_eg_raw.len],
+        &mut http_st,
+    )
+    let scrubbed_n = ScrubTableSecretsInPlace(t, g_p9_eg_raw[0..g_p9_eg_raw.len], rn)
+    var nb: [16]u8
+    var rp = c_copy(g_p9_egress[slot].Resp[0..65536], b"HTTP ")
+    rp = rp + c_copy(g_p9_egress[slot].Resp[rp..65536], fmt_i64(http_st as i64, nb[0..16]))
+    if rp < 65536 { g_p9_egress[slot].Resp[rp] = 10u8; rp = rp + 1 }
+    rp = rp + c_copy(g_p9_egress[slot].Resp[rp..65536], g_p9_eg_raw[0..scrubbed_n])
+    g_p9_egress[slot].RespLen = rp
+    g_p9_egress[slot].LastStatus = http_st
+    if http_st >= 200 && http_st < 400 {
+        *mutated_out = true
+    }
+    let _ = EmitClusterEvent(now_ms, b"egress.9p", gw_b[0..gw_n], url_b[0..url_n])
+    return 0u32
+}
+
 func p9_handle_write(
     cluster_dir: str,
     t: &mut Tables,
@@ -852,6 +1211,92 @@ func p9_handle_write(
         p9_factotum_store(sname, sig_hex[0..64])
         let _ = EmitClusterEvent(now_ms, b"factotum.signed", sname, b"default")
         return 0u32
+    }
+    if kind == P9N_FACTOTUM_VERIFY_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        var exp_b: [128]u8
+        var exp_n = 0usize
+        let pay = p9_split_first_tok(data, exp_b[0..128], &mut exp_n)
+        if exp_n != 64 { return p9.P9_EINVAL }
+        let ok = FactotumVerifyHMAC(t, sname, b"default", pay, exp_b[0..exp_n])
+        let idx = p9_factotum_ensure_slot(sname)
+        if ok { g_p9_factotum[idx].VerifyLen = c_copy(g_p9_factotum[idx].Verify[0..8], b"true\n") }
+        else { g_p9_factotum[idx].VerifyLen = c_copy(g_p9_factotum[idx].Verify[0..8], b"false\n") }
+        return 0u32
+    }
+    if kind == P9N_FACTOTUM_SEAL_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        var n_hex: [128]u8
+        var n_hex_l = 0usize
+        let r1 = p9_split_first_tok(data, n_hex[0..128], &mut n_hex_l)
+        var aad_hex: [512]u8
+        var aad_hex_l = 0usize
+        let pt = p9_split_first_tok(r1, aad_hex[0..512], &mut aad_hex_l)
+        if n_hex_l == 0 { return p9.P9_EINVAL }
+        let nn = hex.Decode(n_hex[0..n_hex_l], g_p9_fac_nonce[0..64]) ?? 0usize
+        if nn == 0 { return p9.P9_EINVAL }
+        var aad_n = 0usize
+        if aad_hex_l > 0 && !c_eq(aad_hex[0..aad_hex_l], b"-") {
+            let dr = hex.Decode(aad_hex[0..aad_hex_l], g_p9_fac_aad[0..1024])
+            if dr.err != 0 { return p9.P9_EINVAL }
+            aad_n = dr.val
+        }
+        let sn = FactotumSealAEAD(t, sname, b"default", g_p9_fac_nonce[0..nn], g_p9_fac_aad[0..aad_n], pt, g_p9_fac_tmp[0..g_p9_fac_tmp.len])
+        if sn == 0 { return p9.P9_EIO }
+        let hn = hex.Encode(g_p9_fac_tmp[0..sn], g_p9_fac_hex[0..g_p9_fac_hex.len]) ?? 0usize
+        let idx = p9_factotum_ensure_slot(sname)
+        var sp = c_copy(g_p9_factotum[idx].Sealed[0..16384], g_p9_fac_hex[0..hn])
+        if sp < 16384 { g_p9_factotum[idx].Sealed[sp] = 10u8; sp = sp + 1 }
+        g_p9_factotum[idx].SealedLen = sp
+        return 0u32
+    }
+    if kind == P9N_FACTOTUM_OPEN_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        var n_hex: [128]u8
+        var n_hex_l = 0usize
+        let r1 = p9_split_first_tok(data, n_hex[0..128], &mut n_hex_l)
+        var aad_hex: [512]u8
+        var aad_hex_l = 0usize
+        let ct_raw = p9_split_first_tok(r1, aad_hex[0..512], &mut aad_hex_l)
+        let ct_hex = p9_trim_ws(ct_raw)
+        if n_hex_l == 0 || ct_hex.len == 0 { return p9.P9_EINVAL }
+        let nn = hex.Decode(n_hex[0..n_hex_l], g_p9_fac_nonce[0..64]) ?? 0usize
+        if nn == 0 { return p9.P9_EINVAL }
+        var aad_n = 0usize
+        if aad_hex_l > 0 && !c_eq(aad_hex[0..aad_hex_l], b"-") {
+            let dr = hex.Decode(aad_hex[0..aad_hex_l], g_p9_fac_aad[0..1024])
+            if dr.err != 0 { return p9.P9_EINVAL }
+            aad_n = dr.val
+        }
+        let ct_r = hex.Decode(ct_hex, g_p9_fac_tmp[0..g_p9_fac_tmp.len])
+        if ct_r.err != 0 { return p9.P9_EINVAL }
+        let idx = p9_factotum_ensure_slot(sname)
+        let pn = FactotumOpenAEAD(t, sname, b"default", g_p9_fac_nonce[0..nn], g_p9_fac_aad[0..aad_n], g_p9_fac_tmp[0..ct_r.val], g_p9_factotum[idx].Opened[0..8192])
+        if pn < 0 { return p9.P9_EACCES }
+        g_p9_factotum[idx].OpenedLen = pn as usize
+        return 0u32
+    }
+    if kind == P9N_NET_EGRESS_BODY && nseg == 4 {
+        let slot = p9_parse_egress_slot_id(g_p9_segs[2][0..g_p9_seg_lens[2]])
+        if slot < 0 || !g_p9_egress[slot as usize].Used { return p9.P9_ENOENT }
+        let s = slot as usize
+        let off = offset as usize
+        if off == 0 { g_p9_egress[s].BodyLen = 0 }
+        if off > g_p9_egress[s].Body.len || data.len > g_p9_egress[s].Body.len - off {
+            return p9.P9_EINVAL
+        }
+        for i in 0usize..data.len {
+            g_p9_egress[s].Body[off + i] = data[i]
+        }
+        if off + data.len > g_p9_egress[s].BodyLen {
+            g_p9_egress[s].BodyLen = off + data.len
+        }
+        return 0u32
+    }
+    if kind == P9N_NET_EGRESS_CTL && nseg == 4 {
+        let slot = p9_parse_egress_slot_id(g_p9_segs[2][0..g_p9_seg_lens[2]])
+        if slot < 0 { return p9.P9_ENOENT }
+        return p9_exec_egress_ctl(t, slot as usize, data, now_ms, mutated_out)
     }
     return p9.P9_EROFS
 }
@@ -912,6 +1357,25 @@ func P9DispatchFrame(
         return p9.EncodeRclunk(resp, tag) ?? 0usize
     }
 
+    if hdr.msg_type == p9.P9_TSTATFS {
+        let sfr = p9.DecodeTstatfs(req)
+        if sfr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let slot = p9.FidFind(tbl, sfr.val) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        let st = p9.StatfsResp.{
+            ftype: 0x01021997u32,
+            bsize: 4096u32,
+            blocks: 1048576u64,
+            bfree: 524288u64,
+            bavail: 524288u64,
+            files: 65536u64,
+            ffree: 32768u64,
+            fsid: 0x4b384431u64,
+            namelen: 255u32,
+        }
+        return p9.EncodeRstatfs(resp, tag, &st) ?? 0usize
+    }
+
     if hdr.msg_type == p9.P9_TWALK {
         let wr = p9.DecodeTwalk(req)
         if wr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
@@ -943,7 +1407,7 @@ func P9DispatchFrame(
             let np = p9_build_child_path(cur_path[0..cur_len], name, next_path[0..256])
             var next_qid = p9.P9Qid.{}
             var next_kind = 0u8
-            if !p9_resolve(t, next_path[0..np], &mut next_qid, &mut next_kind) {
+            if !p9_resolve_ex(cluster_dir, t, next_path[0..np], &mut next_qid, &mut next_kind) {
                 break
             }
             cur_len = c_copy(cur_path[0..256], next_path[0..np])
@@ -1032,7 +1496,7 @@ func P9DispatchFrame(
         if max_bytes > g_p9_dir_out.len { max_bytes = g_p9_dir_out.len }
         if resp.len > 11 && max_bytes > resp.len - 11 { max_bytes = resp.len - 11 }
         let fp = p9.FidPath(tbl, slot)
-        let dn = p9_fill_dirents(t, tbl.Slots[slot].Kind, fp, rr.val.offset, max_bytes, g_p9_dir_out[0..g_p9_dir_out.len])
+        let dn = p9_fill_dirents(cluster_dir, t, tbl.Slots[slot].Kind, fp, rr.val.offset, max_bytes, g_p9_dir_out[0..g_p9_dir_out.len])
         return p9.EncodeRreaddir(resp, tag, g_p9_dir_out[0..dn]) ?? 0usize
     }
 

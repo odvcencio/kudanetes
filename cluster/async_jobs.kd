@@ -30,6 +30,7 @@ struct AsyncJobSlot {
     TotalCost: i64,
     Failed: bool,
     Cancelled: bool,
+    MountPulled: bool,
     WinnerIdx: i32,
     StepState: [64]u8,
     StepApproved: [64]bool,
@@ -438,6 +439,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     g_async_jobs[si_slot].TotalCost = 0
     g_async_jobs[si_slot].Failed = false
     g_async_jobs[si_slot].Cancelled = false
+    g_async_jobs[si_slot].MountPulled = !(g_async_jobs[si_slot].Job.HasP9Mount && g_async_jobs[si_slot].Job.P9MountAddrLen > 0)
     g_async_jobs[si_slot].WinnerIdx = -1
     for i in 0usize..64 {
         g_async_jobs[si_slot].StepState[i] = AJ_PENDING
@@ -463,16 +465,18 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
         let _ = UpsertJobStep(t, rid_copy[0..rid_n], sid_b[0..sid_n], init_st, b"", b"", 0, 0, max_r, 0, b"", b"")
     }
 
-    // Launch immediately ready non-gated, non-scatter steps.
-    for i in 0usize..scount {
-        if i >= 64 { break }
-        if g_async_jobs[si_slot].Job.Steps[i].ScatterFromLen > 0 { continue }
-        if !aj_deps_done(&g_async_jobs[si_slot], i) { continue }
-        if g_async_jobs[si_slot].Job.Steps[i].Gate && !g_async_jobs[si_slot].StepApproved[i] {
-            g_async_jobs[si_slot].StepState[i] = AJ_GATED
-            continue
+    // Launch immediately ready non-gated, non-scatter steps (defer when awaiting p9_mount pull).
+    if g_async_jobs[si_slot].MountPulled {
+        for i in 0usize..scount {
+            if i >= 64 { break }
+            if g_async_jobs[si_slot].Job.Steps[i].ScatterFromLen > 0 { continue }
+            if !aj_deps_done(&g_async_jobs[si_slot], i) { continue }
+            if g_async_jobs[si_slot].Job.Steps[i].Gate && !g_async_jobs[si_slot].StepApproved[i] {
+                g_async_jobs[si_slot].StepState[i] = AJ_GATED
+                continue
+            }
+            let _ = aj_launch_step(cluster_dir, t, si_slot, i, now_ms)
         }
-        let _ = aj_launch_step(cluster_dir, t, si_slot, i, now_ms)
     }
 
     let _ = Save(cluster_dir)
@@ -506,6 +510,25 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
         let pipe_n = c_copy(pipe_b[0..128], g_async_jobs[s].Job.Name[0..g_async_jobs[s].Job.NameLen])
         var phash_b: [64]u8
         let phash_n = c_copy(phash_b[0..64], g_async_jobs[s].Job.PlanHash[0..g_async_jobs[s].Job.PlanHashLen])
+
+        // 0. Pull deferred p9_mount workspace before running any steps.
+        if !g_async_jobs[s].MountPulled && !g_async_jobs[s].Failed && !g_async_jobs[s].Cancelled {
+            var ws_b: [512]u8
+            let ws = EnsureActorWorkspace(cluster_dir, base_b[0..base_n], ws_b[0..512])
+            var maddr_b: [160]u8
+            let maddr_n = c_copy(maddr_b[0..160], g_async_jobs[s].Job.P9MountAddr[0..g_async_jobs[s].Job.P9MountAddrLen])
+            if !PullP9Mount(str.from_bytes(maddr_b[0..maddr_n]), ws, 5000u32) {
+                g_async_jobs[s].Failed = true
+            }
+            g_async_jobs[s].MountPulled = true
+            changed = true
+            if g_async_jobs[s].Failed {
+                let _ = UpsertWorkflowRun(t, rid_b[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", g_async_jobs[s].TotalCost)
+                let _ = EmitClusterEvent(now_ms, b"job.failed", rid_b[0..rid_n], b"p9_mount pull failed")
+                g_async_jobs[s].Active = false
+                continue
+            }
+        }
 
         // 1. Poll running steps.
         for i in 0usize..scount {
@@ -698,6 +721,18 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
             }
         }
         if g_async_jobs[s].Cancelled || g_async_jobs[s].Failed || !any_active {
+            // Optional Plan 9 read-write workspace push-back after successful completion.
+            if !g_async_jobs[s].Cancelled && !g_async_jobs[s].Failed &&
+                g_async_jobs[s].Job.HasP9Mount && g_async_jobs[s].Job.P9MountRW &&
+                g_async_jobs[s].Job.P9MountAddrLen > 0 {
+                var pws_b: [512]u8
+                let pws = EnsureActorWorkspace(cluster_dir, base_b[0..base_n], pws_b[0..512])
+                var pmaddr_b: [160]u8
+                let pmaddr_n = c_copy(pmaddr_b[0..160], g_async_jobs[s].Job.P9MountAddr[0..g_async_jobs[s].Job.P9MountAddrLen])
+                if !PushP9Mount(str.from_bytes(pmaddr_b[0..pmaddr_n]), pws, 5000u32) {
+                    g_async_jobs[s].Failed = true
+                }
+            }
             var final_st = b"ok"
             if g_async_jobs[s].Cancelled { final_st = b"cancelled" }
             else if g_async_jobs[s].Failed { final_st = b"domain_failed" }

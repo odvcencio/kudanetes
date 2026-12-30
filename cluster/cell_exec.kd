@@ -27,6 +27,7 @@ var g_cell_self: [512]u8
 var g_cell_bin: [512]u8
 var g_seal_bin: [512]u8
 var g_cell_lim_env: [4][64]u8
+var g_cell_fact_env: [544]u8
 var g_seal_manifest: [65536]u8
 
 func append_lim_env(key: []u8, val: u64, slot: usize, mut env_strs: []mut str, mut count: &mut usize) {
@@ -249,6 +250,21 @@ func ExecViaSealedCell(
         sealed_env[ec] = "KUDANETES_CELL_SEAL_RO=1"
         ec = ec + 1
     }
+    // Always wire KUDANETES_FACTOTUM_SOCK when the sealed binary declares /factotum:ctl,
+    // even under airgap == true and seal.Network == false and seal.EnvRead == false.
+    if seal.Factotum && ec < 38 {
+        var fsock = FactotumSockPath()
+        var derived_b: [512]u8
+        if fsock.len == 0 {
+            fsock = DeriveFactotumSockFromClusterDir(cluster_dir, derived_b[0..512])
+        }
+        if fsock.len > 0 && fsock.len < 104 {
+            var fp = c_copy(g_cell_fact_env[0..544], b"KUDANETES_FACTOTUM_SOCK=")
+            fp = fp + c_copy(g_cell_fact_env[fp..544], fsock.as_bytes())
+            sealed_env[ec] = str.from_bytes(g_cell_fact_env[0..fp])
+            ec = ec + 1
+        }
+    }
     var run_argv: [32]str
     run_argv[0] = resolved_bin
     var ac = 1usize
@@ -319,7 +335,12 @@ func ExecViaNativeCell(
                     fs.unlink(out_path)
                     return exit_code
                 }
-                clock.sleep_ms(10u32)
+                if FactotumIsActive() {
+                    let _ = FactotumServerPumpActive()
+                    clock.sleep_ms(2u32)
+                } else {
+                    clock.sleep_ms(10u32)
+                }
             }
             let _ = proc.kill(pid, 9i32)
             var ec2 = 124i32

@@ -72,6 +72,10 @@ struct JobSpec {
     BudgetMicros: i64,
     HasRace: bool,
     Async: bool,
+    HasP9Mount: bool,
+    P9MountAddr: [160]u8,
+    P9MountAddrLen: usize,
+    P9MountRW: bool,
     Limits: JobLimits,
     Secrets: [8][128]u8,
     SecretLens: [8]usize,
@@ -144,6 +148,19 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
 
     job.BudgetMicros = j_i64(raw, b"budget_micros", 0i64)
     job.Async = c_eq(j_str(raw, b"async"), b"true")
+    job.HasP9Mount = false
+    job.P9MountAddrLen = 0
+    job.P9MountRW = false
+    let p9mf = json.Field(raw, b"p9_mount")
+    if p9mf.err == 0 && p9mf.val.start < raw.len && raw[p9mf.val.start] == 123u8 {
+        let mobj = raw[p9mf.val.start..p9mf.val.end]
+        let maddr = j_str(mobj, b"addr")
+        if maddr.len > 0 {
+            job.P9MountAddrLen = json_unescape_copy(maddr, job.P9MountAddr[0..160])
+            job.HasP9Mount = job.P9MountAddrLen > 0
+        }
+        job.P9MountRW = c_eq(j_str(mobj, b"rw"), b"true")
+    }
     job.Limits.CpuSec = 0u64
     job.Limits.MemMb = 0u64
     job.Limits.Nofile = 0u64
