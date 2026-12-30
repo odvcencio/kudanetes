@@ -1,0 +1,360 @@
+// Post-Quantum Zero-Trust UDP Mesh powered directly by std.mesh
+// (X25519 + ML-KEM-768 + ML-DSA-65 + ChaCha20-Poly1305 + proved ReplayWindow).
+pkg cluster
+
+import (
+    std.hex
+    std.json
+    std.mesh
+    std.pqc
+)
+
+const (
+    MESH_PROTO_NAME: str = "X25519+ML-KEM-768+ML-DSA-65+ChaCha20-Poly1305"
+    MESH_PK_LEN: usize = 1952
+    MESH_SK_LEN: usize = 4032
+    MESH_KEY_FILE_LEN: usize = 5984
+    MESH_PKT_CAP: usize = 8192
+)
+
+var g_mesh_id: mesh.Identity
+var g_mesh_peer_pk: [1952]u8
+var g_mesh_sess: mesh.Session
+var g_mesh_rx: [8192]u8
+var g_mesh_tx: [8192]u8
+var g_mesh_init_pkt: [8192]u8
+var g_mesh_resp_pkt: [8192]u8
+var g_mesh_payload: [8192]u8
+var g_mesh_plain: [8192]u8
+var g_mesh_addr: [128]u8
+var g_mesh_pk_hex: [4096]u8
+var g_mesh_p1: [512]u8
+var g_mesh_p2: [512]u8
+
+func mesh_key_dir(base_dir: str, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, base_dir.as_bytes())
+    if p > 0 && dst[p - 1] == 47u8 { p = p - 1 }
+    p = p + c_copy(dst[p..dst.len], b"/.k8d")
+    return str.from_bytes(dst[0..p])
+}
+
+func mesh_key_path(base_dir: str, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, base_dir.as_bytes())
+    if p > 0 && dst[p - 1] == 47u8 { p = p - 1 }
+    p = p + c_copy(dst[p..dst.len], b"/.k8d/mesh.key")
+    return str.from_bytes(dst[0..p])
+}
+
+func mesh_pub_path(base_dir: str, mut dst: []mut u8) -> str {
+    var p = c_copy(dst, base_dir.as_bytes())
+    if p > 0 && dst[p - 1] == 47u8 { p = p - 1 }
+    p = p + c_copy(dst[p..dst.len], b"/.k8d/mesh.pub")
+    return str.from_bytes(dst[0..p])
+}
+
+func mesh_trim(raw: []u8) -> []u8 {
+    var s = 0usize
+    var e = raw.len
+    while s < e && (raw[s] == 32u8 || raw[s] == 9u8 || raw[s] == 10u8 || raw[s] == 13u8) { s = s + 1 }
+    while e > s && (raw[e - 1] == 32u8 || raw[e - 1] == 9u8 || raw[e - 1] == 10u8 || raw[e - 1] == 13u8) { e = e - 1 }
+    return raw[s..e]
+}
+
+// MeshSaveIdentity writes <dir>/.k8d/mesh.key (mode 0600, raw Pk||Sk) and
+// <dir>/.k8d/mesh.pub (hex-encoded ML-DSA-65 public key).
+func MeshSaveIdentity(base_dir: str, id: &mesh.Identity) -> bool uses /fs:rw {
+    let kdir = mesh_key_dir(base_dir, g_mesh_p1[0..512])
+    let _ = fs.mkdir_all(kdir)
+    let kp = mesh_key_path(base_dir, g_mesh_p1[0..512])
+    let pp = mesh_pub_path(base_dir, g_mesh_p2[0..512])
+    var raw_key: [5984]u8
+    let _ = c_copy(raw_key[0..MESH_PK_LEN], id.Pk[0..MESH_PK_LEN])
+    let _ = c_copy(raw_key[MESH_PK_LEN..MESH_KEY_FILE_LEN], id.Sk[0..MESH_SK_LEN])
+    fs.unlink(kp)
+    let wkr = fs.write_file(kp, raw_key[0..MESH_KEY_FILE_LEN])
+    zero_slice(raw_key[0..MESH_KEY_FILE_LEN])
+    if wkr.err != 0 { return false }
+    let _ = fs.chmod(kp, 0o600u32)
+    let hn = hex.Encode(id.Pk[0..MESH_PK_LEN], g_mesh_pk_hex[0..g_mesh_pk_hex.len]) ?? 0usize
+    if hn != MESH_PK_LEN * 2 { return false }
+    if hn < g_mesh_pk_hex.len {
+        g_mesh_pk_hex[hn] = 10u8
+        let _ = fs.write_file(pp, g_mesh_pk_hex[0..hn + 1])
+    } else {
+        let _ = fs.write_file(pp, g_mesh_pk_hex[0..hn])
+    }
+    return true
+}
+
+func MeshLoadIdentity(base_dir: str, id: &mut mesh.Identity) -> bool uses /fs:ro {
+    let kp = mesh_key_path(base_dir, g_mesh_p1[0..512])
+    var raw_key: [5984]u8
+    let fd = fs.open_ro(kp) ?? -1i32
+    if fd < 0 { return false }
+    var off = 0usize
+    while off < MESH_KEY_FILE_LEN {
+        let got = fs.pread(fd, off as u64, raw_key[off..MESH_KEY_FILE_LEN]) ?? 0usize
+        if got == 0 {
+            fs.close(fd)
+            zero_slice(raw_key[0..MESH_KEY_FILE_LEN])
+            return false
+        }
+        off = off + got
+    }
+    fs.close(fd)
+    let _ = c_copy(id.Pk[0..MESH_PK_LEN], raw_key[0..MESH_PK_LEN])
+    let _ = c_copy(id.Sk[0..MESH_SK_LEN], raw_key[MESH_PK_LEN..MESH_KEY_FILE_LEN])
+    zero_slice(raw_key[0..MESH_KEY_FILE_LEN])
+    return true
+}
+
+func MeshLoadPeerPub(path: str, mut pk_out: []mut u8) -> bool uses /fs:ro {
+    if pk_out.len < MESH_PK_LEN { return false }
+    let n = read_file_bytes(path, g_mesh_pk_hex[0..g_mesh_pk_hex.len])
+    if n <= 0 { return false }
+    let raw = g_mesh_pk_hex[0..n as usize]
+    if raw.len == MESH_PK_LEN {
+        let _ = c_copy(pk_out[0..MESH_PK_LEN], raw)
+        return true
+    }
+    let trimmed = mesh_trim(raw)
+    if trimmed.len == MESH_PK_LEN * 2 {
+        let dr = hex.Decode(trimmed, pk_out[0..MESH_PK_LEN])
+        return dr.err == 0 && dr.val == MESH_PK_LEN
+    }
+    return false
+}
+
+func MeshKeygen(base_dir: str, mut fp_out: []mut u8) -> usize uses /fs:rw, /rand:ro {
+    if !mesh.GenerateIdentity(&mut g_mesh_id) { return 0 }
+    if !MeshSaveIdentity(base_dir, &g_mesh_id) {
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+        return 0
+    }
+    let fpn = mesh.IdentityFingerprint(g_mesh_id.Pk[0..MESH_PK_LEN], fp_out)
+    zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+    return fpn
+}
+
+func WriteMeshStatusJSON(base_dir: str, mut dst: []mut u8) -> usize uses /fs:ro {
+    var fp: [64]u8
+    var fp_len = 0usize
+    var enabled = false
+    let pp = mesh_pub_path(base_dir, g_mesh_p2[0..512])
+    if MeshLoadPeerPub(pp, g_mesh_peer_pk[0..MESH_PK_LEN]) {
+        fp_len = mesh.IdentityFingerprint(g_mesh_peer_pk[0..MESH_PK_LEN], fp[0..64])
+        enabled = fp_len == 64
+    }
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"enabled")
+    json.BoolVal(&mut w, dst, enabled)
+    json.Key(&mut w, dst, b"fingerprint")
+    json.StrVal(&mut w, dst, fp[0..fp_len])
+    json.Key(&mut w, dst, b"proto")
+    json.StrVal(&mut w, dst, MESH_PROTO_NAME.as_bytes())
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// MeshListen binds a UDP socket, authenticates peers with ML-DSA-65, decrypts
+// messages, and replies with encrypted "pong:<msg>". Rejects rogue peers and replays.
+func MeshListen(
+    base_dir: str,
+    addr: str,
+    peer_pub_path: str,
+    max_count: i64,
+) -> i32 uses /fs:ro, /net:rw, /net/udp:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if !MeshLoadIdentity(base_dir, &mut g_mesh_id) {
+        eprintln("k8d mesh listen: missing local identity (run `k8d mesh keygen --dir {}`)", base_dir)
+        return 1
+    }
+    if !MeshLoadPeerPub(peer_pub_path, g_mesh_peer_pk[0..MESH_PK_LEN]) {
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+        eprintln("k8d mesh listen: failed to load peer public key from {}", peer_pub_path)
+        return 1
+    }
+    let fd_r = mesh.UdpBind(addr)
+    if fd_r.err != 0 || fd_r.val < 0 {
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+        eprintln("k8d mesh listen: UDP bind failed on {}", addr)
+        return 1
+    }
+    let fd = fd_r.val
+    defer {
+        net.close(fd)
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+    }
+    var local_fp: [64]u8
+    let lfn = mesh.IdentityFingerprint(g_mesh_id.Pk[0..MESH_PK_LEN], local_fp[0..64])
+    println("kudanetes mesh: listening udp://{} (fp={}, proto={})", addr, str.from_bytes(local_fp[0..lfn]), MESH_PROTO_NAME)
+
+    var served = 0i64
+    var has_sess = false
+    while true {
+        if max_count > 0 && served >= max_count { break }
+        let rn = mesh.UdpRecvPacket(fd, g_mesh_rx[0..MESH_PKT_CAP], g_mesh_addr[0..128], 1000u32)
+        if rn.err != 0 || rn.val == 0 { continue }
+        let pkt = g_mesh_rx[0..rn.val]
+        var addr_len = 0usize
+        while addr_len < g_mesh_addr.len && g_mesh_addr[addr_len] != 0u8 { addr_len = addr_len + 1 }
+        let peer_addr = str.from_bytes(g_mesh_addr[0..addr_len])
+
+        // Try responding to a handshake init packet first.
+        var x_sk: [32]u8
+        var kem_rnd: [32]u8
+        if os.random(x_sk[0..32]).err == 0 && os.random(kem_rnd[0..32]).err == 0 {
+            var next_sess: mesh.Session
+            let hr = mesh.RespondHandshake(
+                &g_mesh_id,
+                g_mesh_peer_pk[0..MESH_PK_LEN],
+                pkt,
+                x_sk[0..32],
+                kem_rnd[0..32],
+                (served as u32) + 2u32,
+                &mut next_sess,
+                g_mesh_resp_pkt[0..MESH_PKT_CAP],
+            )
+            zero_slice(x_sk[0..32])
+            zero_slice(kem_rnd[0..32])
+            if hr.err == 0 && hr.val > 0 {
+                g_mesh_sess = next_sess
+                has_sess = true
+                let _ = mesh.UdpSendPacket(fd, peer_addr, g_mesh_resp_pkt[0..hr.val])
+                continue
+            }
+        }
+        zero_slice(x_sk[0..32])
+        zero_slice(kem_rnd[0..32])
+
+        if !has_sess { continue }
+        let opr = mesh.OpenPacket(&mut g_mesh_sess, pkt, g_mesh_plain[0..MESH_PKT_CAP])
+        if opr.err != 0 { continue }
+        var p = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"pong:")
+        p = p + c_copy(g_mesh_payload[p..MESH_PKT_CAP], g_mesh_plain[0..opr.val])
+        let sr = mesh.SealPacket(&mut g_mesh_sess, g_mesh_payload[0..p], g_mesh_tx[0..MESH_PKT_CAP])
+        if sr.err == 0 && sr.val > 0 {
+            let _ = mesh.UdpSendPacket(fd, peer_addr, g_mesh_tx[0..sr.val])
+            served = served + 1
+        }
+    }
+    return 0
+}
+
+// MeshPing performs a live PQ UDP handshake, sends an encrypted message, verifies
+// the encrypted pong, and prints peer fingerprint + latency.
+func MeshPing(
+    base_dir: str,
+    peer_addr: str,
+    peer_pub_path: str,
+    msg: str,
+    as_json: bool,
+) -> i32 uses /fs:ro, /net:rw, /net/udp:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if !MeshLoadIdentity(base_dir, &mut g_mesh_id) {
+        eprintln("k8d mesh ping: missing local identity (run `k8d mesh keygen --dir {}`)", base_dir)
+        return 1
+    }
+    if !MeshLoadPeerPub(peer_pub_path, g_mesh_peer_pk[0..MESH_PK_LEN]) {
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+        eprintln("k8d mesh ping: failed to load peer public key from {}", peer_pub_path)
+        return 1
+    }
+    let fd_r = mesh.UdpBind("127.0.0.1:0")
+    if fd_r.err != 0 || fd_r.val < 0 {
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+        eprintln("k8d mesh ping: UDP bind failed")
+        return 1
+    }
+    let fd = fd_r.val
+    defer {
+        net.close(fd)
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+    }
+
+    var x_sk: [32]u8
+    var ek_buf: [1184]u8
+    var dk_buf: [2400]u8
+    if os.random(x_sk[0..32]).err != 0 || !pqc.MlKem768KeyGen(ek_buf[0..1184], dk_buf[0..2400]) {
+        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
+        eprintln("k8d mesh ping: PQ keygen failed")
+        return 1
+    }
+
+    let t0_ns = clock.wall_ns()
+    let init_r = mesh.BuildHandshakeInit(&g_mesh_id, x_sk[0..32], ek_buf[0..1184], 1u32, g_mesh_init_pkt[0..MESH_PKT_CAP])
+    if init_r.err != 0 || init_r.val == 0 {
+        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
+        eprintln("k8d mesh ping: handshake init failed (err={})", init_r.err)
+        return 1
+    }
+    let send_init = mesh.UdpSendPacket(fd, peer_addr, g_mesh_init_pkt[0..init_r.val])
+    if send_init.err != 0 {
+        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
+        eprintln("k8d mesh ping: send init failed (err={})", send_init.err)
+        return 1
+    }
+    let recv_resp = mesh.UdpRecvPacket(fd, g_mesh_resp_pkt[0..MESH_PKT_CAP], g_mesh_addr[0..128], 5000u32)
+    if recv_resp.err != 0 || recv_resp.val == 0 {
+        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
+        eprintln("k8d mesh ping: handshake response timeout/error (err={})", recv_resp.err)
+        return 1
+    }
+    let cr = mesh.CompleteHandshake(
+        g_mesh_peer_pk[0..MESH_PK_LEN],
+        x_sk[0..32],
+        dk_buf[0..2400],
+        g_mesh_init_pkt[0..init_r.val],
+        g_mesh_resp_pkt[0..recv_resp.val],
+        &mut g_mesh_sess,
+    )
+    zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
+    if cr.err != 0 {
+        eprintln("k8d mesh ping: handshake verification failed (err={})", cr.err)
+        return 1
+    }
+
+    let sr = mesh.SealPacket(&mut g_mesh_sess, msg.as_bytes(), g_mesh_tx[0..MESH_PKT_CAP])
+    if sr.err != 0 || sr.val == 0 {
+        eprintln("k8d mesh ping: seal failed (err={})", sr.err)
+        return 1
+    }
+    let sp = mesh.UdpSendPacket(fd, peer_addr, g_mesh_tx[0..sr.val])
+    if sp.err != 0 {
+        eprintln("k8d mesh ping: send data failed (err={})", sp.err)
+        return 1
+    }
+    let rp = mesh.UdpRecvPacket(fd, g_mesh_rx[0..MESH_PKT_CAP], g_mesh_addr[0..128], 5000u32)
+    if rp.err != 0 || rp.val == 0 {
+        eprintln("k8d mesh ping: reply timeout/error (err={})", rp.err)
+        return 1
+    }
+    let opr = mesh.OpenPacket(&mut g_mesh_sess, g_mesh_rx[0..rp.val], g_mesh_plain[0..MESH_PKT_CAP])
+    if opr.err != 0 {
+        eprintln("k8d mesh ping: open reply failed (err={})", opr.err)
+        return 1
+    }
+    let rtt_ms = (clock.wall_ns() - t0_ns) / 1000000u64
+    var peer_fp: [64]u8
+    let pfn = mesh.IdentityFingerprint(g_mesh_peer_pk[0..MESH_PK_LEN], peer_fp[0..64])
+    if as_json {
+        var out_b: [4096]u8
+        var w = json.JsonInit(4096)
+        json.ObjBegin(&mut w, out_b[0..4096])
+        json.Key(&mut w, out_b[0..4096], b"ok")
+        json.BoolVal(&mut w, out_b[0..4096], true)
+        json.Key(&mut w, out_b[0..4096], b"reply")
+        json.StrVal(&mut w, out_b[0..4096], g_mesh_plain[0..opr.val])
+        json.Key(&mut w, out_b[0..4096], b"peer_fingerprint")
+        json.StrVal(&mut w, out_b[0..4096], peer_fp[0..pfn])
+        json.Key(&mut w, out_b[0..4096], b"rtt_ms")
+        json.U64Val(&mut w, out_b[0..4096], rtt_ms)
+        json.Key(&mut w, out_b[0..4096], b"proto")
+        json.StrVal(&mut w, out_b[0..4096], MESH_PROTO_NAME.as_bytes())
+        json.ObjEnd(&mut w, out_b[0..4096])
+        println("{}", str.from_bytes(out_b[0..w.pos]))
+    } else {
+        println("{} (peer={}, rtt_ms={})", str.from_bytes(g_mesh_plain[0..opr.val]), str.from_bytes(peer_fp[0..pfn]), rtt_ms)
+    }
+    return 0
+}

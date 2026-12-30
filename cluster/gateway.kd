@@ -678,6 +678,8 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/factotum/transit/encrypt" ||
         ps == "/api/v1/factotum/transit/decrypt" ||
         ps == "/api/v1/factotum/transit/rewrap" ||
+        ps == "/api/v1/ingress/routes" ||
+        ps == "/api/v1/mesh/status" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -960,7 +962,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.16.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.17.0\"}")
             net.close(conn)
             continue
         }
@@ -1020,6 +1022,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             ps == "/api/v1/events" ||
             ps == "/api/v1/secrets" ||
             str.starts_with(ps, "/api/v1/secrets/") ||
+            ps == "/api/v1/ingress/routes" ||
+            ps == "/api/v1/mesh/status" ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore"
         if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
@@ -1109,6 +1113,53 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if ps == "/api/v1/vault/status" && req.method == http.Method.Get {
             let vn = WriteVaultStatusJSON(g_http_resp[0..g_http_resp.len])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..vn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/ingress/routes" && req.method == http.Method.Get {
+            let rn = IngressRouteListGlobalJSON(g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..rn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/ingress/routes" && req.method == http.Method.Post {
+            let act = j_str(req.body, b"action")
+            let pfx = j_str(req.body, b"prefix")
+            if c_eq(act, b"del") || c_eq(act, b"delete") {
+                if pfx.len == 0 || !IngressRouteDeleteGlobal(pfx) {
+                    let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"route not found\"}")
+                } else {
+                    let _ = EmitClusterEvent(now_ms, b"ingress.routes.updated", b"http", pfx)
+                    let rn = IngressRouteListGlobalJSON(g_http_resp[0..g_http_resp.len])
+                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..rn])
+                }
+            } else {
+                let up = j_str(req.body, b"upstream")
+                if pfx.len == 0 || up.len == 0 || !IngressRouteSetGlobal(pfx, up) {
+                    let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid ingress route (prefix starting with / and upstream required)\"}")
+                } else {
+                    let _ = EmitClusterEvent(now_ms, b"ingress.routes.updated", pfx, up)
+                    let rn = IngressRouteListGlobalJSON(g_http_resp[0..g_http_resp.len])
+                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..rn])
+                }
+            }
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/mesh/status" && req.method == http.Method.Get {
+            var mesh_base_b: [512]u8
+            var mesh_base = cluster_dir
+            let mcb = cluster_dir.as_bytes()
+            let msuf = b"/.eusocia/cluster"
+            if mcb.len > msuf.len && c_eq(mcb[mcb.len - msuf.len..mcb.len], msuf) {
+                let bn = c_copy(mesh_base_b[0..512], mcb[0..mcb.len - msuf.len])
+                mesh_base = str.from_bytes(mesh_base_b[0..bn])
+            }
+            let mn = WriteMeshStatusJSON(mesh_base, g_http_resp[0..g_http_resp.len])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..mn])
             net.close(conn)
             continue
         }

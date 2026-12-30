@@ -12,7 +12,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.16.0"
+const K8D_VERSION: str = "0.17.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -2990,10 +2990,10 @@ func run_9p_cmd(
     return 2
 }
 
-func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|image|9p|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|vault|rollout|ingress|mesh|image|9p|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -3072,6 +3072,18 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var threshold_arg = 3i64
     var mount_dir_arg = ""
     var rw_flag = false
+    var upstream_arg = ""
+    var cn_arg = "localhost"
+    var rpm_arg = 60u32
+    var cert_out_arg = ""
+    var p9_sock_arg = ""
+    var factotum_sock_arg = ""
+    var max_conns_arg = 0i64
+    var peer_pub_arg = ""
+    var mesh_peer_arg = ""
+    var mesh_addr_arg = "127.0.0.1:7900"
+    var msg_arg = "ping"
+    var count_arg = 0i64
     var saw_dashdash = false
     var iso_set = false
     var pos_args: [32]str
@@ -3224,6 +3236,91 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         }
         if flags && arg == "--rw" {
             rw_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--upstream" {
+            i = i + 1
+            if i >= argc { return 2 }
+            upstream_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--cn" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cn_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--rpm" {
+            i = i + 1
+            if i >= argc { return 2 }
+            let rv = text.ParseInt(os.argv(i).as_bytes()) ?? 60i64
+            if rv > 0 { rpm_arg = rv as u32 }
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--cert-out" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cert_out_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--p9-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            p9_sock_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--factotum-sock" {
+            i = i + 1
+            if i >= argc { return 2 }
+            factotum_sock_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--max-conns" {
+            i = i + 1
+            if i >= argc { return 2 }
+            max_conns_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--peer-pub" {
+            i = i + 1
+            if i >= argc { return 2 }
+            peer_pub_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--addr" {
+            i = i + 1
+            if i >= argc { return 2 }
+            mesh_addr_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--msg" {
+            i = i + 1
+            if i >= argc { return 2 }
+            msg_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--count" {
+            i = i + 1
+            if i >= argc { return 2 }
+            count_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            i = i + 1
+            continue
+        }
+        if flags && sub == "mesh" && arg == "--peer" {
+            i = i + 1
+            if i >= argc { return 2 }
+            mesh_peer_arg = os.argv(i)
             i = i + 1
             continue
         }
@@ -3664,6 +3761,54 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     if sub == "9p" {
         return run_9p_cmd(dir, p9_addr_arg, pos_args[0..pos_cnt])
+    }
+
+    if sub == "ingress" {
+        var ing_listen = listen
+        if ing_listen == "127.0.0.1:6443" { ing_listen = "127.0.0.1:8443" }
+        var ing_up = upstream_arg
+        if ing_up.len == 0 { ing_up = "127.0.0.1:6443" }
+        var ing_p9 = p9_sock_arg
+        if ing_p9.len == 0 { ing_p9 = p9_addr_arg }
+        return cluster.ServeTlsIngress(ing_listen, ing_up, cn_arg, rpm_arg, cert_out_arg, ing_p9, factotum_sock_arg, max_conns_arg)
+    }
+
+    if sub == "mesh" {
+        if pos_cnt == 0 {
+            eprintln("usage: k8d mesh <keygen|listen|ping> [options]")
+            return 2
+        }
+        let mop = pos_args[0]
+        if mop == "keygen" {
+            var fp: [64]u8
+            let fpn = cluster.MeshKeygen(dir, fp[0..64])
+            if fpn == 0 {
+                eprintln("k8d mesh keygen: failed to generate identity in {}", dir)
+                return 1
+            }
+            if format == "json" {
+                println("{{\"fingerprint\":\"{}\",\"proto\":\"{}\"}}", str.from_bytes(fp[0..fpn]), cluster.MESH_PROTO_NAME)
+            } else {
+                println("{}", str.from_bytes(fp[0..fpn]))
+            }
+            return 0
+        }
+        if mop == "listen" {
+            if peer_pub_arg.len == 0 {
+                eprintln("usage: k8d mesh listen --addr 127.0.0.1:PORT --peer-pub <file> [--dir <dir>] [--count N]")
+                return 2
+            }
+            return cluster.MeshListen(dir, mesh_addr_arg, peer_pub_arg, count_arg)
+        }
+        if mop == "ping" {
+            if mesh_peer_arg.len == 0 || peer_pub_arg.len == 0 {
+                eprintln("usage: k8d mesh ping --peer 127.0.0.1:PORT --peer-pub <file> --msg <text> [--dir <dir>] [--json]")
+                return 2
+            }
+            return cluster.MeshPing(dir, mesh_peer_arg, peer_pub_arg, msg_arg, format == "json")
+        }
+        eprintln("usage: k8d mesh <keygen|listen|ping> [options]")
+        return 2
     }
 
     if sub == "server" || sub == "serve" {

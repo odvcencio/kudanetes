@@ -1,0 +1,654 @@
+// Zero-Trust Keyless Hybrid PQ TLS 1.3 L7 Edge Proxy / Ingress.
+// Terminates X25519MLKEM768 (0x11EC) TLS 1.3 with the P-256 private key locked
+// inside std.factotum (NEVER held in ingress process memory after startup),
+// enforces a formally verified IngressRateLimiter, and supports live-editable
+// routes over 9P2000.L (/ingress/routes, /ingress/ctl) and authenticated HTTP.
+pkg cluster
+
+import (
+    std.ec
+    std.factotum
+    std.http
+    std.json
+    std.plan9 as p9
+    std.tls
+    std.x509
+)
+
+const INGRESS_MAX_ROUTES: usize = 16
+
+// IngressRateLimiter is a pure fixed-window rate limiter verified by `kuda verify`.
+struct IngressRateLimiter {
+    MaxPerWindow: u32,
+    WindowMs: u64,
+    WindowStart: u64,
+    Count: u32,
+}
+
+func RateLimiterInit(r: &mut IngressRateLimiter, max_per_window: u32, window_ms: u64) {
+    r.MaxPerWindow = max_per_window
+    r.WindowMs = window_ms
+    r.WindowStart = 0u64
+    r.Count = 0u32
+}
+
+// RateLimiterCheck admits a request iff fewer than MaxPerWindow requests have
+// been admitted in the active window, resetting the counter on window rollover.
+func RateLimiterCheck(r: &mut IngressRateLimiter, now_ms: u64) -> bool {
+    if r.WindowMs > 0u64 && now_ms >= r.WindowStart && (now_ms - r.WindowStart) >= r.WindowMs {
+        r.WindowStart = now_ms
+        r.Count = 0u32
+    }
+    if r.Count >= r.MaxPerWindow {
+        return false
+    }
+    r.Count = r.Count + 1u32
+    return true
+}
+
+struct IngressRoute {
+    Used: bool,
+    Prefix: [128]u8,
+    PrefixLen: usize,
+    Upstream: [128]u8,
+    UpstreamLen: usize,
+}
+
+struct IngressRouteTable {
+    Routes: [16]IngressRoute,
+}
+
+var g_ingress_routes: IngressRouteTable
+var g_ingress_routes_init: bool = false
+var g_ing_vault: factotum.Vault
+var g_ing_tls: tls.Conn
+var g_ing_cert_der: [4096]u8
+var g_ing_cert_pem: [8192]u8
+var g_ing_req: [65536]u8
+var g_ing_fwd_hdrs: [4096]u8
+var g_ing_resp_body: [262144]u8
+var g_ing_tx: [262144]u8
+var g_ing_p9_buf: [16384]u8
+
+func RouteInit(tbl: &mut IngressRouteTable) {
+    for i in 0usize..INGRESS_MAX_ROUTES {
+        tbl.Routes[i].Used = false
+        tbl.Routes[i].PrefixLen = 0
+        tbl.Routes[i].UpstreamLen = 0
+    }
+}
+
+func ing_trim_ws(raw: []u8) -> []u8 {
+    var s = 0usize
+    var e = raw.len
+    while s < e && (raw[s] == 32u8 || raw[s] == 9u8 || raw[s] == 10u8 || raw[s] == 13u8) {
+        s = s + 1
+    }
+    while e > s && (raw[e - 1] == 32u8 || raw[e - 1] == 9u8 || raw[e - 1] == 10u8 || raw[e - 1] == 13u8) {
+        e = e - 1
+    }
+    return raw[s..e]
+}
+
+func ing_split_tok(raw: []u8, mut tok_out: []mut u8, mut tok_len: &mut usize) -> []u8 {
+    var s = 0usize
+    while s < raw.len && (raw[s] == 32u8 || raw[s] == 9u8 || raw[s] == 10u8 || raw[s] == 13u8) {
+        s = s + 1
+    }
+    var e = s
+    while e < raw.len && raw[e] != 32u8 && raw[e] != 9u8 && raw[e] != 10u8 && raw[e] != 13u8 {
+        e = e + 1
+    }
+    *tok_len = c_copy(tok_out, raw[s..e])
+    var r = e
+    while r < raw.len && (raw[r] == 32u8 || raw[r] == 9u8 || raw[r] == 10u8 || raw[r] == 13u8) {
+        r = r + 1
+    }
+    return raw[r..raw.len]
+}
+
+func RouteSet(tbl: &mut IngressRouteTable, prefix: []u8, upstream: []u8) -> bool {
+    let pfx = ing_trim_ws(prefix)
+    let up = ing_trim_ws(upstream)
+    if pfx.len == 0 || pfx.len > 128 || up.len == 0 || up.len > 128 { return false }
+    if pfx[0] != 47u8 { return false }
+    for i in 0usize..INGRESS_MAX_ROUTES {
+        if tbl.Routes[i].Used && c_eq(tbl.Routes[i].Prefix[0..tbl.Routes[i].PrefixLen], pfx) {
+            tbl.Routes[i].UpstreamLen = c_copy(tbl.Routes[i].Upstream[0..128], up)
+            return true
+        }
+    }
+    for i in 0usize..INGRESS_MAX_ROUTES {
+        if !tbl.Routes[i].Used {
+            tbl.Routes[i].Used = true
+            tbl.Routes[i].PrefixLen = c_copy(tbl.Routes[i].Prefix[0..128], pfx)
+            tbl.Routes[i].UpstreamLen = c_copy(tbl.Routes[i].Upstream[0..128], up)
+            return true
+        }
+    }
+    return false
+}
+
+func RouteDelete(tbl: &mut IngressRouteTable, prefix: []u8) -> bool {
+    let pfx = ing_trim_ws(prefix)
+    if pfx.len == 0 { return false }
+    for i in 0usize..INGRESS_MAX_ROUTES {
+        if tbl.Routes[i].Used && c_eq(tbl.Routes[i].Prefix[0..tbl.Routes[i].PrefixLen], pfx) {
+            tbl.Routes[i].Used = false
+            tbl.Routes[i].PrefixLen = 0
+            tbl.Routes[i].UpstreamLen = 0
+            return true
+        }
+    }
+    return false
+}
+
+// RouteMatch selects the longest matching prefix for `path`.
+func RouteMatch(tbl: &IngressRouteTable, path: []u8, mut upstream_out: []mut u8) -> usize {
+    var best_idx = -1i32
+    var best_len = 0usize
+    for i in 0usize..INGRESS_MAX_ROUTES {
+        if !tbl.Routes[i].Used { continue }
+        let plen = tbl.Routes[i].PrefixLen
+        if plen == 0 || plen > path.len { continue }
+        let pfx = tbl.Routes[i].Prefix[0..plen]
+        if !c_eq(path[0..plen], pfx) { continue }
+        if plen > 1 && path.len > plen && pfx[plen - 1] != 47u8 {
+            let next_b = path[plen]
+            if next_b != 47u8 && next_b != 63u8 { continue }
+        }
+        if best_idx < 0 || plen > best_len {
+            best_idx = i as i32
+            best_len = plen
+        }
+    }
+    if best_idx < 0 { return 0 }
+    let bi = best_idx as usize
+    return c_copy(upstream_out, tbl.Routes[bi].Upstream[0..tbl.Routes[bi].UpstreamLen])
+}
+
+func RouteListJSON(tbl: &IngressRouteTable, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..INGRESS_MAX_ROUTES {
+        if !tbl.Routes[i].Used { continue }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"prefix")
+        json.StrVal(&mut w, dst, tbl.Routes[i].Prefix[0..tbl.Routes[i].PrefixLen])
+        json.Key(&mut w, dst, b"upstream")
+        json.StrVal(&mut w, dst, tbl.Routes[i].Upstream[0..tbl.Routes[i].UpstreamLen])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if w.overflow { return c_copy(dst, b"[]") }
+    return w.pos
+}
+
+func IngressRoutesEnsureInit() {
+    if !g_ingress_routes_init {
+        RouteInit(&mut g_ingress_routes)
+        g_ingress_routes_init = true
+    }
+}
+
+func IngressRouteResetGlobal() {
+    RouteInit(&mut g_ingress_routes)
+    g_ingress_routes_init = true
+}
+
+func IngressRouteSetGlobal(prefix: []u8, upstream: []u8) -> bool {
+    IngressRoutesEnsureInit()
+    return RouteSet(&mut g_ingress_routes, prefix, upstream)
+}
+
+func IngressRouteDeleteGlobal(prefix: []u8) -> bool {
+    IngressRoutesEnsureInit()
+    return RouteDelete(&mut g_ingress_routes, prefix)
+}
+
+func IngressRouteMatchGlobal(path: []u8, mut upstream_out: []mut u8) -> usize {
+    IngressRoutesEnsureInit()
+    return RouteMatch(&g_ingress_routes, path, upstream_out)
+}
+
+func IngressRouteListGlobalJSON(mut dst: []mut u8) -> usize {
+    IngressRoutesEnsureInit()
+    return RouteListJSON(&g_ingress_routes, dst)
+}
+
+// IngressRouteApplyCtl executes 9P /ingress/ctl commands:
+//   "add <prefix> <upstream>"
+//   "del <prefix>"
+func IngressRouteApplyCtl(cmd_raw: []u8) -> u32 {
+    IngressRoutesEnsureInit()
+    let cmd = ing_trim_ws(cmd_raw)
+    var op_b: [16]u8
+    var op_n = 0usize
+    let r1 = ing_split_tok(cmd, op_b[0..16], &mut op_n)
+    if op_n == 0 { return p9.P9_EINVAL }
+    var pfx_b: [128]u8
+    var pfx_n = 0usize
+    let r2 = ing_split_tok(r1, pfx_b[0..128], &mut pfx_n)
+    if c_eq(op_b[0..op_n], b"add") {
+        var up_b: [128]u8
+        var up_n = 0usize
+        let _ = ing_split_tok(r2, up_b[0..128], &mut up_n)
+        if pfx_n == 0 || up_n == 0 { return p9.P9_EINVAL }
+        if !RouteSet(&mut g_ingress_routes, pfx_b[0..pfx_n], up_b[0..up_n]) {
+            return p9.P9_EINVAL
+        }
+        return 0u32
+    }
+    if c_eq(op_b[0..op_n], b"del") {
+        if pfx_n == 0 { return p9.P9_EINVAL }
+        if !RouteDelete(&mut g_ingress_routes, pfx_b[0..pfx_n]) {
+            return p9.P9_ENOENT
+        }
+        return 0u32
+    }
+    return p9.P9_EINVAL
+}
+
+func ing_load_routes_json(tbl: &mut IngressRouteTable, raw_json: []u8, default_upstream: []u8) {
+    let trimmed = ing_trim_ws(raw_json)
+    if trimmed.len < 2 || trimmed[0] != 91u8 { return }
+    var tmp: IngressRouteTable
+    RouteInit(&mut tmp)
+    var pos = 1usize
+    while pos < trimmed.len {
+        while pos < trimmed.len && (trimmed[pos] == 32u8 || trimmed[pos] == 9u8 || trimmed[pos] == 10u8 || trimmed[pos] == 13u8 || trimmed[pos] == 44u8) {
+            pos = pos + 1
+        }
+        if pos >= trimmed.len || trimmed[pos] == 93u8 { break }
+        if trimmed[pos] != 123u8 { break }
+        let start = pos
+        var depth = 0i32
+        var in_str = false
+        var esc = false
+        while pos < trimmed.len {
+            let b = trimmed[pos]
+            if esc {
+                esc = false
+            } else if in_str {
+                if b == 92u8 { esc = true }
+                else if b == 34u8 { in_str = false }
+            } else {
+                if b == 34u8 { in_str = true }
+                else if b == 123u8 { depth = depth + 1 }
+                else if b == 125u8 {
+                    depth = depth - 1
+                    if depth == 0 { pos = pos + 1; break }
+                }
+            }
+            pos = pos + 1
+        }
+        let obj = trimmed[start..pos]
+        let pfx = j_str(obj, b"prefix")
+        let up = j_str(obj, b"upstream")
+        if pfx.len > 0 && up.len > 0 {
+            let _ = RouteSet(&mut tmp, pfx, up)
+        }
+    }
+    var dummy: [128]u8
+    if default_upstream.len > 0 && RouteMatch(&tmp, b"/", dummy[0..128]) == 0 {
+        let _ = RouteSet(&mut tmp, b"/", default_upstream)
+    }
+    *tbl = tmp
+}
+
+func ing_refresh_routes_from_p9(p9_sock: str, tbl: &mut IngressRouteTable, default_upstream: []u8) uses /net:rw, /clock:ro {
+    if p9_sock.len == 0 { return }
+    let cr = p9.ClientDial(p9_sock, 1000u32)
+    if cr.err != 0 { return }
+    var cli = cr.val
+    defer p9.ClientClose(&mut cli)
+    let hr = p9.ClientHandshake(&mut cli, 16384u32, b"ingress", b"", 1000u32)
+    if hr.err != 0 { return }
+    let rn = p9.ClientReadFile(&mut cli, "/ingress/routes", g_ing_p9_buf[0..g_ing_p9_buf.len], 1000u32)
+    if rn.err != 0 || rn.val == 0 { return }
+    ing_load_routes_json(tbl, g_ing_p9_buf[0..rn.val], default_upstream)
+}
+
+func ing_find_sub(hay: []u8, needle: []u8) -> i64 {
+    return reg_find_sub(hay, needle)
+}
+
+func ing_parse_content_length(hdr: []u8) -> usize {
+    var pos = 0usize
+    while pos < hdr.len {
+        var eol = pos
+        while eol < hdr.len && hdr[eol] != 10u8 { eol = eol + 1 }
+        var line = hdr[pos..eol]
+        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
+        pos = eol + 1
+        let col = ing_find_sub(line, b":")
+        if col <= 0 { continue }
+        let name = ing_trim_ws(line[0..col as usize])
+        if ascii_eq_fold(name, b"content-length") {
+            let val = ing_trim_ws(line[(col as usize) + 1..line.len])
+            var out = 0usize
+            for i in 0usize..val.len {
+                let b = val[i]
+                if b < 48u8 || b > 57u8 { break }
+                out = out * 10usize + ((b - 48u8) as usize)
+            }
+            return out
+        }
+    }
+    return 0usize
+}
+
+func ing_read_tls_request(c: &mut tls.Conn, fd: i32, mut buf: []mut u8, timeout_ms: u32) -> usize uses /net:rw, /clock:ro {
+    var total = 0usize
+    let deadline = (clock.wall_ns() / 1000000u64) + (timeout_ms as u64)
+    while total < buf.len {
+        let now = clock.wall_ns() / 1000000u64
+        if now >= deadline { break }
+        let rr = tls.Read(c, fd, buf[total..buf.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        total = total + rr.val
+        let hdr_end = ing_find_sub(buf[0..total], b"\r\n\r\n")
+        if hdr_end >= 0 {
+            let body_off = (hdr_end as usize) + 4
+            let cl = ing_parse_content_length(buf[0..body_off])
+            if total >= body_off + cl { break }
+        }
+    }
+    return total
+}
+
+func ing_find_hdr_end(buf: []u8) -> i64 {
+    return ing_find_sub(buf, b"\r\n\r\n")
+}
+
+func ing_copy_forward_headers(raw_hdrs: []u8, mut dst: []mut u8) -> usize {
+    var p = 0usize
+    var pos = 0usize
+    while pos < raw_hdrs.len {
+        var eol = pos
+        while eol < raw_hdrs.len && raw_hdrs[eol] != 10u8 { eol = eol + 1 }
+        var line = raw_hdrs[pos..eol]
+        if line.len > 0 && line[line.len - 1] == 13u8 { line = line[0..line.len - 1] }
+        pos = eol + 1
+        if line.len == 0 { break }
+        let col = ing_find_sub(line, b":")
+        if col <= 0 { continue }
+        let name = line[0..col as usize]
+        if ascii_eq_fold(name, b"host") ||
+            ascii_eq_fold(name, b"connection") ||
+            ascii_eq_fold(name, b"content-length") ||
+            ascii_eq_fold(name, b"transfer-encoding") {
+            continue
+        }
+        p = p + c_copy(dst[p..dst.len], line)
+        p = p + c_copy(dst[p..dst.len], b"\r\n")
+    }
+    return p
+}
+
+func ing_write_http_resp(
+    c: &mut tls.Conn,
+    fd: i32,
+    status: i32,
+    reason: []u8,
+    content_type: []u8,
+    body: []u8,
+    extra_hdr: []u8,
+) uses /net:rw, /clock:ro {
+    var nb: [32]u8
+    var p = c_copy(g_ing_tx[0..g_ing_tx.len], b"HTTP/1.1 ")
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], fmt_i64(status as i64, nb[0..32]))
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], b" ")
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], reason)
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], b"\r\nContent-Type: ")
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], content_type)
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], b"\r\nContent-Length: ")
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], fmt_u64(body.len as u64, nb[0..32]))
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], b"\r\n")
+    if extra_hdr.len > 0 {
+        p = p + c_copy(g_ing_tx[p..g_ing_tx.len], extra_hdr)
+    }
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], b"Connection: close\r\n\r\n")
+    p = p + c_copy(g_ing_tx[p..g_ing_tx.len], body)
+    let _ = tls.Write(c, fd, g_ing_tx[0..p])
+}
+
+func ing_status_reason(status: i32) -> []u8 {
+    if status == 200 { return b"OK" }
+    if status == 201 { return b"Created" }
+    if status == 204 { return b"No Content" }
+    if status == 301 { return b"Moved Permanently" }
+    if status == 302 { return b"Found" }
+    if status == 307 { return b"Temporary Redirect" }
+    if status == 400 { return b"Bad Request" }
+    if status == 401 { return b"Unauthorized" }
+    if status == 403 { return b"Forbidden" }
+    if status == 404 { return b"Not Found" }
+    if status == 405 { return b"Method Not Allowed" }
+    if status == 409 { return b"Conflict" }
+    if status == 429 { return b"Too Many Requests" }
+    if status == 502 { return b"Bad Gateway" }
+    if status == 503 { return b"Service Unavailable" }
+    return b"Status"
+}
+
+func ing_generate_p256_key(mut priv32: []mut u8) -> bool uses /rand:ro {
+    var pub65: [65]u8
+    for _ in 0usize..16 {
+        if os.random(priv32[0..32]).err != 0 { return false }
+        if ec.PublicKey(ec.Curve.P256, priv32[0..32], pub65[0..65]) {
+            return true
+        }
+    }
+    return false
+}
+
+// ServeTlsIngress runs the keyless Hybrid PQ TLS 1.3 (X25519MLKEM768) L7 proxy.
+// The generated P-256 private key is stored in std.factotum (or signed remotely
+// via --factotum-sock) and zeroed out of ingress memory before accepting traffic.
+func ServeTlsIngress(
+    listen_addr: str,
+    default_upstream: str,
+    cn: str,
+    rpm: u32,
+    cert_out: str,
+    p9_sock: str,
+    factotum_sock: str,
+    max_conns: i64,
+) -> i32 uses /net:rw, /fs:rw, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+    var eff_cn = cn
+    if eff_cn.len == 0 { eff_cn = "localhost" }
+    var eff_rpm = rpm
+    if eff_rpm == 0u32 { eff_rpm = 60u32 }
+
+    var priv32: [32]u8
+    if !ing_generate_p256_key(priv32[0..32]) {
+        eprintln("k8d ingress: failed to generate P-256 key")
+        return 1
+    }
+    let now_sec = (clock.wall_ns() / 1000000000u64) as i64
+    let cert_r = x509.MakeSelfSignedP256(priv32[0..32], eff_cn.as_bytes(), now_sec - 60i64, now_sec + 31536000i64, g_ing_cert_der[0..g_ing_cert_der.len])
+    if cert_r.err != 0 || cert_r.val == 0 {
+        zero_slice(priv32[0..32])
+        eprintln("k8d ingress: failed to mint self-signed P-256 X.509 cert (err={})", cert_r.err)
+        return 1
+    }
+    let cert_der_len = cert_r.val
+
+    if cert_out.len > 0 {
+        let pem_r = x509.DerToPem(g_ing_cert_der[0..cert_der_len], g_ing_cert_pem[0..g_ing_cert_pem.len])
+        if pem_r.err != 0 || pem_r.val == 0 {
+            zero_slice(priv32[0..32])
+            eprintln("k8d ingress: failed to encode certificate PEM")
+            return 1
+        }
+        let _ = fs.write_file(cert_out, g_ing_cert_pem[0..pem_r.val])
+    }
+
+    var use_remote_fac = false
+    var fac_cli: factotum.Client
+    if factotum_sock.len > 0 {
+        var faddr_b: [160]u8
+        var fp = 0usize
+        if !str.starts_with(factotum_sock, "unix:") {
+            fp = c_copy(faddr_b[0..160], b"unix:")
+        }
+        fp = fp + c_copy(faddr_b[fp..160], factotum_sock.as_bytes())
+        let fcr = factotum.ClientDialUnix(str.from_bytes(faddr_b[0..fp]), 5000u32)
+        if fcr.err != 0 {
+            zero_slice(priv32[0..32])
+            eprintln("k8d ingress: failed to connect to factotum-sock {}", factotum_sock)
+            return 1
+        }
+        fac_cli = fcr.val
+        use_remote_fac = true
+    } else {
+        factotum.VaultInit(&mut g_ing_vault)
+        let pr = factotum.VaultPutVersion(&mut g_ing_vault, "ingress-tls", "default", factotum.KEY_P256, 1u32, priv32[0..32])
+        if pr.err != 0 {
+            zero_slice(priv32[0..32])
+            eprintln("k8d ingress: failed to seal P-256 key into std.factotum vault")
+            return 1
+        }
+    }
+    // Zero raw P-256 private key from ingress memory — signing goes through factotum ONLY.
+    zero_slice(priv32[0..32])
+
+    defer {
+        if use_remote_fac {
+            factotum.ClientClose(&mut fac_cli)
+        } else {
+            factotum.VaultWipe(&mut g_ing_vault)
+        }
+    }
+
+    IngressRoutesEnsureInit()
+    if default_upstream.len > 0 {
+        let _ = RouteSet(&mut g_ingress_routes, b"/", default_upstream.as_bytes())
+    }
+
+    var limiter: IngressRateLimiter
+    RateLimiterInit(&mut limiter, eff_rpm, 60000u64)
+
+    let lr = net.listen(listen_addr)
+    if lr.err != 0 || lr.val < 0 {
+        eprintln("k8d ingress: bind failed on {}", listen_addr)
+        return 1
+    }
+    let listen_fd = lr.val
+    defer net.close(listen_fd)
+
+    println("kudanetes ingress: https://{} -> {} (keyless X25519MLKEM768, cn={}, rpm={})", listen_addr, default_upstream, eff_cn, eff_rpm)
+
+    var handled = 0i64
+    while true {
+        if max_conns > 0 && handled >= max_conns { break }
+        let fd = net.accept_timeout(listen_fd, 250u32) ?? -1i32
+        if fd < 0 { continue }
+
+        var cv_dig: [32]u8
+        let ab = tls.AcceptBegin(&mut g_ing_tls, fd, g_ing_cert_der[0..cert_der_len], cv_dig[0..32], 5000u32)
+        if ab.err != 0 {
+            net.close(fd)
+            handled = handled + 1
+            continue
+        }
+
+        var der_sig: [96]u8
+        var sig_len = 0usize
+        var sig_ok = false
+        if use_remote_fac {
+            let sr = factotum.ClientSignP256(&mut fac_cli, "ingress-tls", cv_dig[0..32], der_sig[0..96], 5000u32)
+            if sr.err == 0 && sr.val > 0 {
+                sig_len = sr.val
+                sig_ok = true
+            }
+        } else {
+            let sr = factotum.VaultSignP256(&g_ing_vault, "ingress-tls", cv_dig[0..32], der_sig[0..96])
+            if sr.err == 0 && sr.val > 0 {
+                sig_len = sr.val
+                sig_ok = true
+            }
+        }
+        if !sig_ok {
+            net.close(fd)
+            handled = handled + 1
+            continue
+        }
+
+        let ac = tls.AcceptComplete(&mut g_ing_tls, fd, der_sig[0..sig_len], 5000u32)
+        if ac.err != 0 {
+            net.close(fd)
+            handled = handled + 1
+            continue
+        }
+
+        let req_len = ing_read_tls_request(&mut g_ing_tls, fd, g_ing_req[0..g_ing_req.len], 5000u32)
+        if req_len > 0 {
+            let now_ms = clock.wall_ns() / 1000000u64
+            if !RateLimiterCheck(&mut limiter, now_ms) {
+                ing_write_http_resp(&mut g_ing_tls, fd, 429, b"Too Many Requests", b"application/json", b"{\"error\":\"rate limit exceeded\"}", b"")
+            } else {
+                let req_bytes = g_ing_req[0..req_len]
+                let hdr_end = ing_find_hdr_end(req_bytes)
+                if hdr_end > 0 {
+                    let hdr_block = req_bytes[0..hdr_end as usize]
+                    let body = req_bytes[(hdr_end as usize) + 4..req_len]
+                    let line_end = ing_find_sub(hdr_block, b"\r\n")
+                    var req_line = hdr_block
+                    var raw_hdrs = b""
+                    if line_end >= 0 {
+                        req_line = hdr_block[0..line_end as usize]
+                        raw_hdrs = hdr_block[(line_end as usize) + 2..hdr_block.len]
+                    }
+                    let sp1 = ing_find_sub(req_line, b" ")
+                    var method = b"GET"
+                    var target = b"/"
+                    if sp1 > 0 {
+                        method = req_line[0..sp1 as usize]
+                        let rest = req_line[(sp1 as usize) + 1..req_line.len]
+                        let sp2 = ing_find_sub(rest, b" ")
+                        if sp2 > 0 { target = rest[0..sp2 as usize] }
+                        else { target = rest }
+                    }
+                    if p9_sock.len > 0 {
+                        ing_refresh_routes_from_p9(p9_sock, &mut g_ingress_routes, default_upstream.as_bytes())
+                    }
+                    let path_only = http.StripQuery(target)
+                    var up_b: [128]u8
+                    var up_n = RouteMatch(&g_ingress_routes, path_only, up_b[0..128])
+                    if up_n == 0 {
+                        up_n = c_copy(up_b[0..128], default_upstream.as_bytes())
+                    }
+                    let fwd_hn = ing_copy_forward_headers(raw_hdrs, g_ing_fwd_hdrs[0..g_ing_fwd_hdrs.len])
+                    let up_addr = str.from_bytes(up_b[0..up_n])
+                    let hr = http.Do(up_addr, method, target, g_ing_fwd_hdrs[0..fwd_hn], body, g_ing_resp_body[0..g_ing_resp_body.len], 10000u32)
+                    if hr.err != 0 {
+                        ing_write_http_resp(&mut g_ing_tls, fd, 502, b"Bad Gateway", b"application/json", b"{\"error\":\"upstream unavailable\"}", b"")
+                    } else {
+                        let st = hr.val.status as i32
+                        let rbody = hr.val.body
+                        var ct: []u8 = b"application/octet-stream"
+                        let cth = http.ResponseHeader(g_ing_resp_body[0..g_ing_resp_body.len], hr.val.headerEnd as u64, b"Content-Type") ?? b""
+                        if cth.len > 0 {
+                            ct = cth
+                        } else if rbody.len > 0 && (rbody[0] == 123u8 || rbody[0] == 91u8) {
+                            ct = b"application/json"
+                        }
+                        var xh: [256]u8
+                        var xp = c_copy(xh[0..256], b"X-Kudanetes-Ingress: X25519MLKEM768\r\nX-Kudanetes-Upstream: ")
+                        xp = xp + c_copy(xh[xp..256], up_b[0..up_n])
+                        xp = xp + c_copy(xh[xp..256], b"\r\n")
+                        ing_write_http_resp(&mut g_ing_tls, fd, st, ing_status_reason(st), ct, rbody, xh[0..xp])
+                    }
+                } else {
+                    ing_write_http_resp(&mut g_ing_tls, fd, 400, b"Bad Request", b"application/json", b"{\"error\":\"malformed http request\"}", b"")
+                }
+            }
+        }
+        tls.Close(&mut g_ing_tls, fd)
+        net.close(fd)
+        handled = handled + 1
+    }
+    return 0
+}

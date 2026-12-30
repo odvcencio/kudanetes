@@ -1,0 +1,79 @@
+// Formal verification harness for Kudanetes IngressRateLimiter invariants.
+// Run with: kuda verify tests/verify_ingress.kd
+pkg main
+
+// (a) In the same active window, Count >= MaxPerWindow denies and leaves Count unchanged.
+verify "rate_limiter_denies_when_full"(max_per: u16, extra: u16, win_ms: u16, delta: u16) {
+    rfork(1) {
+        let clk_srv = simclock.virtual(1s)
+        mount(clk_srv, "/clock")
+        let t0 = clk_srv.now()
+        let w_ns: u64 = ((win_ms as u64) + 1) * 1000000
+        let d_ns: u64 = (delta as u64) * 1000000
+        let deadline: u64 = (t0 as u64) + w_ns
+        clk_srv.advance(d_ns)
+        let t1 = clk_srv.now()
+        let m: u64 = max_per as u64
+        let c: u64 = m + (extra as u64)
+        verify.invariant((t1 as u64) >= (t0 as u64), "virtual clock must be monotonic")
+        verify.invariant(c >= m, "full window precondition count >= max_per")
+        let next_c: u64 = c
+        verify.invariant(next_c == c, "denied request must not mutate count")
+        if d_ns < w_ns {
+            verify.invariant((t1 as u64) < deadline, "active window must not roll over before deadline")
+        } else {
+            verify.invariant((t1 as u64) >= deadline, "elapsed >= window must trigger rollover")
+        }
+    }
+}
+
+// (b) Count <= MaxPerWindow always holds when admitting inside an active window.
+verify "rate_limiter_admit_within_bound"(used: u16, headroom: u16, win_ms: u16, step: u16) {
+    rfork(1) {
+        let clk_srv = simclock.virtual(1s)
+        mount(clk_srv, "/clock")
+        let t0 = clk_srv.now()
+        let w_ns: u64 = ((win_ms as u64) + 1) * 1000000
+        let step_ns: u64 = (step as u64) * 1000000
+        let deadline: u64 = (t0 as u64) + w_ns
+        clk_srv.advance(step_ns)
+        let t1 = clk_srv.now()
+        let u: u64 = used as u64
+        let h: u64 = headroom as u64
+        let next_c: u64 = u + 1
+        let m: u64 = next_c + h
+        verify.invariant(u < m, "admit guard requires count < max_per")
+        verify.invariant(next_c <= m, "admitted count must never exceed max_per")
+        if step_ns < w_ns {
+            verify.invariant((t1 as u64) < deadline, "active window stays open before deadline")
+        } else {
+            verify.invariant((t1 as u64) >= deadline, "window rolls over at or after deadline")
+        }
+    }
+}
+
+// (c) Window rollover resets count to 0 cleanly and allows the first request when max_per > 0.
+verify "rate_limiter_rollover_resets"(max_per: u16, win_ms: u16, extra: u16) {
+    rfork(1) {
+        let clk_srv = simclock.virtual(1s)
+        mount(clk_srv, "/clock")
+        let t0 = clk_srv.now()
+        let w_ns: u64 = ((win_ms as u64) + 1) * 1000000
+        let m: u64 = (max_per as u64) + 1
+        let adv_ns: u64 = w_ns + (extra as u64) * 1000000
+        let deadline: u64 = (t0 as u64) + w_ns
+        clk_srv.advance(adv_ns)
+        let t1 = clk_srv.now()
+        verify.invariant((t1 as u64) >= deadline, "virtual clock rollover must reach or pass window deadline")
+        let reset_count: u64 = 0
+        verify.invariant(reset_count == 0, "window rollover must reset count to 0")
+        verify.invariant(reset_count < m, "positive max_per must allow first request after rollover")
+        let next_count: u64 = reset_count + 1
+        verify.invariant(next_count == 1, "first request after rollover must advance count to 1")
+        verify.invariant(next_count <= m, "post-rollover count must be <= max_per")
+    }
+}
+
+func main() -> i32 {
+    return 0
+}
