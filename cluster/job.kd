@@ -77,6 +77,19 @@ struct JobSpec {
     P9MountAddrLen: usize,
     P9MountRW: bool,
     Limits: JobLimits,
+    HasFederation: bool,
+    FedRegions: [4][64]u8,
+    FedRegionLens: [4]usize,
+    FedRegionCount: usize,
+    FedTier: [32]u8,
+    FedTierLen: usize,
+    FedMaxCostMicros: i64,
+    FedDataStrict: bool,
+    FedIsolationMin: [32]u8,
+    FedIsolationMinLen: usize,
+    FedSpillover: bool,
+    OriginArtifact: [256]u8,
+    OriginArtifactLen: usize,
     Secrets: [8][128]u8,
     SecretLens: [8]usize,
     SecretCount: usize,
@@ -122,6 +135,14 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     job.AllowlistLen = 0
     job.BudgetMicros = 0
     job.HasRace = false
+    job.HasFederation = false
+    job.FedRegionCount = 0
+    job.FedTierLen = 0
+    job.FedMaxCostMicros = 0i64
+    job.FedDataStrict = false
+    job.FedIsolationMinLen = 0
+    job.FedSpillover = false
+    job.OriginArtifactLen = 0
     job.SecretCount = 0
     job.StepCount = 0
     job.EdgeCount = 0
@@ -176,6 +197,47 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
         if nf > 0 { job.Limits.Nofile = nf as u64 }
         let fs_mb = j_i64(lobj, b"fsize_mb", 0i64)
         if fs_mb > 0 { job.Limits.FsizeMb = fs_mb as u64 }
+    }
+    let oa = j_str(raw, b"origin_artifact")
+    if oa.len > 0 {
+        job.OriginArtifactLen = json_unescape_copy(oa, job.OriginArtifact[0..256])
+    }
+    let fedf = json.Field(raw, b"federation")
+    if fedf.err == 0 && fedf.val.start < raw.len && raw[fedf.val.start] == 123u8 {
+        let fobj = raw[fedf.val.start..fedf.val.end]
+        job.HasFederation = true
+        let fregs = json.Field(fobj, b"regions")
+        if fregs.err == 0 && fregs.val.start < fobj.len && fobj[fregs.val.start] == 91u8 {
+            var rp = json.SkipWs(fobj, fregs.val.start + 1)
+            while rp < fregs.val.end && fobj[rp] != 93u8 && job.FedRegionCount < 4 {
+                if fobj[rp] == 44u8 {
+                    rp = json.SkipWs(fobj, rp + 1)
+                    continue
+                }
+                let rrv = json.ReadValue(fobj, rp)
+                if rrv.err != 0 { break }
+                let ritem = strip_quotes(fobj[rrv.val.start..rrv.val.end])
+                if ritem.len > 0 {
+                    let ri = job.FedRegionCount
+                    job.FedRegionLens[ri] = json_unescape_copy(ritem, job.FedRegions[ri][0..64])
+                    job.FedRegionCount = ri + 1
+                }
+                rp = json.SkipWs(fobj, rrv.val.end)
+            }
+        }
+        let ftier = j_str(fobj, b"tier")
+        if ftier.len > 0 {
+            job.FedTierLen = json_unescape_copy(ftier, job.FedTier[0..32])
+        }
+        let fmc = j_i64(fobj, b"max_cost_micros", 0i64)
+        if fmc > 0 { job.FedMaxCostMicros = fmc }
+        let fdl = j_str(fobj, b"data_locality")
+        if c_eq(fdl, b"strict") { job.FedDataStrict = true }
+        let fiso = j_str(fobj, b"isolation_min")
+        if fiso.len > 0 {
+            job.FedIsolationMinLen = json_unescape_copy(fiso, job.FedIsolationMin[0..32])
+        }
+        job.FedSpillover = c_eq(j_str(fobj, b"spillover"), b"true")
     }
     let secf = json.Field(raw, b"secrets")
     if secf.err == 0 && secf.val.start < raw.len && raw[secf.val.start] == 91u8 {

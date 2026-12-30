@@ -1,5 +1,5 @@
 // Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over POST /mcp.
-// Exposes 20 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, secret, cron, and gateway primitives directly to
+// Exposes 22 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, secret, cron, federation, and gateway primitives directly to
 // orchestrator agents with zero external glue code.
 pkg cluster
 
@@ -94,6 +94,8 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"exec_in_actor", b"Execute a command argv array inside an actor CoW workspace.", b"{\"type\":\"object\",\"properties\":{\"actor_id\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"actor_id\",\"argv\"]}")
     mcp_add_tool_desc(&mut w, dst, b"list_secrets", b"List scoped workload secret metadata (names, namespaces, SHA-256 digests; never exposes raw values).", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"list_cron_jobs", b"List scheduled CronJobs and their intervals, images, and last run status.", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_fed_peers", b"List registered federated peer clusters, regions, tiers, cost rates, health, and CA CNs.", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_fed_dispatch", b"Dispatch a federated kudanetes.io/v1alpha1 Job across peered clusters over Hybrid PQ mTLS.", b"{\"type\":\"object\",\"properties\":{\"job\":{\"type\":\"object\"}},\"required\":[\"job\"]}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -151,7 +153,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.19.0")
+        json.StrVal(&mut w, resp_out, b"0.20.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -412,6 +414,20 @@ func HandleMCPRequest(
         if c_eq(tname, b"list_cron_jobs") {
             let n = WriteResourceJSON(t, "crons", g_mcp_inner[0..g_mcp_inner.len])
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_fed_peers") {
+            let n = FedPeersJSON(g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..n], false)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_fed_dispatch") {
+            let jf = json.Field(args, b"job")
+            var jraw = args
+            if jf.err == 0 { jraw = args[jf.val.start..jf.val.end] }
+            let rc = SubmitJobJSON(cluster_dir, t, jraw, now_ms, g_mcp_inner[0..g_mcp_inner.len])
+            let plen = cstr_len(g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..plen], rc != 0)
             return w.pos
         }
         if c_eq(tname, b"run_oneshot_job") {

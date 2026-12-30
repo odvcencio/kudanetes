@@ -130,6 +130,20 @@ func ClientMtlsEnabled() -> bool {
     return g_cli_mtls_enabled
 }
 
+func ClientMtlsReady() -> bool {
+    return g_cli_mtls_ready
+}
+
+func ClientMtlsCertDer() -> []u8 {
+    if !g_cli_mtls_ready { return b"" }
+    return g_cli_cert_der[0..g_cli_cert_der_len]
+}
+
+func ClientMtlsKeyPriv32() -> []u8 {
+    if !g_cli_mtls_ready { return b"" }
+    return g_cli_key_priv32[0..32]
+}
+
 func SetClientMtlsFilesOpt(ca_pem_path: str, cert_pem_path: str, key_path: str, force: bool) -> bool uses /fs:ro {
     ClearClientMtls()
     let can = read_file_bytes(ca_pem_path, g_cli_ca_pem[0..g_cli_ca_pem.len])
@@ -181,26 +195,32 @@ func cli_tls_write_all(fd: i32, data: []u8) -> bool uses /net:rw, /clock:ro {
     return true
 }
 
-func cli_tls_do(
+func cli_tls_do_custom(
     host_port: str,
+    host_hdr: []u8,
     method: []u8,
     path: []u8,
     extra_hdrs: []u8,
     body: []u8,
+    peer_ca_pem: []u8,
+    cli_cert_der: []u8,
+    cli_key_priv32: []u8,
     mut resp_body: []mut u8,
     mut status_out: &mut i32,
     timeout_ms: u32,
 ) -> usize uses /net:rw, /clock:ro, /rand:ro {
-    if !g_cli_mtls_ready { return 0 }
+    *status_out = 0
+    g_cli_resp_hdr_len = 0
+    if peer_ca_pem.len == 0 || cli_cert_der.len == 0 || cli_key_priv32.len != 32 { return 0 }
     let fd = net.dial_timeout(host_port, timeout_ms) ?? -1i32
     if fd < 0 { return 0 }
     let hr = tls.ConnectHybridMtls(
         &mut g_cli_tls,
         fd,
         b"localhost",
-        g_cli_ca_pem[0..g_cli_ca_pem_len],
-        g_cli_cert_der[0..g_cli_cert_der_len],
-        g_cli_key_priv32[0..32],
+        peer_ca_pem,
+        cli_cert_der,
+        cli_key_priv32,
         timeout_ms,
     )
     if hr.err != 0 {
@@ -212,7 +232,7 @@ func cli_tls_do(
     p = p + c_copy(g_cli_req_hdr[p..4096], b" ")
     p = p + c_copy(g_cli_req_hdr[p..4096], path)
     p = p + c_copy(g_cli_req_hdr[p..4096], b" HTTP/1.1\r\nHost: ")
-    p = p + c_copy(g_cli_req_hdr[p..4096], host_port.as_bytes())
+    p = p + c_copy(g_cli_req_hdr[p..4096], host_hdr)
     p = p + c_copy(g_cli_req_hdr[p..4096], b"\r\n")
     if extra_hdrs.len > 0 {
         p = p + c_copy(g_cli_req_hdr[p..4096], extra_hdrs)
@@ -269,6 +289,68 @@ func cli_tls_do(
         body_end = (hdr_end as usize) + cl
     }
     return c_copy(resp_body, g_cli_resp[hdr_end as usize..body_end])
+}
+
+func cli_tls_do(
+    host_port: str,
+    method: []u8,
+    path: []u8,
+    extra_hdrs: []u8,
+    body: []u8,
+    mut resp_body: []mut u8,
+    mut status_out: &mut i32,
+    timeout_ms: u32,
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
+    if !g_cli_mtls_ready { return 0 }
+    return cli_tls_do_custom(
+        host_port,
+        host_port.as_bytes(),
+        method,
+        path,
+        extra_hdrs,
+        body,
+        g_cli_ca_pem[0..g_cli_ca_pem_len],
+        g_cli_cert_der[0..g_cli_cert_der_len],
+        g_cli_key_priv32[0..32],
+        resp_body,
+        status_out,
+        timeout_ms,
+    )
+}
+
+// HttpCallMtlsCustom dials a federated peer over Hybrid PQ (X25519MLKEM768) mTLS,
+// validating the peer against peer_ca_pem while presenting the caller's client cert
+// or short-lived delegated SVID. Preserves Connection: close and Host: localhost.
+func HttpCallMtlsCustom(
+    addr: str,
+    method: []u8,
+    path: []u8,
+    extra_headers: []u8,
+    body: []u8,
+    peer_ca_pem: []u8,
+    cli_cert_der: []u8,
+    cli_key_priv32: []u8,
+    mut resp_body: []mut u8,
+    mut status_out: &mut i32,
+    timeout_ms: u32,
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
+    var hp = addr
+    if str.starts_with(addr, "https://") { hp = str.slice(addr, 8, addr.len) }
+    else if str.starts_with(addr, "http://") { hp = str.slice(addr, 7, addr.len) }
+    return cli_tls_do_custom(
+        hp,
+        b"localhost",
+        method,
+        path,
+        extra_headers,
+        body,
+        peer_ca_pem,
+        cli_cert_der,
+        cli_key_priv32,
+        resp_body,
+        status_out,
+        timeout_ms,
+    )
 }
 
 // HttpCallWithHeadersTimeout performs a single HTTP/1.1 or Hybrid PQ mTLS request
@@ -608,7 +690,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.19.0\"}")
+            let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.20.0\"}")
             gw_close_conn(conn)
             continue
         }

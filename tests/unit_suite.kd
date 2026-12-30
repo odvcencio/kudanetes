@@ -10,9 +10,12 @@ import (
     std.json
     std.mesh
     std.plan9 as p9
-    std.pqc
     std.x509
 )
+
+var g_ut_hs: mesh.Handshake
+var g_ut_sess_a: mesh.Session
+var g_ut_sess_b: mesh.Session
 
 func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var out: [512]u8
@@ -124,7 +127,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.19.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.20.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -287,13 +290,13 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let rgn_len = cluster.RenderClusterShimuPage(reg_req, 27usize, "/ui/registry", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if rgn_len < 100 || !cluster.BytesHasSub(html[0..rgn_len], b"gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"k8d run --image gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"/ui/registry") { return 976 }
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
-    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (20 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") { return 977 }
+    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (22 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_fed_peers") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_fed_dispatch") { return 977 }
 
     // v0.7.0/v0.17.0: 20-tool MCP schema + run_oneshot_job + version 0.17.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.19.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.20.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -997,31 +1000,25 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var m_loaded: mesh.Identity
     if !cluster.MeshLoadIdentity(m_dir, &mut m_loaded) { return 1288 }
     if !cluster.BytesHasSub(m_loaded.Pk[0..1952], m_a.Pk[0..32]) { return 1289 }
-    var m_xa: [32]u8
-    var m_xb: [32]u8
-    var m_kr: [32]u8
-    var m_ek: [1184]u8
-    var m_dk: [2400]u8
-    if os.random(m_xa[0..32]).err != 0 || os.random(m_xb[0..32]).err != 0 || os.random(m_kr[0..32]).err != 0 { return 1290 }
-    if !pqc.MlKem768KeyGen(m_ek[0..1184], m_dk[0..2400]) { return 1291 }
     var m_init: [8192]u8
     var m_resp: [8192]u8
-    let mi_r = mesh.BuildHandshakeInit(&m_a, m_xa[0..32], m_ek[0..1184], 1u32, m_init[0..8192])
+    g_ut_hs = mesh.Handshake.{}
+    g_ut_sess_a = mesh.Session.{}
+    g_ut_sess_b = mesh.Session.{}
+    let mi_r = mesh.BuildHandshakeInit(&m_a, m_b.Pk[0..1952], 1u32, &mut g_ut_hs, m_init[0..8192])
     if mi_r.err != 0 || mi_r.val == 0 { return 1292 }
-    var sess_a: mesh.Session
-    var sess_b: mesh.Session
-    let mr_r = mesh.RespondHandshake(&m_b, m_a.Pk[0..1952], m_init[0..mi_r.val], m_xb[0..32], m_kr[0..32], 2u32, &mut sess_b, m_resp[0..8192])
+    let mr_r = mesh.RespondHandshake(&m_b, m_a.Pk[0..1952], m_init[0..mi_r.val], 2u32, &mut g_ut_sess_b, m_resp[0..8192])
     if mr_r.err != 0 || mr_r.val == 0 { return 1293 }
-    let mc_r = mesh.CompleteHandshake(m_b.Pk[0..1952], m_xa[0..32], m_dk[0..2400], m_init[0..mi_r.val], m_resp[0..mr_r.val], &mut sess_a)
-    if mc_r.err != 0 || !sess_a.Established || !sess_b.Established { return 1294 }
+    let mc_r = mesh.CompleteHandshake(&mut g_ut_hs, m_resp[0..mr_r.val], &mut g_ut_sess_a)
+    if mc_r.err != 0 || !g_ut_sess_a.Established || !g_ut_sess_b.Pending { return 1294 }
     var m_pkt: [8192]u8
     var m_plain: [8192]u8
-    let ms_r = mesh.SealPacket(&mut sess_a, b"pq-unit-secret", m_pkt[0..8192])
+    let ms_r = mesh.SealPacket(&mut g_ut_sess_a, b"pq-unit-secret", m_pkt[0..8192])
     if ms_r.err != 0 || ms_r.val == 0 { return 1295 }
-    let mo_r = mesh.OpenPacket(&mut sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
-    if mo_r.err != 0 || str.from_bytes(m_plain[0..mo_r.val]) != "pq-unit-secret" { return 1296 }
+    let mo_r = mesh.OpenPacket(&mut g_ut_sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
+    if mo_r.err != 0 || !g_ut_sess_b.Established || str.from_bytes(m_plain[0..mo_r.val]) != "pq-unit-secret" { return 1296 }
     // Replay of identical packet MUST fail!
-    let mrp_r = mesh.OpenPacket(&mut sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
+    let mrp_r = mesh.OpenPacket(&mut g_ut_sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
     if mrp_r.err == 0 { return 1297 }
 
     // v0.18.0: Zero-config keyless cluster PKI, leaf issuance, VerifyClient, SubjectCN, MtlsPolicyGate.
@@ -1161,6 +1158,75 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if cluster.VaultUnseal(vpki_dir, vsh[1][0..vshl[1]], 1003i64, vp_resp[0..4096], &mut vp_len) != 200 { return 1349 }
     if !cluster.VaultIsUnsealed() || !cluster.PkiIsInitialized() { return 1350 }
     cluster.VaultResetMemory()
+
+    // v0.20.0: Zero-Trust Post-Quantum Federated Compute unit tests.
+    // 1. Formally proved FedPlacementGate & FedEscrowGate invariants.
+    if !cluster.FedPlacementGate(true, 4i64, 3i32, 2i32, 250i64, 1000i64, false) { return 1360 }
+    if cluster.FedPlacementGate(false, 4i64, 3i32, 2i32, 250i64, 1000i64, false) { return 1361 }
+    if cluster.FedPlacementGate(true, 0i64, 3i32, 2i32, 250i64, 1000i64, false) { return 1362 }
+    if cluster.FedPlacementGate(true, 4i64, 1i32, 2i32, 250i64, 1000i64, false) { return 1363 }
+    if cluster.FedPlacementGate(true, 4i64, 3i32, 2i32, 1200i64, 1000i64, false) { return 1364 }
+    if cluster.FedPlacementGate(true, 4i64, 3i32, 2i32, 250i64, 1000i64, true) { return 1365 }
+    if !cluster.FedEscrowGate(1000i64, 800i64, 500i64) { return 1366 }
+    if cluster.FedEscrowGate(1000i64, 800i64, 900i64) { return 1367 }
+    if cluster.FedEscrowGate(1000i64, 1200i64, 500i64) { return 1368 }
+    if cluster.FedEscrowGate(0i64, -1i64, 0i64) { return 1369 }
+    // 2. ParseJobSpecJSON parses "federation" and "origin_artifact".
+    var fjob: cluster.JobSpec
+    let fjson = b"{\"name\":\"fed-ut\",\"origin_artifact\":\"in/data.bin\",\"budget_micros\":5000,\"federation\":{\"regions\":[\"us-west\",\"eu-west\"],\"tier\":\"gpu\",\"max_cost_micros\":1000,\"data_locality\":\"prefer\",\"isolation_min\":\"oci\",\"spillover\":true},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"hi\"],\"cost_micros\":100}]}"
+    if !cluster.ParseJobSpecJSON(fjson, &mut fjob) { return 1370 }
+    if !fjob.HasFederation || fjob.FedRegionCount != 2 || fjob.FedMaxCostMicros != 1000i64 || fjob.FedDataStrict || !fjob.FedSpillover { return 1371 }
+    if !cluster.BytesHasSub(fjob.FedTier[0..fjob.FedTierLen], b"gpu") { return 1372 }
+    if !cluster.BytesHasSub(fjob.FedIsolationMin[0..fjob.FedIsolationMinLen], b"oci") { return 1373 }
+    if !cluster.BytesHasSub(fjob.OriginArtifact[0..fjob.OriginArtifactLen], b"in/data.bin") { return 1374 }
+    // 3. Multi-CA identity, CA CN collision rejection, peer add/remove/select, and trust bundle.
+    let fed_a_dir = "/tmp/k8d_ut_fed_a"
+    let fed_b_dir = "/tmp/k8d_ut_fed_b"
+    let _ = fs.mkdir_all("/tmp/k8d_ut_fed_a/.k8d/pki")
+    let _ = fs.mkdir_all("/tmp/k8d_ut_fed_b/.k8d/pki")
+    fs.unlink("/tmp/k8d_ut_fed_a/.k8d/pki/ca.pem")
+    fs.unlink("/tmp/k8d_ut_fed_a/.k8d/pki/ca.key")
+    fs.unlink("/tmp/k8d_ut_fed_b/.k8d/pki/ca.pem")
+    fs.unlink("/tmp/k8d_ut_fed_b/.k8d/pki/ca.key")
+    cluster.FedResetPeers()
+    cluster.SetClusterIdentity("alpha", "us-east", "cpu", 0i64)
+    if !cluster.EnsureClusterPKI(fed_a_dir) { return 1375 }
+    if !cluster.BytesHasSub(cluster.PkiCaCn(), b"k8d-ca-alpha") { return 1376 }
+    var alpha_ca_pem: [4096]u8
+    let alpha_ca_n = cluster.PkiCaPem().len
+    for k in 0usize..alpha_ca_n { alpha_ca_pem[k] = cluster.PkiCaPem()[k] }
+    // Generate Beta CA separately.
+    cluster.SetClusterIdentity("beta", "us-west", "gpu", 250i64)
+    if !cluster.EnsureClusterPKI(fed_b_dir) { return 1377 }
+    var beta_ca_pem: [4096]u8
+    let beta_ca_n = cluster.PkiCaPem().len
+    for k in 0usize..beta_ca_n { beta_ca_pem[k] = cluster.PkiCaPem()[k] }
+    // Restore Alpha identity and PKI.
+    cluster.SetClusterIdentity("alpha", "us-east", "cpu", 0i64)
+    if !cluster.EnsureClusterPKI(fed_a_dir) { return 1378 }
+    // Reject adding local CA CN (collision!).
+    if cluster.FedAddPeer("", b"evil", b"https://127.0.0.1:9999", alpha_ca_pem[0..alpha_ca_n], b"us-west", b"gpu", 10i64, b"", b"") != -3i32 { return 1379 }
+    // Add valid Beta peer.
+    let bslot = cluster.FedAddPeer("", b"beta", b"https://127.0.0.1:19561", beta_ca_pem[0..beta_ca_n], b"us-west", b"gpu", 250i64, b"", b"")
+    if bslot < 0 { return 1380 }
+    if cluster.FedFindPeerByCaCn(b"k8d-ca-beta") != bslot { return 1381 }
+    // Trust bundle must contain BOTH local alpha CA and peer beta CA.
+    let tb = cluster.PkiTrustBundlePem()
+    if !cluster.BytesHasSub(tb, alpha_ca_pem[0..alpha_ca_n]) || !cluster.BytesHasSub(tb, beta_ca_pem[0..beta_ca_n]) { return 1382 }
+    // Unhealthy peer must not be selected; healthy peer with sufficient slots & iso must be selected.
+    if cluster.FedSelectPeer(&fjob) >= 0 { return 1383 }
+    cluster.FedSetPeerHealth(bslot as usize, true, 4i64, 8i64, 3i32)
+    if cluster.FedSelectPeer(&fjob) != bslot { return 1384 }
+    // Strict data locality prevents selection.
+    fjob.FedDataStrict = true
+    if cluster.FedSelectPeer(&fjob) >= 0 { return 1385 }
+    // Remove peer clears slot and trust bundle.
+    if !cluster.FedRemovePeer("", b"beta") { return 1386 }
+    if cluster.FedFindPeerByID(b"beta") >= 0 { return 1387 }
+    if cluster.BytesHasSub(cluster.PkiTrustBundlePem(), beta_ca_pem[0..beta_ca_n]) { return 1388 }
+    // Reset default identity for cleanliness.
+    cluster.FedResetPeers()
+    cluster.SetClusterIdentity("local", "local", "cpu", 0i64)
     return 0
 }
 

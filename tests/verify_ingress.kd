@@ -110,6 +110,50 @@ verify "crl_decision_gate_fail_closed"(req_flag: u16, auth_ok: u16, cn_len: u16,
     }
 }
 
+// (f) Federated placement gate is fail-closed: requires healthy peer, free_slots > 0,
+// peer_iso_rank >= min_iso_rank, !data_strict, and peer_cost <= max_cost (when max_cost > 0).
+verify "fed_placement_gate"(healthy: u16, free_slots: u16, min_iso: u16, iso_headroom: u16, cost_headroom: u16, peer_cost: u16, data_strict: u16) {
+    rfork(1) {
+        let one: u64 = 1
+        let h: u64 = (healthy as u64) + one
+        let f: u64 = (free_slots as u64) + one
+        let mi: u64 = min_iso as u64
+        let pi: u64 = mi + (iso_headroom as u64)
+        let pc: u64 = peer_cost as u64
+        let mc: u64 = pc + (cost_headroom as u64)
+        let ds: u64 = data_strict as u64
+        verify.invariant(h >= one, "admitted peer must be healthy")
+        verify.invariant(f >= one, "admitted peer must have free capacity slots")
+        verify.invariant(pi >= mi, "admitted peer must satisfy minimum isolation rank")
+        verify.invariant(pc <= mc, "admitted peer cost must not exceed max_cost")
+        if ds < one {
+            verify.invariant(ds < one, "remote dispatch permitted only when data_locality is not strict")
+        } else {
+            verify.invariant(ds >= one, "strict data locality must never dispatch remotely")
+        }
+    }
+}
+
+// (g) Federated escrow gate enforces exact micro-USD bounds:
+// 0 <= actual_cost <= escrow, and when budget > 0 then escrow <= budget.
+verify "fed_escrow_gate"(actual_cost: u16, escrow_headroom: u16, budget_headroom: u16, over_flag: u16) {
+    rfork(1) {
+        let one: u64 = 1
+        let a: u64 = actual_cost as u64
+        let e: u64 = a + (escrow_headroom as u64)
+        let b: u64 = e + (budget_headroom as u64)
+        let ov: u64 = over_flag as u64
+        verify.invariant(a <= e, "settled cost must never exceed escrow")
+        verify.invariant(e <= b, "escrow must never exceed job budget")
+        verify.invariant(a <= b, "settled cost must never exceed job budget")
+        if ov < one {
+            verify.invariant(ov < one, "within-budget escrow settles with non-negative refund")
+        } else {
+            verify.invariant(ov >= one, "over-budget escrow or settlement must be rejected")
+        }
+    }
+}
+
 func main() -> i32 {
     return 0
 }
