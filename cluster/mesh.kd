@@ -6,7 +6,6 @@ import (
     std.hex
     std.json
     std.mesh
-    std.pqc
 )
 
 const (
@@ -20,6 +19,8 @@ const (
 var g_mesh_id: mesh.Identity
 var g_mesh_peer_pk: [1952]u8
 var g_mesh_sess: mesh.Session
+var g_mesh_next_sess: mesh.Session
+var g_mesh_hs: mesh.Handshake
 var g_mesh_rx: [8192]u8
 var g_mesh_tx: [8192]u8
 var g_mesh_init_pkt: [8192]u8
@@ -202,31 +203,21 @@ func MeshListen(
         let peer_addr = str.from_bytes(g_mesh_addr[0..addr_len])
 
         // Try responding to a handshake init packet first.
-        var x_sk: [32]u8
-        var kem_rnd: [32]u8
-        if os.random(x_sk[0..32]).err == 0 && os.random(kem_rnd[0..32]).err == 0 {
-            var next_sess: mesh.Session
-            let hr = mesh.RespondHandshake(
-                &g_mesh_id,
-                g_mesh_peer_pk[0..MESH_PK_LEN],
-                pkt,
-                x_sk[0..32],
-                kem_rnd[0..32],
-                (served as u32) + 2u32,
-                &mut next_sess,
-                g_mesh_resp_pkt[0..MESH_PKT_CAP],
-            )
-            zero_slice(x_sk[0..32])
-            zero_slice(kem_rnd[0..32])
-            if hr.err == 0 && hr.val > 0 {
-                g_mesh_sess = next_sess
-                has_sess = true
-                let _ = mesh.UdpSendPacket(fd, peer_addr, g_mesh_resp_pkt[0..hr.val])
-                continue
-            }
+        g_mesh_next_sess = mesh.Session.{}
+        let hr = mesh.RespondHandshake(
+            &g_mesh_id,
+            g_mesh_peer_pk[0..MESH_PK_LEN],
+            pkt,
+            (served as u32) + 2u32,
+            &mut g_mesh_next_sess,
+            g_mesh_resp_pkt[0..MESH_PKT_CAP],
+        )
+        if hr.err == 0 && hr.val > 0 {
+            g_mesh_sess = g_mesh_next_sess
+            has_sess = true
+            let _ = mesh.UdpSendPacket(fd, peer_addr, g_mesh_resp_pkt[0..hr.val])
+            continue
         }
-        zero_slice(x_sk[0..32])
-        zero_slice(kem_rnd[0..32])
 
         if !has_sess { continue }
         let opr = mesh.OpenPacket(&mut g_mesh_sess, pkt, g_mesh_plain[0..MESH_PKT_CAP])
@@ -272,43 +263,23 @@ func MeshPing(
         zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
     }
 
-    var x_sk: [32]u8
-    var ek_buf: [1184]u8
-    var dk_buf: [2400]u8
-    if os.random(x_sk[0..32]).err != 0 || !pqc.MlKem768KeyGen(ek_buf[0..1184], dk_buf[0..2400]) {
-        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
-        eprintln("k8d mesh ping: PQ keygen failed")
-        return 1
-    }
-
     let t0_ns = clock.wall_ns()
-    let init_r = mesh.BuildHandshakeInit(&g_mesh_id, x_sk[0..32], ek_buf[0..1184], 1u32, g_mesh_init_pkt[0..MESH_PKT_CAP])
+    let init_r = mesh.BuildHandshakeInit(&g_mesh_id, g_mesh_peer_pk[0..MESH_PK_LEN], 1u32, &mut g_mesh_hs, g_mesh_init_pkt[0..MESH_PKT_CAP])
     if init_r.err != 0 || init_r.val == 0 {
-        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
         eprintln("k8d mesh ping: handshake init failed (err={})", init_r.err)
         return 1
     }
     let send_init = mesh.UdpSendPacket(fd, peer_addr, g_mesh_init_pkt[0..init_r.val])
     if send_init.err != 0 {
-        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
         eprintln("k8d mesh ping: send init failed (err={})", send_init.err)
         return 1
     }
     let recv_resp = mesh.UdpRecvPacket(fd, g_mesh_resp_pkt[0..MESH_PKT_CAP], g_mesh_addr[0..128], 5000u32)
     if recv_resp.err != 0 || recv_resp.val == 0 {
-        zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
         eprintln("k8d mesh ping: handshake response timeout/error (err={})", recv_resp.err)
         return 1
     }
-    let cr = mesh.CompleteHandshake(
-        g_mesh_peer_pk[0..MESH_PK_LEN],
-        x_sk[0..32],
-        dk_buf[0..2400],
-        g_mesh_init_pkt[0..init_r.val],
-        g_mesh_resp_pkt[0..recv_resp.val],
-        &mut g_mesh_sess,
-    )
-    zero_slice(x_sk[0..32]); zero_slice(dk_buf[0..2400])
+    let cr = mesh.CompleteHandshake(&mut g_mesh_hs, g_mesh_resp_pkt[0..recv_resp.val], &mut g_mesh_sess)
     if cr.err != 0 {
         eprintln("k8d mesh ping: handshake verification failed (err={})", cr.err)
         return 1

@@ -60,6 +60,10 @@ const (
     P9N_CA_DIR: u8 = 46
     P9N_CA_CERT: u8 = 47
     P9N_CA_CRL: u8 = 48
+    P9N_FED_DIR: u8 = 49
+    P9N_FED_PEERS: u8 = 50
+    P9N_FED_CAPACITY: u8 = 51
+    P9N_FED_CTL: u8 = 52
 
     P9_JOB_SLOTS: usize = 16
     P9_FACTOTUM_SLOTS: usize = 32
@@ -205,7 +209,8 @@ func p9_is_dir_kind(kind: u8) -> bool {
         kind == P9N_NET_EGRESS_DIR ||
         kind == P9N_NET_EGRESS_SLOT_DIR ||
         kind == P9N_INGRESS_DIR ||
-        kind == P9N_CA_DIR
+        kind == P9N_CA_DIR ||
+        kind == P9N_FED_DIR
 }
 
 func p9_is_writable_kind(kind: u8) -> bool {
@@ -219,7 +224,8 @@ func p9_is_writable_kind(kind: u8) -> bool {
         kind == P9N_FACTOTUM_OPEN_FILE ||
         kind == P9N_NET_EGRESS_CTL ||
         kind == P9N_NET_EGRESS_BODY ||
-        kind == P9N_INGRESS_CTL
+        kind == P9N_INGRESS_CTL ||
+        kind == P9N_FED_CTL
 }
 
 func p9_make_qid(kind: u8, path: []u8) -> p9.P9Qid {
@@ -388,6 +394,7 @@ func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
     if c_eq(s0, b"net") { return P9N_NET_DIR }
     if c_eq(s0, b"ingress") { return P9N_INGRESS_DIR }
     if c_eq(s0, b"ca") { return P9N_CA_DIR }
+    if c_eq(s0, b"fed") { return P9N_FED_DIR }
     return 0u8
 }
 
@@ -430,6 +437,12 @@ func p9_resolve_two(t: &Tables, s0: []u8, s1: []u8) -> u8 {
     if c_eq(s0, b"ca") {
         if c_eq(s1, b"cert") { return P9N_CA_CERT }
         if c_eq(s1, b"crl") { return P9N_CA_CRL }
+        return 0u8
+    }
+    if c_eq(s0, b"fed") {
+        if c_eq(s1, b"peers") { return P9N_FED_PEERS }
+        if c_eq(s1, b"capacity") { return P9N_FED_CAPACITY }
+        if c_eq(s1, b"ctl") { return P9N_FED_CTL }
         return 0u8
     }
     return 0u8
@@ -678,6 +691,19 @@ func p9_read_file_content(
         if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
         return n as i64
     }
+    if kind == P9N_FED_PEERS {
+        let n = FedPeersJSON(dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_FED_CAPACITY {
+        let n = FedCapacityJSON(t, dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_FED_CTL {
+        return c_copy(dst, b"probe\n") as i64
+    }
     if kind == P9N_FACTOTUM_KEYS {
         let n = WriteFactotumKeysJSON(t, dst)
         if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
@@ -846,8 +872,8 @@ func p9_fill_dirents(
     var pos = 0usize
     var idx = 0usize
     if kind == P9N_ROOT {
-        var names: [13]str
-        var kinds: [13]u8
+        var names: [14]str
+        var kinds: [14]u8
         names[0] = "ctl"; kinds[0] = P9N_CTL
         names[1] = "status"; kinds[1] = P9N_STATUS
         names[2] = "events"; kinds[2] = P9N_EVENTS
@@ -861,7 +887,8 @@ func p9_fill_dirents(
         names[10] = "net"; kinds[10] = P9N_NET_DIR
         names[11] = "ingress"; kinds[11] = P9N_INGRESS_DIR
         names[12] = "ca"; kinds[12] = P9N_CA_DIR
-        for i in 0usize..13 {
+        names[13] = "fed"; kinds[13] = P9N_FED_DIR
+        for i in 0usize..14 {
             if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, kinds[i], path, names[i].as_bytes()) {
                 return pos
             }
@@ -1049,6 +1076,14 @@ func p9_fill_dirents(
         if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_CA_CERT, path, b"cert") { return pos }
         idx = idx + 1
         let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_CA_CRL, path, b"crl")
+        return pos
+    }
+    if kind == P9N_FED_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FED_PEERS, path, b"peers") { return pos }
+        idx = idx + 1
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FED_CAPACITY, path, b"capacity") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FED_CTL, path, b"ctl")
         return pos
     }
     return 0
@@ -1248,6 +1283,16 @@ func p9_handle_write(
             let _ = EmitClusterEvent(now_ms, b"ingress.routes.updated", b"9p", p9_trim_ws(data))
         }
         return rc
+    }
+    if kind == P9N_FED_CTL {
+        let cmd = p9_trim_ws(data)
+        if c_eq(cmd, b"probe") {
+            let _ = FedProbeAll(now_ms)
+            let _ = SaveFedPeers(cluster_dir)
+            *mutated_out = true
+            return 0u32
+        }
+        return p9.P9_EINVAL
     }
     let nseg = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
     if kind == P9N_NODE_CTL && nseg == 3 {

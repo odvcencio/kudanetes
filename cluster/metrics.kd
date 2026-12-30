@@ -24,7 +24,7 @@ func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
 
 func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     var p = 0usize
-    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.19.0\",backend=\"deltadb-v0.6.0\"} 1\n")
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.20.0\",backend=\"deltadb-v0.6.0\"} 1\n")
 
     p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
     p = met_u64(dst, p, t.Revision)
@@ -154,6 +154,19 @@ func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     p = met_u64(dst, p, storage.TblRowCount(t.RegistryManifests) as u64)
     p = met_put(dst, p, b"\n# TYPE kudanetes_secrets_total gauge\nkudanetes_secrets_total ")
     p = met_u64(dst, p, storage.TblRowCount(t.Secrets) as u64)
+    var fp_tot = 0u64
+    var fp_healthy = 0u64
+    var fp_disp = 0u64
+    var fp_spent = 0i64
+    FedMetricsSummary(&mut fp_tot, &mut fp_healthy, &mut fp_disp, &mut fp_spent)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_federation_peers_total gauge\nkudanetes_federation_peers_total ")
+    p = met_u64(dst, p, fp_tot)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_federation_healthy_peers gauge\nkudanetes_federation_healthy_peers ")
+    p = met_u64(dst, p, fp_healthy)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_federation_dispatches_total counter\nkudanetes_federation_dispatches_total ")
+    p = met_u64(dst, p, fp_disp)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_federation_spent_micros_total counter\nkudanetes_federation_spent_micros_total ")
+    p = met_i64(dst, p, fp_spent)
     p = met_put(dst, p, b"\n")
     return p
 }

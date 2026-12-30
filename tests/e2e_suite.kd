@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.19.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.20.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -17,6 +17,9 @@ import (
 var g_e2e_tls: tls.Conn
 var g_e2e_pem: [8192]u8
 var g_e2e_ca_pem: [4096]u8
+var g_e2e_fed_b_ca: [4096]u8
+var g_e2e_fed_b_der: [4096]u8
+var g_e2e_fed_b_key: [32]u8
 var g_e2e_cli_pem: [4096]u8
 var g_e2e_cli_der: [4096]u8
 var g_e2e_wk_pem: [4096]u8
@@ -455,7 +458,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.19.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.20.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -800,7 +803,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.19.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.20.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2161,8 +2164,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if http_get_st(a_cp, b"/ui", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Secrets (metadata only):") || !b_has(g_e2e_body[0..out_n], b"Cron Schedules:") {
         kill_all_bg(); eprintln("FAIL: /ui overview missing secrets/cron counts"); return 296
     }
-    if http_get_st(a_cp, b"/ui/mcp", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Tool Catalog (20 tools)") {
-        kill_all_bg(); eprintln("FAIL: /ui/mcp missing 20 tools heading"); return 297
+    if http_get_st(a_cp, b"/ui/mcp", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Tool Catalog (22 tools)") {
+        kill_all_bg(); eprintln("FAIL: /ui/mcp missing 22 tools heading"); return 297
     }
     var ms_del_args: [7]str
     ms_del_args[0] = "secret"; ms_del_args[1] = "delete"; ms_del_args[2] = "MCP_E2E_SEC"
@@ -2904,7 +2907,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
     tls.Close(&mut g_e2e_tls, fd_adm.val)
     net.close(fd_adm.val)
-    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.19.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
+    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.20.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
         kill_all_bg(); eprintln("FAIL: mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..m_tot])); return 406
     }
     // Auto-mTLS CLI: `k8d ps --dir`, `k8d ca status --dir`, `k8d ca cert --dir`, `k8d ca issue`!
@@ -3373,6 +3376,189 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if !au_re { kill_all_bg(); eprintln("FAIL: auto-unseal did not unseal on restart"); return 468 }
     if http_get_st(au_addr, b"/api/v1/ca/status", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"initialized\":true") {
         kill_all_bg(); eprintln("FAIL: PKI not restored after auto-unseal"); return 469
+    }
+
+    // 34. v0.20.0: Live 2-Cluster Post-Quantum Federated Compute (idempotent).
+    let fed_a_dir = "/tmp/k8d_e2e_fed_a"
+    let fed_b_dir = "/tmp/k8d_e2e_fed_b"
+    let fed_a_addr = "127.0.0.1:19560"
+    let fed_b_addr = "127.0.0.1:19561"
+    let fed_a_ep = "https://127.0.0.1:19560"
+    let fed_b_ep = "https://127.0.0.1:19561"
+    clean_tmp_dir(fed_a_dir)
+    clean_tmp_dir(fed_b_dir)
+    let _ = fs.mkdir_all(fed_a_dir)
+    let _ = fs.mkdir_all(fed_b_dir)
+
+    var fed_a_srv: [17]str
+    fed_a_srv[0] = k8d; fed_a_srv[1] = "up"; fed_a_srv[2] = "--dir"; fed_a_srv[3] = fed_a_dir
+    fed_a_srv[4] = "--listen"; fed_a_srv[5] = fed_a_addr; fed_a_srv[6] = "--mtls-only"; fed_a_srv[7] = "--no-auth"
+    fed_a_srv[8] = "--cluster-id"; fed_a_srv[9] = "alpha"; fed_a_srv[10] = "--region"; fed_a_srv[11] = "us-east"
+    fed_a_srv[12] = "--tier"; fed_a_srv[13] = "cpu"; fed_a_srv[14] = "--isolation"; fed_a_srv[15] = "local"
+    if !spawn_bg("/tmp/k8d_e2e_fed_a.pid", fed_a_srv[0..16]) { kill_all_bg(); return 470 }
+
+    var fed_b_srv: [18]str
+    fed_b_srv[0] = k8d; fed_b_srv[1] = "up"; fed_b_srv[2] = "--dir"; fed_b_srv[3] = fed_b_dir
+    fed_b_srv[4] = "--listen"; fed_b_srv[5] = fed_b_addr; fed_b_srv[6] = "--mtls-only"; fed_b_srv[7] = "--no-auth"
+    fed_b_srv[8] = "--cluster-id"; fed_b_srv[9] = "beta"; fed_b_srv[10] = "--region"; fed_b_srv[11] = "us-west"
+    fed_b_srv[12] = "--tier"; fed_b_srv[13] = "gpu"; fed_b_srv[14] = "--cost-micros"; fed_b_srv[15] = "250"
+    fed_b_srv[16] = "--isolation"; fed_b_srv[17] = "local"
+    if !spawn_bg("/tmp/k8d_e2e_fed_b.pid", fed_b_srv[0..18]) { kill_all_bg(); return 471 }
+
+    // Wait for both mTLS clusters to initialize PKI.
+    var fa_up = false
+    var fb_up = false
+    for _ in 0usize..60 {
+        if fs.exists("/tmp/k8d_e2e_fed_a/.k8d/pki/ca.pem") && fs.exists("/tmp/k8d_e2e_fed_a/.k8d/pki/client.key") { fa_up = true }
+        if fs.exists("/tmp/k8d_e2e_fed_b/.k8d/pki/ca.pem") && fs.exists("/tmp/k8d_e2e_fed_b/.k8d/pki/client.key") { fb_up = true }
+        if fa_up && fb_up { break }
+        clock.sleep_ms(100u64)
+    }
+    if !fa_up || !fb_up { kill_all_bg(); eprintln("FAIL: fed clusters did not initialize PKI"); return 472 }
+    clock.sleep_ms(300u64)
+
+    // 34a. Mutual CA peering (ca.pem only) + live probe over Hybrid PQ X25519MLKEM768 mTLS.
+    var fp_ab: [16]str
+    fp_ab[0] = "fed"; fp_ab[1] = "peer"; fp_ab[2] = "--dir"; fp_ab[3] = fed_a_dir
+    fp_ab[4] = "--id"; fp_ab[5] = "beta"; fp_ab[6] = "--endpoint"; fp_ab[7] = fed_b_ep
+    fp_ab[8] = "--ca-file"; fp_ab[9] = "/tmp/k8d_e2e_fed_b/.k8d/pki/ca.pem"
+    fp_ab[10] = "--region"; fp_ab[11] = "us-west"; fp_ab[12] = "--tier"; fp_ab[13] = "gpu"
+    fp_ab[14] = "--cost-micros"; fp_ab[15] = "250"
+    if run_bin(k8d, fp_ab[0..16], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"k8d-ca-beta") {
+        kill_all_bg(); eprintln("FAIL: fed peer alpha->beta: {}", str.from_bytes(g_e2e_out[0..out_n])); return 473
+    }
+    var fp_ba: [14]str
+    fp_ba[0] = "fed"; fp_ba[1] = "peer"; fp_ba[2] = "--dir"; fp_ba[3] = fed_b_dir
+    fp_ba[4] = "--id"; fp_ba[5] = "alpha"; fp_ba[6] = "--endpoint"; fp_ba[7] = fed_a_ep
+    fp_ba[8] = "--ca-file"; fp_ba[9] = "/tmp/k8d_e2e_fed_a/.k8d/pki/ca.pem"
+    fp_ba[10] = "--region"; fp_ba[11] = "us-east"; fp_ba[12] = "--tier"; fp_ba[13] = "cpu"
+    if run_bin(k8d, fp_ba[0..14], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"k8d-ca-alpha") {
+        kill_all_bg(); eprintln("FAIL: fed peer beta->alpha: {}", str.from_bytes(g_e2e_out[0..out_n])); return 474
+    }
+    var fprobe: [4]str
+    fprobe[0] = "fed"; fprobe[1] = "probe"; fprobe[2] = "--dir"; fprobe[3] = fed_a_dir
+    if run_bin(k8d, fprobe[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"healthy\":1") {
+        kill_all_bg(); eprintln("FAIL: fed probe alpha: {}", str.from_bytes(g_e2e_out[0..out_n])); return 475
+    }
+
+    // 34b. Confused-deputy test: Alpha's own k8d-admin cert (issued by k8d-ca-alpha)
+    // dialing Beta's /api/v1/secrets MUST return 403 Forbidden!
+    let fa_ca_fd = fs.open_ro("/tmp/k8d_e2e_fed_a/.k8d/pki/ca.pem") ?? -1i32
+    let fa_ca_n = fs.pread(fa_ca_fd, 0u64, g_e2e_ca_pem[0..4096]) ?? 0usize
+    fs.close(fa_ca_fd)
+    let fb_ca_fd = fs.open_ro("/tmp/k8d_e2e_fed_b/.k8d/pki/ca.pem") ?? -1i32
+    let fb_ca_n = fs.pread(fb_ca_fd, 0u64, g_e2e_fed_b_ca[0..4096]) ?? 0usize
+    fs.close(fb_ca_fd)
+    let fa_cc_fd = fs.open_ro("/tmp/k8d_e2e_fed_a/.k8d/pki/client.crt") ?? -1i32
+    let fa_cc_n = fs.pread(fa_cc_fd, 0u64, g_e2e_cli_pem[0..4096]) ?? 0usize
+    fs.close(fa_cc_fd)
+    var fa_cc_pos = 0usize
+    let fa_cc_dn = x509.NextPem(g_e2e_cli_pem[0..fa_cc_n], &mut fa_cc_pos, g_e2e_cli_der[0..4096]) ?? 0usize
+    let fa_ck_fd = fs.open_ro("/tmp/k8d_e2e_fed_a/.k8d/pki/client.key") ?? -1i32
+    var fa_ck_hx: [128]u8
+    let fa_ck_hn = fs.pread(fa_ck_fd, 0u64, fa_ck_hx[0..128]) ?? 0usize
+    fs.close(fa_ck_fd)
+    let _ = hex.Decode(fa_ck_hx[0..fa_ck_hn], g_e2e_cli_key[0..32])
+
+    var cd_st = 0i32
+    let cd_tot = cluster.HttpCallMtlsCustom(fed_b_ep, b"GET", b"/api/v1/secrets", b"", b"", g_e2e_fed_b_ca[0..fb_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut cd_st, 5000u32)
+    if cd_st != 403 {
+        kill_all_bg(); eprintln("FAIL: expected 403 confused-deputy, got st={} body={}", cd_st, str.from_bytes(g_e2e_body[0..cd_tot])); return 478
+    }
+
+    // 34c. Federated placement + delegated SVID + exact micro-USD escrow -> executed on Beta!
+    let fed_job_path = "/tmp/k8d_e2e_fed_a/fed_job.json"
+    let fed_job_json = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"gpu-run\",\"federation\":{\"regions\":[\"us-west\"],\"tier\":\"gpu\",\"max_cost_micros\":1000},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"hello-from-beta\"],\"cost_micros\":100}]}"
+    let _ = fs.write_file(fed_job_path, fed_job_json)
+    var fd_disp: [5]str
+    fd_disp[0] = "fed"; fd_disp[1] = "dispatch"; fd_disp[2] = fed_job_path; fd_disp[3] = "--dir"; fd_disp[4] = fed_a_dir
+    if run_bin(k8d, fd_disp[0..5], 20000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: fed dispatch: {}", str.from_bytes(g_e2e_out[0..out_n])); return 479
+    }
+    if !b_has(g_e2e_out[0..out_n], b"\"executed_on\":\"beta\"") ||
+       !b_has(g_e2e_out[0..out_n], b"\"issuer_cn\":\"k8d-ca-alpha\"") ||
+       !b_has(g_e2e_out[0..out_n], b"hello-from-beta") {
+        kill_all_bg(); eprintln("FAIL: fed dispatch response={}", str.from_bytes(g_e2e_out[0..out_n])); return 480
+    }
+    let spent_f = json.Field(g_e2e_out[0..out_n], b"spent_micros")
+    var spent_v = 0i64
+    if spent_f.err == 0 { spent_v = text.ParseInt(g_e2e_out[spent_f.val.start..spent_f.val.end]) ?? 0i64 }
+    let refund_f = json.Field(g_e2e_out[0..out_n], b"refunded_micros")
+    var refund_v = -1i64
+    if refund_f.err == 0 { refund_v = text.ParseInt(g_e2e_out[refund_f.val.start..refund_f.val.end]) ?? -1i64 }
+    if spent_v <= 0i64 || spent_v > 1000i64 || refund_v < 0i64 {
+        kill_all_bg(); eprintln("FAIL: bad escrow math spent={} refund={}", spent_v, refund_v); return 481
+    }
+    // Single-use delegated SVID must be revoked in Alpha's CRL!
+    var crl_st = 0i32
+    let crl_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"GET", b"/api/v1/ca/crl", b"", b"", g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut crl_st, 5000u32)
+    if crl_st != 200 || !b_has(g_e2e_body[0..crl_n], b"fed-single-use") {
+        kill_all_bg(); eprintln("FAIL: delegated SVID not revoked in Alpha CRL: {}", str.from_bytes(g_e2e_body[0..crl_n])); return 482
+    }
+
+    // 34d. Budget escrow rejection -> HTTP 402 EUS5101!
+    let over_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"over-budget\",\"federation\":{\"regions\":[\"us-west\"],\"tier\":\"gpu\",\"max_cost_micros\":100},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"nope\"],\"cost_micros\":500}]}"
+    var ob_st = 0i32
+    let ob_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"POST", b"/api/v1/jobs/submit", b"Content-Type: application/json\r\n", over_job, g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut ob_st, 10000u32)
+    if ob_st != 402 || !b_has(g_e2e_body[0..ob_n], b"EUS5101") {
+        kill_all_bg(); eprintln("FAIL: expected 402 EUS5101, got st={} body={}", ob_st, str.from_bytes(g_e2e_body[0..ob_n])); return 483
+    }
+
+    // 34e. Strict data locality stays local on Alpha!
+    let strict_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"strict-local\",\"federation\":{\"regions\":[\"us-west\"],\"tier\":\"gpu\",\"data_locality\":\"strict\"},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"stayed-local\"],\"cost_micros\":10}]}"
+    var sl_st = 0i32
+    let sl_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"POST", b"/api/v1/jobs/submit", b"Content-Type: application/json\r\n", strict_job, g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut sl_st, 10000u32)
+    if sl_st != 200 || !b_has(g_e2e_body[0..sl_n], b"stayed-local") || b_has(g_e2e_body[0..sl_n], b"\"executed_on\":\"beta\"") {
+        kill_all_bg(); eprintln("FAIL: strict data locality dispatched remotely: st={} body={}", sl_st, str.from_bytes(g_e2e_body[0..sl_n])); return 484
+    }
+
+    // 34f. Zero-hop federated artifact pull (seed on Beta, pull directly onto Alpha)!
+    let fb_cc_fd = fs.open_ro("/tmp/k8d_e2e_fed_b/.k8d/pki/client.crt") ?? -1i32
+    let fb_cc_n = fs.pread(fb_cc_fd, 0u64, g_e2e_cli_pem[0..4096]) ?? 0usize
+    fs.close(fb_cc_fd)
+    var fb_cc_pos = 0usize
+    let fb_cc_dn = x509.NextPem(g_e2e_cli_pem[0..fb_cc_n], &mut fb_cc_pos, g_e2e_fed_b_der[0..4096]) ?? 0usize
+    let fb_ck_fd = fs.open_ro("/tmp/k8d_e2e_fed_b/.k8d/pki/client.key") ?? -1i32
+    var fb_ck_hx: [128]u8
+    let fb_ck_hn = fs.pread(fb_ck_fd, 0u64, fb_ck_hx[0..128]) ?? 0usize
+    fs.close(fb_ck_fd)
+    let _ = hex.Decode(fb_ck_hx[0..fb_ck_hn], g_e2e_fed_b_key[0..32])
+    var pa_st = 0i32
+    let _ = cluster.HttpCallMtlsCustom(fed_b_ep, b"POST", b"/api/v1/artifacts?key=fed-art&run_id=r1&content_type=text%2Fplain", b"", b"zero-hop-pq-artifact-v20", g_e2e_fed_b_ca[0..fb_ca_n], g_e2e_fed_b_der[0..fb_cc_dn], g_e2e_fed_b_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut pa_st, 5000u32)
+    if pa_st != 200 { kill_all_bg(); eprintln("FAIL: seed artifact on beta st={}", pa_st); return 485 }
+    var fp_pull: [8]str
+    fp_pull[0] = "fed"; fp_pull[1] = "pull-artifact"; fp_pull[2] = "--dir"; fp_pull[3] = fed_a_dir
+    fp_pull[4] = "--peer"; fp_pull[5] = "beta"; fp_pull[6] = "--key"; fp_pull[7] = "fed-art"
+    if run_bin(k8d, fp_pull[0..8], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"ok\":true") {
+        kill_all_bg(); eprintln("FAIL: fed pull-artifact: {}", str.from_bytes(g_e2e_out[0..out_n])); return 486
+    }
+    var ga_st = 0i32
+    let ga_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"GET", b"/api/v1/artifacts/blob?key=fed-art", b"", b"", g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut ga_st, 5000u32)
+    if ga_st != 200 || !b_has(g_e2e_body[0..ga_n], b"zero-hop-pq-artifact-v20") {
+        kill_all_bg(); eprintln("FAIL: pulled artifact mismatch st={} body={}", ga_st, str.from_bytes(g_e2e_body[0..ga_n])); return 487
+    }
+
+    // 34g. 9P /fed/peers & /fed/capacity, MCP k8d_fed_peers, and /metrics!
+    let fa_p9 = "unix:/tmp/k8d_e2e_fed_a/.k8d/k8d.9p.sock"
+    var p9_fp: [5]str
+    p9_fp[0] = "9p"; p9_fp[1] = "cat"; p9_fp[2] = "/fed/peers"; p9_fp[3] = "--p9"; p9_fp[4] = fa_p9
+    if run_bin(k8d, p9_fp[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"k8d-ca-beta") {
+        kill_all_bg(); eprintln("FAIL: 9P /fed/peers: {}", str.from_bytes(g_e2e_out[0..out_n])); return 488
+    }
+    var p9_fc: [5]str
+    p9_fc[0] = "9p"; p9_fc[1] = "cat"; p9_fc[2] = "/fed/capacity"; p9_fc[3] = "--p9"; p9_fc[4] = fa_p9
+    if run_bin(k8d, p9_fc[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"cluster_id\":\"alpha\"") {
+        kill_all_bg(); eprintln("FAIL: 9P /fed/capacity: {}", str.from_bytes(g_e2e_out[0..out_n])); return 489
+    }
+    var mcp_st = 0i32
+    let mcp_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"POST", b"/mcp", b"Content-Type: application/json\r\n", b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_fed_peers\",\"arguments\":{}}}", g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut mcp_st, 5000u32)
+    if mcp_st != 200 || !b_has(g_e2e_body[0..mcp_n], b"k8d-ca-beta") {
+        kill_all_bg(); eprintln("FAIL: MCP k8d_fed_peers: st={} body={}", mcp_st, str.from_bytes(g_e2e_body[0..mcp_n])); return 490
+    }
+    var met_st = 0i32
+    let met_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"GET", b"/metrics", b"", b"", g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut met_st, 5000u32)
+    if met_st != 200 || !b_has(g_e2e_body[0..met_n], b"kudanetes_federation_dispatches_total 1") || !b_has(g_e2e_body[0..met_n], b"kudanetes_federation_peers_total 1") {
+        kill_all_bg(); eprintln("FAIL: /metrics federation counters: st={} body={}", met_st, str.from_bytes(g_e2e_body[0..met_n])); return 491
     }
 
     kill_all_bg()

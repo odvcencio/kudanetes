@@ -1,0 +1,940 @@
+// Zero-Trust Post-Quantum Federated Compute (v0.20.0).
+// Multi-CA peering, Hybrid PQ (X25519MLKEM768) capacity probing, formally verified
+// placement & escrow gates, short-lived single-use delegated SPIFFE SVIDs, and
+// zero-hop federated artifact pull.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.fs as stdfs
+    std.json
+    std.x509
+)
+
+const FED_MAX_PEERS: usize = 16
+
+struct FedPeer {
+    Used: bool,
+    ClusterID: [64]u8,
+    ClusterIDLen: usize,
+    Endpoint: [160]u8,
+    EndpointLen: usize,
+    Region: [64]u8,
+    RegionLen: usize,
+    Tier: [32]u8,
+    TierLen: usize,
+    CostMicrosPerSec: i64,
+    FreeSlots: i64,
+    TotalSlots: i64,
+    MaxIsolationRank: i32,
+    CaCn: [256]u8,
+    CaCnLen: usize,
+    CaPem: [4096]u8,
+    CaPemLen: usize,
+    CaSha256: [64]u8,
+    CaSha256Len: usize,
+    MeshPub: [128]u8,
+    MeshPubLen: usize,
+    P9Addr: [160]u8,
+    P9AddrLen: usize,
+    Healthy: bool,
+    LastProbeMs: i64,
+    DispatchesOk: u64,
+    DispatchesErr: u64,
+    SpentMicros: i64,
+}
+
+var g_fed_peers: [16]FedPeer
+var g_fed_dispatches_total: u64 = 0u64
+var g_fed_spent_micros_total: i64 = 0i64
+
+var g_fed_path_buf: [512]u8
+var g_fed_dir_buf: [512]u8
+var g_fed_json_buf: [131072]u8
+var g_fed_resp_buf: [2097152]u8
+var g_fed_svid_pem: [4096]u8
+var g_fed_svid_der: [4096]u8
+var g_fed_der_tmp: [4096]u8
+var g_fed_hdr_buf: [1024]u8
+var g_fed_rows_tmp: [256]u32
+var g_fed_pem_tmp: [4096]u8
+
+// IsolationRank orders runtime isolation strength for federated placement checks.
+func IsolationRank(iso: []u8) -> i32 {
+    if c_eq(iso, b"sealed") { return 5i32 }
+    if c_eq(iso, b"gvisor") { return 4i32 }
+    if c_eq(iso, b"oci") { return 3i32 }
+    if c_eq(iso, b"cell") || c_eq(iso, b"cells") { return 2i32 }
+    if c_eq(iso, b"namespace") { return 1i32 }
+    return 0i32
+}
+
+// FedPlacementGate is mirrored verbatim in tests/verify_ingress.kd block 6.
+func FedPlacementGate(
+    peer_healthy: bool,
+    free_slots: i64,
+    peer_iso_rank: i32,
+    min_iso_rank: i32,
+    peer_cost: i64,
+    max_cost: i64,
+    data_strict: bool,
+) -> bool {
+    if !peer_healthy || data_strict || free_slots <= 0i64 || peer_iso_rank < min_iso_rank {
+        return false
+    }
+    if max_cost > 0i64 && peer_cost > max_cost {
+        return false
+    }
+    return true
+}
+
+// FedEscrowGate is mirrored verbatim in tests/verify_ingress.kd block 7.
+func FedEscrowGate(budget_micros: i64, escrow_micros: i64, actual_cost_micros: i64) -> bool {
+    if escrow_micros < 0i64 || actual_cost_micros < 0i64 || actual_cost_micros > escrow_micros {
+        return false
+    }
+    if budget_micros > 0i64 && escrow_micros > budget_micros {
+        return false
+    }
+    return true
+}
+
+func FedResetPeers() {
+    for i in 0usize..FED_MAX_PEERS {
+        g_fed_peers[i].Used = false
+        g_fed_peers[i].ClusterIDLen = 0
+        g_fed_peers[i].EndpointLen = 0
+        g_fed_peers[i].RegionLen = 0
+        g_fed_peers[i].TierLen = 0
+        g_fed_peers[i].CostMicrosPerSec = 0i64
+        g_fed_peers[i].FreeSlots = 0i64
+        g_fed_peers[i].TotalSlots = 0i64
+        g_fed_peers[i].MaxIsolationRank = 0i32
+        g_fed_peers[i].CaCnLen = 0
+        g_fed_peers[i].CaPemLen = 0
+        g_fed_peers[i].CaSha256Len = 0
+        g_fed_peers[i].MeshPubLen = 0
+        g_fed_peers[i].P9AddrLen = 0
+        g_fed_peers[i].Healthy = false
+        g_fed_peers[i].LastProbeMs = 0i64
+        g_fed_peers[i].DispatchesOk = 0u64
+        g_fed_peers[i].DispatchesErr = 0u64
+        g_fed_peers[i].SpentMicros = 0i64
+    }
+    g_fed_dispatches_total = 0u64
+    g_fed_spent_micros_total = 0i64
+    PkiRebuildTrustBundle()
+}
+
+func FedMetricsSummary(
+    mut peers_total: &mut u64,
+    mut healthy_peers: &mut u64,
+    mut dispatches_total: &mut u64,
+    mut spent_micros_total: &mut i64,
+) {
+    var pt = 0u64
+    var hp = 0u64
+    for i in 0usize..FED_MAX_PEERS {
+        if g_fed_peers[i].Used {
+            pt = pt + 1u64
+            if g_fed_peers[i].Healthy { hp = hp + 1u64 }
+        }
+    }
+    *peers_total = pt
+    *healthy_peers = hp
+    *dispatches_total = g_fed_dispatches_total
+    *spent_micros_total = g_fed_spent_micros_total
+}
+
+func fed_valid_id(cid: []u8) -> bool {
+    if cid.len == 0 || cid.len > 63 { return false }
+    for i in 0usize..cid.len {
+        let b = cid[i]
+        let ok = (b >= 97u8 && b <= 122u8) ||
+            (b >= 65u8 && b <= 90u8) ||
+            (b >= 48u8 && b <= 57u8) ||
+            b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    return true
+}
+
+func fed_file_path(cluster_dir: str, mut dst: []mut u8) -> str {
+    let kdir = DeriveK8dDir(cluster_dir, g_fed_dir_buf[0..512])
+    return c_join(kdir, "federation.json", dst)
+}
+
+func fed_extract_ca_cn(ca_pem: []u8, mut out: []mut u8) -> usize {
+    var pos = 0usize
+    let r = x509.NextPem(ca_pem, &mut pos, g_fed_der_tmp[0..4096])
+    let dn = r ?? 0usize
+    if dn == 0 { return 0 }
+    let pr = x509.Parse(g_fed_der_tmp[0..dn])
+    if pr.err != 0 { return 0 }
+    let cn = x509.SubjectCN(&pr.val)
+    if cn.len == 0 { return 0 }
+    return c_copy(out, cn)
+}
+
+func FedFindPeerByID(cluster_id: []u8) -> i32 {
+    if cluster_id.len == 0 { return -1i32 }
+    for i in 0usize..FED_MAX_PEERS {
+        if g_fed_peers[i].Used && c_eq(g_fed_peers[i].ClusterID[0..g_fed_peers[i].ClusterIDLen], cluster_id) {
+            return i as i32
+        }
+    }
+    return -1i32
+}
+
+func FedFindPeerByCaCn(ca_cn: []u8) -> i32 {
+    if ca_cn.len == 0 { return -1i32 }
+    for i in 0usize..FED_MAX_PEERS {
+        if g_fed_peers[i].Used && g_fed_peers[i].CaCnLen > 0 && c_eq(g_fed_peers[i].CaCn[0..g_fed_peers[i].CaCnLen], ca_cn) {
+            return i as i32
+        }
+    }
+    return -1i32
+}
+
+func FedAppendPeerCas(mut dst: []mut u8, mut pos: &mut usize) {
+    for i in 0usize..FED_MAX_PEERS {
+        if !g_fed_peers[i].Used || g_fed_peers[i].CaPemLen == 0 { continue }
+        let rem = dst.len - *pos
+        if g_fed_peers[i].CaPemLen + 1 >= rem { break }
+        let n = c_copy(dst[*pos..dst.len], g_fed_peers[i].CaPem[0..g_fed_peers[i].CaPemLen])
+        *pos = *pos + n
+        if *pos > 0 && dst[*pos - 1] != 10u8 && *pos < dst.len {
+            dst[*pos] = 10u8
+            *pos = *pos + 1
+        }
+    }
+}
+
+func FedPeersJSON(mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..FED_MAX_PEERS {
+        if !g_fed_peers[i].Used { continue }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"cluster_id")
+        json.StrVal(&mut w, dst, g_fed_peers[i].ClusterID[0..g_fed_peers[i].ClusterIDLen])
+        json.Key(&mut w, dst, b"endpoint")
+        json.StrVal(&mut w, dst, g_fed_peers[i].Endpoint[0..g_fed_peers[i].EndpointLen])
+        json.Key(&mut w, dst, b"region")
+        json.StrVal(&mut w, dst, g_fed_peers[i].Region[0..g_fed_peers[i].RegionLen])
+        json.Key(&mut w, dst, b"tier")
+        json.StrVal(&mut w, dst, g_fed_peers[i].Tier[0..g_fed_peers[i].TierLen])
+        json.Key(&mut w, dst, b"cost_micros_per_sec")
+        json.I64Val(&mut w, dst, g_fed_peers[i].CostMicrosPerSec)
+        json.Key(&mut w, dst, b"free_slots")
+        json.I64Val(&mut w, dst, g_fed_peers[i].FreeSlots)
+        json.Key(&mut w, dst, b"total_slots")
+        json.I64Val(&mut w, dst, g_fed_peers[i].TotalSlots)
+        json.Key(&mut w, dst, b"max_isolation_rank")
+        json.I64Val(&mut w, dst, g_fed_peers[i].MaxIsolationRank as i64)
+        json.Key(&mut w, dst, b"ca_cn")
+        json.StrVal(&mut w, dst, g_fed_peers[i].CaCn[0..g_fed_peers[i].CaCnLen])
+        json.Key(&mut w, dst, b"ca_sha256")
+        json.StrVal(&mut w, dst, g_fed_peers[i].CaSha256[0..g_fed_peers[i].CaSha256Len])
+        json.Key(&mut w, dst, b"ca_pem")
+        json.StrVal(&mut w, dst, g_fed_peers[i].CaPem[0..g_fed_peers[i].CaPemLen])
+        if g_fed_peers[i].MeshPubLen > 0 {
+            json.Key(&mut w, dst, b"mesh_pub")
+            json.StrVal(&mut w, dst, g_fed_peers[i].MeshPub[0..g_fed_peers[i].MeshPubLen])
+        }
+        if g_fed_peers[i].P9AddrLen > 0 {
+            json.Key(&mut w, dst, b"p9_addr")
+            json.StrVal(&mut w, dst, g_fed_peers[i].P9Addr[0..g_fed_peers[i].P9AddrLen])
+        }
+        json.Key(&mut w, dst, b"healthy")
+        json.BoolVal(&mut w, dst, g_fed_peers[i].Healthy)
+        json.Key(&mut w, dst, b"last_probe_ms")
+        json.I64Val(&mut w, dst, g_fed_peers[i].LastProbeMs)
+        json.Key(&mut w, dst, b"dispatches_ok")
+        json.U64Val(&mut w, dst, g_fed_peers[i].DispatchesOk)
+        json.Key(&mut w, dst, b"dispatches_err")
+        json.U64Val(&mut w, dst, g_fed_peers[i].DispatchesErr)
+        json.Key(&mut w, dst, b"spent_micros")
+        json.I64Val(&mut w, dst, g_fed_peers[i].SpentMicros)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func SaveFedPeers(cluster_dir: str) -> bool uses /fs:rw {
+    if cluster_dir.len == 0 { return true }
+    let kdir = DeriveK8dDir(cluster_dir, g_fed_dir_buf[0..512])
+    let _ = stdfs.EnsureDir(kdir)
+    let fpath = fed_file_path(cluster_dir, g_fed_path_buf[0..512])
+    let jn = FedPeersJSON(g_fed_json_buf[0..g_fed_json_buf.len])
+    if jn == 0 { return false }
+    let wr = stdfs.WriteFileAtomic(fpath, g_fed_json_buf[0..jn])
+    return wr.err == 0
+}
+
+func FedSetPeerHealth(idx: usize, healthy: bool, free_slots: i64, total_slots: i64, max_iso_rank: i32) {
+    if idx >= FED_MAX_PEERS || !g_fed_peers[idx].Used { return }
+    g_fed_peers[idx].Healthy = healthy
+    g_fed_peers[idx].FreeSlots = free_slots
+    g_fed_peers[idx].TotalSlots = total_slots
+    g_fed_peers[idx].MaxIsolationRank = max_iso_rank
+}
+
+// FedAddPeer validates and registers a federated peer cluster using its public CA PEM.
+// Cryptographically extracts CaCn from the X.509 certificate and rejects any CA CN
+// colliding with the local cluster CA (anti confused-deputy invariant).
+func FedAddPeer(
+    cluster_dir: str,
+    cluster_id: []u8,
+    endpoint: []u8,
+    ca_pem: []u8,
+    region: []u8,
+    tier: []u8,
+    cost_micros: i64,
+    mesh_pub: []u8,
+    p9_addr: []u8,
+) -> i32 uses /fs:rw {
+    if cluster_id.len == 0 || endpoint.len == 0 || ca_pem.len == 0 || ca_pem.len > 4096 {
+        return -1i32
+    }
+    if !fed_valid_id(cluster_id) {
+        return -5i32
+    }
+    if c_eq(cluster_id, ClusterIdentityID()) {
+        return -3i32
+    }
+    var extracted_cn: [256]u8
+    let cn_len = fed_extract_ca_cn(ca_pem, extracted_cn[0..256])
+    if cn_len == 0 {
+        return -2i32
+    }
+    if c_eq(extracted_cn[0..cn_len], PkiCaCn()) {
+        return -3i32
+    }
+    // Reject CA CN collision with a different peer cluster.
+    let existing_cn = FedFindPeerByCaCn(extracted_cn[0..cn_len])
+    let existing_id = FedFindPeerByID(cluster_id)
+    if existing_cn >= 0 && existing_cn != existing_id {
+        return -3i32
+    }
+    var slot = existing_id
+    if slot < 0 {
+        for i in 0usize..FED_MAX_PEERS {
+            if !g_fed_peers[i].Used {
+                slot = i as i32
+                break
+            }
+        }
+    }
+    if slot < 0 { return -4i32 }
+    let idx = slot as usize
+    g_fed_peers[idx].Used = true
+    g_fed_peers[idx].ClusterIDLen = c_copy(g_fed_peers[idx].ClusterID[0..64], cluster_id)
+    g_fed_peers[idx].EndpointLen = c_copy(g_fed_peers[idx].Endpoint[0..160], endpoint)
+    if region.len > 0 {
+        g_fed_peers[idx].RegionLen = c_copy(g_fed_peers[idx].Region[0..64], region)
+    } else if existing_id < 0 {
+        g_fed_peers[idx].RegionLen = 0
+    }
+    if tier.len > 0 {
+        g_fed_peers[idx].TierLen = c_copy(g_fed_peers[idx].Tier[0..32], tier)
+    } else if existing_id < 0 {
+        g_fed_peers[idx].TierLen = 0
+    }
+    if cost_micros >= 0i64 {
+        g_fed_peers[idx].CostMicrosPerSec = cost_micros
+    }
+    g_fed_peers[idx].CaCnLen = c_copy(g_fed_peers[idx].CaCn[0..256], extracted_cn[0..cn_len])
+    g_fed_peers[idx].CaPemLen = c_copy(g_fed_peers[idx].CaPem[0..4096], ca_pem)
+    pki_sha256_hex(g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen], g_fed_peers[idx].CaSha256[0..64])
+    g_fed_peers[idx].CaSha256Len = 64
+    if mesh_pub.len > 0 {
+        g_fed_peers[idx].MeshPubLen = c_copy(g_fed_peers[idx].MeshPub[0..128], mesh_pub)
+    }
+    if p9_addr.len > 0 {
+        g_fed_peers[idx].P9AddrLen = c_copy(g_fed_peers[idx].P9Addr[0..160], p9_addr)
+    }
+    if existing_id < 0 {
+        g_fed_peers[idx].Healthy = false
+        g_fed_peers[idx].FreeSlots = 0i64
+        g_fed_peers[idx].TotalSlots = 0i64
+        g_fed_peers[idx].MaxIsolationRank = 0i32
+        g_fed_peers[idx].LastProbeMs = 0i64
+        g_fed_peers[idx].DispatchesOk = 0u64
+        g_fed_peers[idx].DispatchesErr = 0u64
+        g_fed_peers[idx].SpentMicros = 0i64
+    }
+    PkiRebuildTrustBundle()
+    if cluster_dir.len > 0 {
+        let _ = SaveFedPeers(cluster_dir)
+    }
+    return slot
+}
+
+func FedRemovePeer(cluster_dir: str, cluster_id: []u8) -> bool uses /fs:rw {
+    let idx_i = FedFindPeerByID(cluster_id)
+    if idx_i < 0 { return false }
+    let idx = idx_i as usize
+    g_fed_peers[idx].Used = false
+    g_fed_peers[idx].ClusterIDLen = 0
+    g_fed_peers[idx].EndpointLen = 0
+    g_fed_peers[idx].CaCnLen = 0
+    g_fed_peers[idx].CaPemLen = 0
+    g_fed_peers[idx].CaSha256Len = 0
+    g_fed_peers[idx].Healthy = false
+    PkiRebuildTrustBundle()
+    if cluster_dir.len > 0 {
+        let _ = SaveFedPeers(cluster_dir)
+    }
+    return true
+}
+
+func LoadFedPeers(cluster_dir: str) -> usize uses /fs:ro {
+    let fpath = fed_file_path(cluster_dir, g_fed_path_buf[0..512])
+    if !fs.exists(fpath) {
+        PkiRebuildTrustBundle()
+        return 0
+    }
+    let n = read_file_bytes(fpath, g_fed_json_buf[0..g_fed_json_buf.len])
+    if n <= 0 {
+        PkiRebuildTrustBundle()
+        return 0
+    }
+    let doc = g_fed_json_buf[0..n as usize]
+    var pos = json.SkipWs(doc, 0)
+    if pos >= doc.len || doc[pos] != 91u8 {
+        return 0
+    }
+    pos = json.SkipWs(doc, pos + 1)
+    var loaded = 0usize
+    while pos < doc.len && doc[pos] != 93u8 && loaded < FED_MAX_PEERS {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        pos = json.SkipWs(doc, rv.val.end)
+
+        var cid_b: [64]u8
+        let cid_n = json_unescape_copy(j_str(obj, b"cluster_id"), cid_b[0..64])
+        var ep_b: [160]u8
+        let ep_n = json_unescape_copy(j_str(obj, b"endpoint"), ep_b[0..160])
+        let pem_n = json_unescape_copy(j_str(obj, b"ca_pem"), g_fed_pem_tmp[0..4096])
+        if cid_n == 0 || ep_n == 0 || pem_n == 0 { continue }
+
+        var cn_b: [256]u8
+        let cn_n = fed_extract_ca_cn(g_fed_pem_tmp[0..pem_n], cn_b[0..256])
+        if cn_n == 0 || c_eq(cn_b[0..cn_n], PkiCaCn()) { continue }
+
+        let idx = loaded
+        g_fed_peers[idx].Used = true
+        g_fed_peers[idx].ClusterIDLen = c_copy(g_fed_peers[idx].ClusterID[0..64], cid_b[0..cid_n])
+        g_fed_peers[idx].EndpointLen = c_copy(g_fed_peers[idx].Endpoint[0..160], ep_b[0..ep_n])
+        g_fed_peers[idx].RegionLen = json_unescape_copy(j_str(obj, b"region"), g_fed_peers[idx].Region[0..64])
+        g_fed_peers[idx].TierLen = json_unescape_copy(j_str(obj, b"tier"), g_fed_peers[idx].Tier[0..32])
+        g_fed_peers[idx].CostMicrosPerSec = j_i64(obj, b"cost_micros_per_sec", 0i64)
+        g_fed_peers[idx].FreeSlots = j_i64(obj, b"free_slots", 0i64)
+        g_fed_peers[idx].TotalSlots = j_i64(obj, b"total_slots", 0i64)
+        g_fed_peers[idx].MaxIsolationRank = j_i64(obj, b"max_isolation_rank", 0i64) as i32
+        g_fed_peers[idx].CaCnLen = c_copy(g_fed_peers[idx].CaCn[0..256], cn_b[0..cn_n])
+        g_fed_peers[idx].CaPemLen = c_copy(g_fed_peers[idx].CaPem[0..4096], g_fed_pem_tmp[0..pem_n])
+        pki_sha256_hex(g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen], g_fed_peers[idx].CaSha256[0..64])
+        g_fed_peers[idx].CaSha256Len = 64
+        g_fed_peers[idx].MeshPubLen = json_unescape_copy(j_str(obj, b"mesh_pub"), g_fed_peers[idx].MeshPub[0..128])
+        g_fed_peers[idx].P9AddrLen = json_unescape_copy(j_str(obj, b"p9_addr"), g_fed_peers[idx].P9Addr[0..160])
+        g_fed_peers[idx].Healthy = c_eq(j_str(obj, b"healthy"), b"true")
+        g_fed_peers[idx].LastProbeMs = j_i64(obj, b"last_probe_ms", 0i64)
+        let dok = j_i64(obj, b"dispatches_ok", 0i64)
+        if dok > 0 { g_fed_peers[idx].DispatchesOk = dok as u64 }
+        let derr = j_i64(obj, b"dispatches_err", 0i64)
+        if derr > 0 { g_fed_peers[idx].DispatchesErr = derr as u64 }
+        g_fed_peers[idx].SpentMicros = j_i64(obj, b"spent_micros", 0i64)
+        loaded = loaded + 1
+    }
+    PkiRebuildTrustBundle()
+    return loaded
+}
+
+func fed_local_capacity(t: &Tables, mut total_out: &mut i64, mut free_out: &mut i64, mut max_iso_out: &mut i32, mut ready_nodes_out: &mut i64) {
+    var total = 0i64
+    var free = 0i64
+    var max_iso = 0i32
+    var rnodes = 0i64
+    if t.Ready {
+        let ncnt = storage.TblScan(t.Nodes, g_fed_rows_tmp[0..256])
+        for i in 0usize..ncnt {
+            let row = g_fed_rows_tmp[i] as i32
+            var sb: [32]u8
+            let sn = storage.TblGetCell(row, 6, sb[0..32])
+            if !c_eq(sb[0..sn], b"Ready") { continue }
+            rnodes = rnodes + 1i64
+            let ncap = GetCellInt(row, 2)
+            let nused = GetCellInt(row, 3)
+            total = total + ncap
+            if ncap > nused { free = free + (ncap - nused) }
+            var ib: [32]u8
+            let in_len = storage.TblGetCell(row, 4, ib[0..32])
+            let rk = IsolationRank(ib[0..in_len])
+            if rk > max_iso { max_iso = rk }
+        }
+    }
+    *total_out = total
+    *free_out = free
+    *max_iso_out = max_iso
+    *ready_nodes_out = rnodes
+}
+
+func FedLocalHasCapacity(t: &Tables) -> bool {
+    var tot = 0i64
+    var free = 0i64
+    var max_iso = 0i32
+    var rnodes = 0i64
+    fed_local_capacity(t, &mut tot, &mut free, &mut max_iso, &mut rnodes)
+    return rnodes > 0i64 && free > 0i64
+}
+
+func FedCapacityJSON(t: &Tables, mut dst: []mut u8) -> usize {
+    var tot = 0i64
+    var free = 0i64
+    var max_iso = 0i32
+    var rnodes = 0i64
+    fed_local_capacity(t, &mut tot, &mut free, &mut max_iso, &mut rnodes)
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"cluster_id")
+    json.StrVal(&mut w, dst, ClusterIdentityID())
+    json.Key(&mut w, dst, b"region")
+    json.StrVal(&mut w, dst, ClusterIdentityRegion())
+    json.Key(&mut w, dst, b"tier")
+    json.StrVal(&mut w, dst, ClusterIdentityTier())
+    json.Key(&mut w, dst, b"cost_micros_per_sec")
+    json.I64Val(&mut w, dst, ClusterIdentityCostMicros())
+    json.Key(&mut w, dst, b"ca_cn")
+    json.StrVal(&mut w, dst, PkiCaCn())
+    json.Key(&mut w, dst, b"ready_nodes")
+    json.I64Val(&mut w, dst, rnodes)
+    json.Key(&mut w, dst, b"total_slots")
+    json.I64Val(&mut w, dst, tot)
+    json.Key(&mut w, dst, b"free_slots")
+    json.I64Val(&mut w, dst, free)
+    json.Key(&mut w, dst, b"max_isolation_rank")
+    json.I64Val(&mut w, dst, max_iso as i64)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func FedProbePeer(idx: usize, now_ms: i64) -> bool uses /net:rw, /clock:ro, /rand:ro {
+    if idx >= FED_MAX_PEERS || !g_fed_peers[idx].Used { return false }
+    if !ClientMtlsReady() { return false }
+    let ep = str.from_bytes(g_fed_peers[idx].Endpoint[0..g_fed_peers[idx].EndpointLen])
+    var st = 0i32
+    let rn = HttpCallMtlsCustom(
+        ep,
+        b"GET",
+        b"/api/v1/fed/capacity",
+        b"",
+        b"",
+        g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen],
+        ClientMtlsCertDer(),
+        ClientMtlsKeyPriv32(),
+        g_fed_resp_buf[0..65536],
+        &mut st,
+        5000u32,
+    )
+    g_fed_peers[idx].LastProbeMs = now_ms
+    if st != 200 || rn == 0 {
+        g_fed_peers[idx].Healthy = false
+        return false
+    }
+    let body = g_fed_resp_buf[0..rn]
+    g_fed_peers[idx].Healthy = true
+    g_fed_peers[idx].TotalSlots = j_i64(body, b"total_slots", g_fed_peers[idx].TotalSlots)
+    g_fed_peers[idx].FreeSlots = j_i64(body, b"free_slots", g_fed_peers[idx].FreeSlots)
+    g_fed_peers[idx].MaxIsolationRank = j_i64(body, b"max_isolation_rank", g_fed_peers[idx].MaxIsolationRank as i64) as i32
+    let reg = j_str(body, b"region")
+    if reg.len > 0 { g_fed_peers[idx].RegionLen = json_unescape_copy(reg, g_fed_peers[idx].Region[0..64]) }
+    let tier = j_str(body, b"tier")
+    if tier.len > 0 { g_fed_peers[idx].TierLen = json_unescape_copy(tier, g_fed_peers[idx].Tier[0..32]) }
+    let cost = j_i64(body, b"cost_micros_per_sec", g_fed_peers[idx].CostMicrosPerSec)
+    if cost >= 0i64 { g_fed_peers[idx].CostMicrosPerSec = cost }
+    return true
+}
+
+func FedProbeAll(now_ms: i64) -> usize uses /net:rw, /clock:ro, /rand:ro {
+    var healthy = 0usize
+    for i in 0usize..FED_MAX_PEERS {
+        if !g_fed_peers[i].Used { continue }
+        if FedProbePeer(i, now_ms) {
+            healthy = healthy + 1
+        }
+    }
+    return healthy
+}
+
+func fed_region_matches(job: &JobSpec, region: []u8) -> bool {
+    if job.FedRegionCount == 0 { return true }
+    for i in 0usize..job.FedRegionCount {
+        if c_eq(job.FedRegions[i][0..job.FedRegionLens[i]], region) {
+            return true
+        }
+    }
+    return false
+}
+
+func fed_tier_matches(job: &JobSpec, tier: []u8) -> bool {
+    if job.FedTierLen == 0 { return true }
+    return c_eq(job.FedTier[0..job.FedTierLen], tier)
+}
+
+func FedLocalMatchesJob(t: &Tables, job: &JobSpec) -> bool {
+    if job.FedDataStrict { return true }
+    if !fed_region_matches(job, ClusterIdentityRegion()) { return false }
+    if !fed_tier_matches(job, ClusterIdentityTier()) { return false }
+    if job.FedSpillover && !FedLocalHasCapacity(t) { return false }
+    return true
+}
+
+func FedJobStepCostSum(job: &JobSpec) -> i64 {
+    var sum = 0i64
+    for i in 0usize..job.StepCount {
+        if job.Steps[i].CostMicros > 0i64 {
+            sum = sum + job.Steps[i].CostMicros
+        }
+    }
+    return sum
+}
+
+func FedSelectPeer(job: &JobSpec) -> i32 {
+    var min_iso = 0i32
+    if job.FedIsolationMinLen > 0 {
+        min_iso = IsolationRank(job.FedIsolationMin[0..job.FedIsolationMinLen])
+    }
+    var best = -1i32
+    var best_cost = 0i64
+    var best_free = -1i64
+    for i in 0usize..FED_MAX_PEERS {
+        if !g_fed_peers[i].Used { continue }
+        if !fed_region_matches(job, g_fed_peers[i].Region[0..g_fed_peers[i].RegionLen]) { continue }
+        if !fed_tier_matches(job, g_fed_peers[i].Tier[0..g_fed_peers[i].TierLen]) { continue }
+        if !FedPlacementGate(
+            g_fed_peers[i].Healthy,
+            g_fed_peers[i].FreeSlots,
+            g_fed_peers[i].MaxIsolationRank,
+            min_iso,
+            g_fed_peers[i].CostMicrosPerSec,
+            job.FedMaxCostMicros,
+            job.FedDataStrict,
+        ) {
+            continue
+        }
+        if best < 0 ||
+            g_fed_peers[i].CostMicrosPerSec < best_cost ||
+            (g_fed_peers[i].CostMicrosPerSec == best_cost && g_fed_peers[i].FreeSlots > best_free) {
+            best = i as i32
+            best_cost = g_fed_peers[i].CostMicrosPerSec
+            best_free = g_fed_peers[i].FreeSlots
+        }
+    }
+    return best
+}
+
+func fed_has_over_budget_peer(job: &JobSpec) -> bool {
+    if job.FedMaxCostMicros <= 0i64 || job.FedDataStrict { return false }
+    var min_iso = 0i32
+    if job.FedIsolationMinLen > 0 {
+        min_iso = IsolationRank(job.FedIsolationMin[0..job.FedIsolationMinLen])
+    }
+    for i in 0usize..FED_MAX_PEERS {
+        if !g_fed_peers[i].Used || !g_fed_peers[i].Healthy { continue }
+        if g_fed_peers[i].FreeSlots <= 0i64 || g_fed_peers[i].MaxIsolationRank < min_iso { continue }
+        if !fed_region_matches(job, g_fed_peers[i].Region[0..g_fed_peers[i].RegionLen]) { continue }
+        if !fed_tier_matches(job, g_fed_peers[i].Tier[0..g_fed_peers[i].TierLen]) { continue }
+        if g_fed_peers[i].CostMicrosPerSec > job.FedMaxCostMicros {
+            return true
+        }
+    }
+    return false
+}
+
+func fed_write_err(mut out_json: []mut u8, mut out_len: &mut usize, code: []u8, msg: []u8, escrow: i64, cost: i64) {
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"error")
+    json.StrVal(&mut w, out_json, msg)
+    if code.len > 0 {
+        json.Key(&mut w, out_json, b"code")
+        json.StrVal(&mut w, out_json, code)
+    }
+    if escrow > 0i64 {
+        json.Key(&mut w, out_json, b"escrow_micros")
+        json.I64Val(&mut w, out_json, escrow)
+    }
+    if cost > 0i64 {
+        json.Key(&mut w, out_json, b"cost_micros")
+        json.I64Val(&mut w, out_json, cost)
+    }
+    json.ObjEnd(&mut w, out_json)
+    *out_len = w.pos
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+}
+
+// FedDispatchJob routes a job to the best matching federated peer over Hybrid PQ
+// mTLS using a freshly minted 300s single-use delegated SPIFFE SVID, enforces
+// exact micro-USD escrow (402 EUS5101), wipes the ephemeral key, and immediately
+// revokes the single-use SVID SHA-256 in the local CRL.
+func FedDispatchJob(
+    cluster_dir: str,
+    t: &mut Tables,
+    job: &JobSpec,
+    raw_job_json: []u8,
+    now_ms: i64,
+    mut out_json: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
+    *out_len = 0
+    if job.FedDataStrict {
+        fed_write_err(out_json, out_len, b"", b"data_locality strict prevents remote dispatch", 0i64, 0i64)
+        return 400i32
+    }
+    var escrow = job.FedMaxCostMicros
+    if job.BudgetMicros > 0i64 && (escrow == 0i64 || job.BudgetMicros < escrow) {
+        escrow = job.BudgetMicros
+    }
+    let step_sum = FedJobStepCostSum(job)
+    if escrow > 0i64 && step_sum > escrow {
+        fed_write_err(out_json, out_len, b"EUS5101", b"EUS5101: job step cost exceeds escrow budget", escrow, step_sum)
+        return 402i32
+    }
+
+    var idx_i = FedSelectPeer(job)
+    if idx_i < 0 {
+        // Opportunistically probe once if peers exist and none matched yet.
+        let _ = FedProbeAll(now_ms)
+        idx_i = FedSelectPeer(job)
+    }
+    if idx_i < 0 {
+        if fed_has_over_budget_peer(job) {
+            fed_write_err(out_json, out_len, b"EUS5101", b"EUS5101: matching federated peer exceeds max_cost_micros", escrow, step_sum)
+            return 402i32
+        }
+        fed_write_err(out_json, out_len, b"", b"no healthy federated peer matches placement constraints", escrow, step_sum)
+        return 503i32
+    }
+    let idx = idx_i as usize
+    if job.FedMaxCostMicros > 0i64 && g_fed_peers[idx].CostMicrosPerSec > job.FedMaxCostMicros {
+        fed_write_err(out_json, out_len, b"EUS5101", b"EUS5101: peer cost exceeds max_cost_micros", escrow, g_fed_peers[idx].CostMicrosPerSec)
+        return 402i32
+    }
+    if !PkiIsInitialized() {
+        fed_write_err(out_json, out_len, b"", b"local PKI not initialized for delegated SVID", escrow, 0i64)
+        return 503i32
+    }
+
+    // Mint 300s single-use delegated SVID: spiffe://<cluster_id>.k8d/fed/<job_name>.
+    let cid = ClusterIdentityID()
+    var svid_cn: [253]u8
+    var cp = c_copy(svid_cn[0..253], b"spiffe://")
+    cp = cp + c_copy(svid_cn[cp..253], cid)
+    cp = cp + c_copy(svid_cn[cp..253], b".k8d/fed/")
+    cp = cp + c_copy(svid_cn[cp..253], job.Name[0..job.NameLen])
+    var san_b: [128]u8
+    var sp = c_copy(san_b[0..128], cid)
+    sp = sp + c_copy(san_b[sp..128], b".k8d")
+
+    var svid_key: [32]u8
+    var svid_sha: [64]u8
+    let now_sec = now_ms / 1000i64
+    let pem_n = PkiIssueLeafCertWithTTL(
+        svid_cn[0..cp],
+        san_b[0..sp],
+        false,
+        true,
+        300i64,
+        now_sec,
+        g_fed_svid_pem[0..4096],
+        svid_key[0..32],
+        svid_sha[0..64],
+    )
+    if pem_n == 0 {
+        zero_slice(svid_key[0..32])
+        fed_write_err(out_json, out_len, b"", b"failed to mint delegated SVID", escrow, 0i64)
+        return 500i32
+    }
+    let der_n = pki_pem_to_der(g_fed_svid_pem[0..pem_n], g_fed_svid_der[0..4096])
+    if der_n == 0 {
+        zero_slice(svid_key[0..32])
+        fed_write_err(out_json, out_len, b"", b"failed to encode delegated SVID DER", escrow, 0i64)
+        return 500i32
+    }
+
+    var nb: [32]u8
+    var hp = c_copy(g_fed_hdr_buf[0..1024], b"Content-Type: application/json\r\nX-Kudanetes-Origin-Cluster: ")
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], cid)
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], b"\r\nX-Kudanetes-Escrow-Micros: ")
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], fmt_i64(escrow, nb[0..32]))
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], b"\r\n")
+
+    let _ = EmitClusterEvent(now_ms, b"fed.job_dispatched", g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen], job.Name[0..job.NameLen])
+
+    let ep = str.from_bytes(g_fed_peers[idx].Endpoint[0..g_fed_peers[idx].EndpointLen])
+    var st = 0i32
+    let rn = HttpCallMtlsCustom(
+        ep,
+        b"POST",
+        b"/api/v1/fed/execute",
+        g_fed_hdr_buf[0..hp],
+        raw_job_json,
+        g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen],
+        g_fed_svid_der[0..der_n],
+        svid_key[0..32],
+        g_fed_resp_buf[0..g_fed_resp_buf.len],
+        &mut st,
+        30000u32,
+    )
+    // Immediately wipe ephemeral SVID private key and revoke the single-use SVID SHA-256.
+    zero_slice(svid_key[0..32])
+    let _ = RevokeCert(t, svid_sha[0..64], svid_cn[0..cp], b"fed-single-use", now_ms)
+    if cluster_dir.len > 0 {
+        let _ = Save(cluster_dir)
+    }
+
+    g_fed_dispatches_total = g_fed_dispatches_total + 1u64
+    if st >= 200 && st < 300 {
+        let spent = j_i64(g_fed_resp_buf[0..rn], b"spent_micros", 0i64)
+        g_fed_peers[idx].DispatchesOk = g_fed_peers[idx].DispatchesOk + 1u64
+        if spent > 0i64 {
+            g_fed_peers[idx].SpentMicros = g_fed_peers[idx].SpentMicros + spent
+            g_fed_spent_micros_total = g_fed_spent_micros_total + spent
+        }
+        let _ = EmitClusterEvent(now_ms, b"fed.job_settled", g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen], fmt_i64(spent, nb[0..32]))
+    } else {
+        g_fed_peers[idx].DispatchesErr = g_fed_peers[idx].DispatchesErr + 1u64
+    }
+    if cluster_dir.len > 0 {
+        let _ = SaveFedPeers(cluster_dir)
+    }
+
+    if rn > 0 {
+        let cp_n = c_copy(out_json, g_fed_resp_buf[0..rn])
+        *out_len = cp_n
+        if cp_n < out_json.len { out_json[cp_n] = 0u8 }
+        return st
+    }
+    fed_write_err(out_json, out_len, b"", b"federated peer call failed", escrow, 0i64)
+    return 502i32
+}
+
+func fed_url_encode_byte(b: u8) -> bool {
+    let ok = (b >= 97u8 && b <= 122u8) ||
+        (b >= 65u8 && b <= 90u8) ||
+        (b >= 48u8 && b <= 57u8) ||
+        b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+    return !ok
+}
+
+func fed_url_encode(src: []u8, mut dst: []mut u8) -> usize {
+    let hx = b"0123456789ABCDEF"
+    var p = 0usize
+    for i in 0usize..src.len {
+        let b = src[i]
+        if fed_url_encode_byte(b) {
+            if p + 3 > dst.len { break }
+            dst[p] = 37u8
+            dst[p + 1] = hx[(b >> 4) as usize]
+            dst[p + 2] = hx[(b & 0x0fu8) as usize]
+            p = p + 3
+        } else {
+            if p + 1 > dst.len { break }
+            dst[p] = b
+            p = p + 1
+        }
+    }
+    return p
+}
+
+// FedPullArtifact fetches an artifact blob directly from a federated peer over
+// Hybrid PQ mTLS and stores it in the local content-addressed artifact store.
+func FedPullArtifact(
+    cluster_dir: str,
+    t: &mut Tables,
+    peer_id: []u8,
+    key: []u8,
+    run_id: []u8,
+    now_ms: i64,
+    mut out_json: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro {
+    *out_len = 0
+    let idx_i = FedFindPeerByID(peer_id)
+    if idx_i < 0 {
+        fed_write_err(out_json, out_len, b"", b"federated peer not found", 0i64, 0i64)
+        return 404i32
+    }
+    if key.len == 0 {
+        fed_write_err(out_json, out_len, b"", b"artifact key required", 0i64, 0i64)
+        return 400i32
+    }
+    if !ClientMtlsReady() {
+        fed_write_err(out_json, out_len, b"", b"local client mTLS credentials not ready", 0i64, 0i64)
+        return 503i32
+    }
+    let idx = idx_i as usize
+    var path_b: [512]u8
+    var pp = c_copy(path_b[0..512], b"/api/v1/artifacts/blob?key=")
+    pp = pp + fed_url_encode(key, path_b[pp..512])
+    let ep = str.from_bytes(g_fed_peers[idx].Endpoint[0..g_fed_peers[idx].EndpointLen])
+    var st = 0i32
+    let rn = HttpCallMtlsCustom(
+        ep,
+        b"GET",
+        path_b[0..pp],
+        b"",
+        b"",
+        g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen],
+        ClientMtlsCertDer(),
+        ClientMtlsKeyPriv32(),
+        g_fed_resp_buf[0..g_fed_resp_buf.len],
+        &mut st,
+        30000u32,
+    )
+    if st != 200 {
+        if rn > 0 {
+            *out_len = c_copy(out_json, g_fed_resp_buf[0..rn])
+            return st
+        }
+        fed_write_err(out_json, out_len, b"", b"failed to pull artifact from peer", 0i64, 0i64)
+        return 502i32
+    }
+    var ct_b: [128]u8
+    let ct_n = HttpLastHeader(b"Content-Type", ct_b[0..128])
+    var dig: [64]u8
+    if !PutArtifact(cluster_dir, t, key, run_id, ct_b[0..ct_n], g_fed_resp_buf[0..rn], now_ms, dig[0..64]) {
+        fed_write_err(out_json, out_len, b"", b"failed to store pulled artifact locally", 0i64, 0i64)
+        return 500i32
+    }
+    if cluster_dir.len > 0 {
+        let _ = Save(cluster_dir)
+    }
+    let _ = EmitClusterEvent(now_ms, b"fed.artifact_pulled", peer_id, key)
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"ok")
+    json.BoolVal(&mut w, out_json, true)
+    json.Key(&mut w, out_json, b"peer")
+    json.StrVal(&mut w, out_json, peer_id)
+    json.Key(&mut w, out_json, b"key")
+    json.StrVal(&mut w, out_json, key)
+    json.Key(&mut w, out_json, b"digest")
+    json.StrVal(&mut w, out_json, dig[0..64])
+    json.Key(&mut w, out_json, b"bytes")
+    json.U64Val(&mut w, out_json, rn as u64)
+    json.ObjEnd(&mut w, out_json)
+    *out_len = w.pos
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+    return 200i32
+}

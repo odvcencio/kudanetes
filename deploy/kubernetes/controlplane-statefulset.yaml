@@ -59,7 +59,7 @@ spec:
     spec:
       containers:
         - name: k8d-server
-          image: ghcr.io/odvcencio/kudanetes:v0.19.0
+          image: ghcr.io/odvcencio/kudanetes:v0.20.0
           imagePullPolicy: IfNotPresent
           command: ["/usr/local/bin/kudanetes"]
           args:

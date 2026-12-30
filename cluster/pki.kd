@@ -32,6 +32,117 @@ var g_pki_path: [512]u8
 var g_pki_der_tmp: [4096]u8
 var g_pki_pem_tmp: [4096]u8
 var g_pki_tbs_tmp: [2048]u8
+var g_pki_cn_der: [4096]u8
+var g_pki_ca_cn: [256]u8
+var g_pki_ca_cn_len: usize = 0
+var g_pki_trust_bundle: [69632]u8
+var g_pki_trust_bundle_len: usize = 0
+var g_cluster_id: [64]u8
+var g_cluster_id_len: usize = 0
+var g_cluster_region: [64]u8
+var g_cluster_region_len: usize = 0
+var g_cluster_tier: [32]u8
+var g_cluster_tier_len: usize = 0
+var g_cluster_cost_micros: i64 = 0i64
+
+func ClusterIdentityID() -> []u8 {
+    if g_cluster_id_len == 0 { return b"local" }
+    return g_cluster_id[0..g_cluster_id_len]
+}
+
+func ClusterIdentityRegion() -> []u8 {
+    if g_cluster_region_len == 0 { return b"local" }
+    return g_cluster_region[0..g_cluster_region_len]
+}
+
+func ClusterIdentityTier() -> []u8 {
+    if g_cluster_tier_len == 0 { return b"cpu" }
+    return g_cluster_tier[0..g_cluster_tier_len]
+}
+
+func ClusterIdentityCostMicros() -> i64 {
+    return g_cluster_cost_micros
+}
+
+func pki_set_default_ca_cn_from_id() {
+    let cid = ClusterIdentityID()
+    if c_eq(cid, b"local") {
+        g_pki_ca_cn_len = c_copy(g_pki_ca_cn[0..256], PKI_CA_CN.as_bytes())
+    } else {
+        var p = c_copy(g_pki_ca_cn[0..256], b"k8d-ca-")
+        p = p + c_copy(g_pki_ca_cn[p..256], cid)
+        g_pki_ca_cn_len = p
+    }
+}
+
+// SetClusterIdentity configures the local cluster's federated identity, region,
+// compute tier, and baseline cost rate (integer micro-USD/sec).
+// When cluster_id == "local", CA CN remains "k8d-cluster-ca" (backwards-compatible).
+// Otherwise, CA CN defaults to "k8d-ca-<cluster_id>".
+func SetClusterIdentity(cluster_id: str, region: str, tier: str, cost_micros_per_sec: i64) {
+    if cluster_id.len > 0 {
+        g_cluster_id_len = c_copy(g_cluster_id[0..64], cluster_id.as_bytes())
+    }
+    if region.len > 0 {
+        g_cluster_region_len = c_copy(g_cluster_region[0..64], region.as_bytes())
+    }
+    if tier.len > 0 {
+        g_cluster_tier_len = c_copy(g_cluster_tier[0..32], tier.as_bytes())
+    }
+    if cost_micros_per_sec >= 0i64 {
+        g_cluster_cost_micros = cost_micros_per_sec
+    }
+    pki_set_default_ca_cn_from_id()
+}
+
+func PkiCaCn() -> []u8 {
+    if g_pki_ca_cn_len > 0 { return g_pki_ca_cn[0..g_pki_ca_cn_len] }
+    let cid = ClusterIdentityID()
+    if c_eq(cid, b"local") { return PKI_CA_CN.as_bytes() }
+    pki_set_default_ca_cn_from_id()
+    return g_pki_ca_cn[0..g_pki_ca_cn_len]
+}
+
+func pki_extract_ca_cn_from_pem(ca_pem: []u8, mut out: []mut u8) -> usize {
+    let dn = pki_pem_to_der(ca_pem, g_pki_cn_der[0..4096])
+    if dn == 0 { return 0 }
+    let pr = x509.Parse(g_pki_cn_der[0..dn])
+    if pr.err != 0 { return 0 }
+    let cn = x509.SubjectCN(&pr.val)
+    if cn.len == 0 { return 0 }
+    return c_copy(out, cn)
+}
+
+func pki_refresh_ca_cn_from_loaded() {
+    let n = pki_extract_ca_cn_from_pem(g_pki_ca_pem[0..g_pki_ca_pem_len], g_pki_ca_cn[0..256])
+    if n > 0 {
+        g_pki_ca_cn_len = n
+    } else if g_pki_ca_cn_len == 0 {
+        pki_set_default_ca_cn_from_id()
+    }
+}
+
+// PkiRebuildTrustBundle concatenates the local CA PEM and all registered
+// federated peer CA PEMs into g_pki_trust_bundle for multi-CA mTLS verification.
+func PkiRebuildTrustBundle() {
+    var pos = 0usize
+    if g_pki_ca_pem_len > 0 {
+        pos = c_copy(g_pki_trust_bundle[0..g_pki_trust_bundle.len], g_pki_ca_pem[0..g_pki_ca_pem_len])
+        if pos > 0 && g_pki_trust_bundle[pos - 1] != 10u8 && pos < g_pki_trust_bundle.len {
+            g_pki_trust_bundle[pos] = 10u8
+            pos = pos + 1
+        }
+    }
+    FedAppendPeerCas(g_pki_trust_bundle[0..g_pki_trust_bundle.len], &mut pos)
+    g_pki_trust_bundle_len = pos
+}
+
+func PkiTrustBundlePem() -> []u8 {
+    if g_pki_trust_bundle_len > 0 {
+        return g_pki_trust_bundle[0..g_pki_trust_bundle_len]
+    }
+    return PkiCaPem()
+}
 
 struct JoinTokenSlot {
     InUse: bool,
@@ -207,6 +318,8 @@ func PkiReloadAfterUnseal(cluster_dir: str) -> bool uses /fs:ro, /factotum:ctl {
     zero_slice(priv32[0..32])
     if !srv_ok { return false }
     pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+    pki_refresh_ca_cn_from_loaded()
+    PkiRebuildTrustBundle()
     g_pki_ready = true
     return true
 }
@@ -239,7 +352,7 @@ func PkiIssueLeafCertWithTTL(
     let na = now_sec + eff_ttl
     var tbs_dig: [32]u8
     let tbs_r = x509.BuildLeafTbsP256(
-        PKI_CA_CN.as_bytes(),
+        PkiCaCn(),
         cn,
         san_dns,
         pub65[0..65],
@@ -445,6 +558,8 @@ func EnsureClusterPKI(cluster_dir: str) -> bool uses /fs:rw, /rand:ro, /clock:ro
         let _ = fs.chmod(pki_path(pki_dir, "server.key", g_pki_path[0..512]), 0o600u32)
         let _ = fs.chmod(pki_path(pki_dir, "client.key", g_pki_path[0..512]), 0o600u32)
         pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+        pki_refresh_ca_cn_from_loaded()
+        PkiRebuildTrustBundle()
         g_pki_ready = true
         return true
     }
@@ -455,8 +570,11 @@ func EnsureClusterPKI(cluster_dir: str) -> bool uses /fs:rw, /rand:ro, /clock:ro
     if nb < 0i64 { nb = 0i64 }
     let na = now_sec + 315360000i64
 
+    if g_pki_ca_cn_len == 0 {
+        pki_set_default_ca_cn_from_id()
+    }
     if !ing_generate_p256_key(priv32[0..32]) { return false }
-    let ca_der_r = x509.MakeSelfSignedP256(priv32[0..32], PKI_CA_CN.as_bytes(), nb, na, g_pki_der_tmp[0..g_pki_der_tmp.len])
+    let ca_der_r = x509.MakeSelfSignedP256(priv32[0..32], PkiCaCn(), nb, na, g_pki_der_tmp[0..g_pki_der_tmp.len])
     if ca_der_r.err != 0 || ca_der_r.val == 0 {
         zero_slice(priv32[0..32])
         return false
@@ -473,9 +591,8 @@ func EnsureClusterPKI(cluster_dir: str) -> bool uses /fs:rw, /rand:ro, /clock:ro
     zero_slice(priv32[0..32])
     if !sealed_ca { return false }
     pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+    PkiRebuildTrustBundle()
     g_pki_ready = true
-
-    // Mint server leaf cert signed keylessly by "cluster-ca".
     let spem_n = PkiIssueLeafCert(PKI_SRV_CN.as_bytes(), b"localhost", true, false, now_sec, g_pki_pem_tmp[0..g_pki_pem_tmp.len], priv32[0..32])
     if spem_n == 0 {
         zero_slice(priv32[0..32])
@@ -532,6 +649,8 @@ func LoadWorkerPki(cluster_dir: str) -> bool uses /fs:ro, /factotum:ctl {
     zero_slice(priv32[0..32])
     if !ok { return false }
     pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+    pki_refresh_ca_cn_from_loaded()
+    PkiRebuildTrustBundle()
     g_pki_ready = true
     return true
 }
@@ -567,7 +686,7 @@ func WriteCaStatusJSON(mtls_only: bool, peer_cn: []u8, mut dst: []mut u8) -> usi
     json.Key(&mut w, dst, b"initialized")
     json.BoolVal(&mut w, dst, g_pki_ready)
     json.Key(&mut w, dst, b"ca_cn")
-    json.StrVal(&mut w, dst, PKI_CA_CN.as_bytes())
+    json.StrVal(&mut w, dst, PkiCaCn())
     json.Key(&mut w, dst, b"ca_sha256")
     if g_pki_ready { json.StrVal(&mut w, dst, g_pki_ca_sha256[0..64]) }
     else { json.StrVal(&mut w, dst, b"") }

@@ -28,8 +28,12 @@ var g_srv_mtls_only: bool = false
 var g_srv_no_mtls: bool = false
 var g_srv_peer_cn: [256]u8
 var g_srv_peer_cn_len: usize = 0
+var g_srv_peer_issuer_cn: [256]u8
+var g_srv_peer_issuer_cn_len: usize = 0
 var g_srv_peer_sha: [64]u8
 var g_srv_peer_sha_len: usize = 0
+var g_fed_exec_out: [65536]u8
+var g_fed_exec_resp: [131072]u8
 var g_srv_ch_rec: [16645]u8
 var g_srv_tx_hdr: [4096]u8
 var g_srv_file_chunk: [16384]u8
@@ -157,6 +161,7 @@ func gw_close_conn(conn: i32) uses /net:rw, /clock:ro {
         tls.Close(&mut g_srv_tls, conn)
         g_srv_is_tls = false
         g_srv_peer_cn_len = 0
+        g_srv_peer_issuer_cn_len = 0
         g_srv_peer_sha_len = 0
     }
     net.close(conn)
@@ -745,6 +750,13 @@ func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64
         if n < out_json.len { out_json[n] = 0u8 }
         return -1
     }
+    if g_job.HasFederation && !g_job.FedDataStrict && !FedLocalMatchesJob(t, &g_job) {
+        var fed_len = 0usize
+        let fst = FedDispatchJob(cluster_dir, t, &g_job, raw_json, now_ms, out_json, &mut fed_len)
+        if fst >= 200 && fst < 300 { return 0 }
+        if fst == 402 { return -2 }
+        return 1
+    }
     return SubmitJob(cluster_dir, t, &g_job, now_ms, out_json)
 }
 
@@ -812,8 +824,24 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/ca/revoke" ||
         ps == "/api/v1/ca/rotate" ||
         ps == "/api/v1/ca/join-token" ||
+        ps == "/api/v1/fed/peers" ||
+        str.starts_with(ps, "/api/v1/fed/peers/") ||
+        ps == "/api/v1/fed/probe" ||
+        ps == "/api/v1/fed/artifact-pull" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
+}
+
+func is_federated_allowed_route(ps: str, method: http.Method) -> bool {
+    let is_ro = method == http.Method.Get || method == http.Method.Head
+    return (method == http.Method.Get && ps == "/healthz") ||
+        (method == http.Method.Get && ps == "/api/v1/fed/capacity") ||
+        (method == http.Method.Get && ps == "/api/v1/ca/cert") ||
+        (method == http.Method.Get && ps == "/api/v1/ca/crl") ||
+        (method == http.Method.Post && ps == "/api/v1/fed/execute") ||
+        (method == http.Method.Get && ps == "/api/v1/artifacts/blob") ||
+        (method == http.Method.Post && ps == "/api/v1/artifacts") ||
+        (is_ro && (ps == "/v2" || str.starts_with(ps, "/v2/")))
 }
 
 func is_worker_allowed_route(ps: str, method: http.Method) -> bool {
@@ -1042,6 +1070,7 @@ func srv_read_exact_net(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> usize 
 func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
     g_srv_is_tls = false
     g_srv_peer_cn_len = 0
+    g_srv_peer_issuer_cn_len = 0
     g_srv_peer_sha_len = 0
     var hdr5: [5]u8
     let got5 = srv_read_exact_net(conn, hdr5[0..5], timeout_ms)
@@ -1065,7 +1094,7 @@ func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32)
             seed[32..64],
             seed[64..96],
             PkiServerCertDer(),
-            PkiCaPem(),
+            PkiTrustBundlePem(),
             now_sec,
             cv_dig[0..32],
         )
@@ -1079,6 +1108,8 @@ func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32)
         g_srv_is_tls = true
         let pcn = tls.PeerCommonName(&g_srv_tls)
         g_srv_peer_cn_len = c_copy(g_srv_peer_cn[0..256], pcn)
+        let picn = tls.PeerIssuerCommonName(&g_srv_tls)
+        g_srv_peer_issuer_cn_len = c_copy(g_srv_peer_issuer_cn[0..256], picn)
         let psha = tls.PeerCertSha256(&g_srv_tls)
         if psha.len == 32 {
             let er = hex.Encode(psha, g_srv_peer_sha[0..64])
@@ -1139,8 +1170,10 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if VaultIsSealed() {
             println("kudanetes mTLS: waiting for Vault unseal")
         } else if EnsureClusterPKI(cluster_dir) {
+            let loaded_fed = LoadFedPeers(cluster_dir)
+            PkiRebuildTrustBundle()
             let _ = SetClientMtlsDirOpt(cluster_dir, g_srv_mtls_only)
-            println("kudanetes mTLS (default): https://{} (Keyless X25519MLKEM768, CA: {})", listen_addr, PkiCaPemPath())
+            println("kudanetes mTLS (default): https://{} (Keyless X25519MLKEM768, CA: {}, CN: {}, peers: {})", listen_addr, PkiCaPemPath(), str.from_bytes(PkiCaCn()), loaded_fed)
         } else {
             eprintln("kudanetes server: warning - failed to initialize cluster PKI")
         }
@@ -1201,25 +1234,35 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
 
         if ps == "/healthz" {
-            var hw = json.JsonInit(256)
-            json.ObjBegin(&mut hw, g_http_resp[0..256])
-            json.Key(&mut hw, g_http_resp[0..256], b"ok")
-            json.BoolVal(&mut hw, g_http_resp[0..256], true)
-            json.Key(&mut hw, g_http_resp[0..256], b"backend")
-            json.StrVal(&mut hw, g_http_resp[0..256], b"deltadb-v0.6.0")
-            json.Key(&mut hw, g_http_resp[0..256], b"runtime")
-            json.StrVal(&mut hw, g_http_resp[0..256], b"kudanetes")
-            json.Key(&mut hw, g_http_resp[0..256], b"version")
-            json.StrVal(&mut hw, g_http_resp[0..256], b"0.19.0")
-            json.Key(&mut hw, g_http_resp[0..256], b"mtls")
-            json.BoolVal(&mut hw, g_http_resp[0..256], g_srv_is_tls)
-            json.Key(&mut hw, g_http_resp[0..256], b"pq_group")
-            json.StrVal(&mut hw, g_http_resp[0..256], b"X25519MLKEM768")
+            var hw = json.JsonInit(1024)
+            json.ObjBegin(&mut hw, g_http_resp[0..1024])
+            json.Key(&mut hw, g_http_resp[0..1024], b"ok")
+            json.BoolVal(&mut hw, g_http_resp[0..1024], true)
+            json.Key(&mut hw, g_http_resp[0..1024], b"backend")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"deltadb-v0.6.0")
+            json.Key(&mut hw, g_http_resp[0..1024], b"runtime")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"kudanetes")
+            json.Key(&mut hw, g_http_resp[0..1024], b"version")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.20.0")
+            json.Key(&mut hw, g_http_resp[0..1024], b"cluster_id")
+            json.StrVal(&mut hw, g_http_resp[0..1024], ClusterIdentityID())
+            json.Key(&mut hw, g_http_resp[0..1024], b"region")
+            json.StrVal(&mut hw, g_http_resp[0..1024], ClusterIdentityRegion())
+            json.Key(&mut hw, g_http_resp[0..1024], b"tier")
+            json.StrVal(&mut hw, g_http_resp[0..1024], ClusterIdentityTier())
+            json.Key(&mut hw, g_http_resp[0..1024], b"mtls")
+            json.BoolVal(&mut hw, g_http_resp[0..1024], g_srv_is_tls)
+            json.Key(&mut hw, g_http_resp[0..1024], b"pq_group")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"X25519MLKEM768")
             if g_srv_is_tls && g_srv_peer_cn_len > 0 {
-                json.Key(&mut hw, g_http_resp[0..256], b"peer_cn")
-                json.StrVal(&mut hw, g_http_resp[0..256], g_srv_peer_cn[0..g_srv_peer_cn_len])
+                json.Key(&mut hw, g_http_resp[0..1024], b"peer_cn")
+                json.StrVal(&mut hw, g_http_resp[0..1024], g_srv_peer_cn[0..g_srv_peer_cn_len])
             }
-            json.ObjEnd(&mut hw, g_http_resp[0..256])
+            if g_srv_is_tls && g_srv_peer_issuer_cn_len > 0 {
+                json.Key(&mut hw, g_http_resp[0..1024], b"issuer_cn")
+                json.StrVal(&mut hw, g_http_resp[0..1024], g_srv_peer_issuer_cn[0..g_srv_peer_issuer_cn_len])
+            }
+            json.ObjEnd(&mut hw, g_http_resp[0..1024])
             let _ = gw_write_json(conn, 200, g_http_resp[0..hw.pos])
             gw_close_conn(conn)
             continue
@@ -1263,6 +1306,18 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             continue
         }
         if ps == "/v2" || str.starts_with(ps, "/v2/") {
+            if g_srv_is_tls && g_srv_peer_issuer_cn_len > 0 && !c_eq(g_srv_peer_issuer_cn[0..g_srv_peer_issuer_cn_len], PkiCaCn()) {
+                if FedFindPeerByCaCn(g_srv_peer_issuer_cn[0..g_srv_peer_issuer_cn_len]) < 0 {
+                    let _ = gw_send_json(conn, 401, b"", b"{\"error\":\"unauthorized: unknown peer CA\"}")
+                    gw_close_conn(conn)
+                    continue
+                }
+                if req.method != http.Method.Get && req.method != http.Method.Head {
+                    let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: federated peer cannot write registry\"}")
+                    gw_close_conn(conn)
+                    continue
+                }
+            }
             let prev_reg_rev = t.Revision
             let _ = HandleRegistryHTTP(cluster_dir, &mut t, conn, &req, g_srv_req[0..g_srv_req.len], now_ms)
             if t.Revision != prev_reg_rev {
@@ -1305,15 +1360,35 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             str.starts_with(ps, "/api/v1/secrets/") ||
             ps == "/api/v1/ingress/routes" ||
             ps == "/api/v1/mesh/status" ||
+            ps == "/api/v1/fed/peers" ||
+            str.starts_with(ps, "/api/v1/fed/peers/") ||
+            ps == "/api/v1/fed/probe" ||
+            ps == "/api/v1/fed/execute" ||
+            ps == "/api/v1/fed/artifact-pull" ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore"
         let has_mtls = g_srv_is_tls && g_srv_peer_cn_len > 0
         if has_mtls && !has_tok {
             let pcn = g_srv_peer_cn[0..g_srv_peer_cn_len]
-            if c_eq(pcn, b"k8d-admin") || str.starts_with(str.from_bytes(pcn), "admin") {
-                req_role_n = c_copy(req_role_b[0..32], b"admin")
+            let picn = g_srv_peer_issuer_cn[0..g_srv_peer_issuer_cn_len]
+            let is_local_issuer = picn.len > 0 && c_eq(picn, PkiCaCn())
+            if is_local_issuer {
+                if c_eq(pcn, b"k8d-admin") || str.starts_with(str.from_bytes(pcn), "admin") {
+                    req_role_n = c_copy(req_role_b[0..32], b"admin")
+                } else {
+                    req_role_n = c_copy(req_role_b[0..32], b"worker")
+                }
+            } else if picn.len > 0 && FedFindPeerByCaCn(picn) >= 0 {
+                req_role_n = c_copy(req_role_b[0..32], b"federated")
             } else {
-                req_role_n = c_copy(req_role_b[0..32], b"worker")
+                let _ = gw_send_json(conn, 401, b"", b"{\"error\":\"unauthorized: untrusted peer CA issuer\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            if c_eq(req_role_b[0..req_role_n], b"federated") && !is_federated_allowed_route(ps, req.method) {
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: federated peer denied on route\"}")
+                gw_close_conn(conn)
+                continue
             }
             if c_eq(req_role_b[0..req_role_n], b"worker") && (is_admin_route(ps) || !is_worker_allowed_route(ps, req.method)) {
                 let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: worker cert cannot call admin endpoint\"}")
@@ -1331,6 +1406,207 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
+        }
+
+        if ps == "/api/v1/fed/capacity" && req.method == http.Method.Get {
+            let fn = FedCapacityJSON(&t, g_http_resp[0..g_http_resp.len])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..fn])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/peers" && req.method == http.Method.Get {
+            let fn = FedPeersJSON(g_http_resp[0..g_http_resp.len])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..fn])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/peers" && req.method == http.Method.Post {
+            var cid_b: [64]u8
+            let cid_n = json_unescape_copy(j_str(req.body, b"cluster_id"), cid_b[0..64])
+            var ep_b: [160]u8
+            let ep_n = json_unescape_copy(j_str(req.body, b"endpoint"), ep_b[0..160])
+            var ca_b: [4096]u8
+            let ca_n = json_unescape_copy(j_str(req.body, b"ca_pem"), ca_b[0..4096])
+            var reg_b: [64]u8
+            let reg_n = json_unescape_copy(j_str(req.body, b"region"), reg_b[0..64])
+            var tier_b: [32]u8
+            let tier_n = json_unescape_copy(j_str(req.body, b"tier"), tier_b[0..32])
+            var mpub_b: [128]u8
+            let mpub_n = json_unescape_copy(j_str(req.body, b"mesh_pub"), mpub_b[0..128])
+            var p9_b: [160]u8
+            let p9_n = json_unescape_copy(j_str(req.body, b"p9_addr"), p9_b[0..160])
+            let cost_m = j_i64(req.body, b"cost_micros_per_sec", 0i64)
+            let slot = FedAddPeer(
+                cluster_dir,
+                cid_b[0..cid_n],
+                ep_b[0..ep_n],
+                ca_b[0..ca_n],
+                reg_b[0..reg_n],
+                tier_b[0..tier_n],
+                cost_m,
+                mpub_b[0..mpub_n],
+                p9_b[0..p9_n],
+            )
+            if slot == -3i32 {
+                let _ = gw_send_json(conn, 409, b"", b"{\"error\":\"peer CA CN or cluster_id collides with local or existing peer\"}")
+            } else if slot == -4i32 {
+                let _ = gw_send_json(conn, 507, b"", b"{\"error\":\"federation peer table full\"}")
+            } else if slot < 0 {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid peer (cluster_id, endpoint, and valid ca_pem required)\"}")
+            } else {
+                let _ = EmitClusterEvent(now_ms, b"fed.peer_added", cid_b[0..cid_n], ep_b[0..ep_n])
+                let fn = FedPeersJSON(g_http_resp[0..g_http_resp.len])
+                let _ = gw_write_json(conn, 200, g_http_resp[0..fn])
+            }
+            gw_close_conn(conn)
+            continue
+        }
+        if str.starts_with(ps, "/api/v1/fed/peers/") && req.method == http.Method.Delete {
+            let pid_raw = str.slice(ps, 18, ps.len).as_bytes()
+            var pid_b: [64]u8
+            let pid_n = URLDecodeCopy(pid_raw, pid_b[0..64])
+            if pid_n == 0 || !FedRemovePeer(cluster_dir, pid_b[0..pid_n]) {
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"peer not found\"}")
+            } else {
+                let _ = EmitClusterEvent(now_ms, b"fed.peer_removed", pid_b[0..pid_n], b"")
+                let _ = gw_send_json(conn, 200, b"", b"{\"removed\":true}")
+            }
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/probe" && req.method == http.Method.Post {
+            let healthy = FedProbeAll(now_ms)
+            let _ = SaveFedPeers(cluster_dir)
+            var pw = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut pw, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut pw, g_http_resp[0..g_http_resp.len], b"healthy")
+            json.U64Val(&mut pw, g_http_resp[0..g_http_resp.len], healthy as u64)
+            json.Key(&mut pw, g_http_resp[0..g_http_resp.len], b"peers")
+            let pjn = FedPeersJSON(g_fed_exec_resp[0..g_fed_exec_resp.len])
+            if pw.pos + pjn < g_http_resp.len {
+                pw.pos = pw.pos + c_copy(g_http_resp[pw.pos..g_http_resp.len], g_fed_exec_resp[0..pjn])
+            }
+            json.ObjEnd(&mut pw, g_http_resp[0..g_http_resp.len])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..pw.pos])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/execute" && req.method == http.Method.Post {
+            let origin_hdr = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Origin-Cluster")
+            let escrow_hdr = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Escrow-Micros")
+            var escrow = 0i64
+            if escrow_hdr.len > 0 { escrow = parse_i64(escrow_hdr) }
+            if !ParseJobSpecJSON(req.body, &mut g_job) {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid kudanetes job JSON\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            if escrow <= 0i64 { escrow = g_job.FedMaxCostMicros }
+            if escrow <= 0i64 && g_job.BudgetMicros > 0i64 { escrow = g_job.BudgetMicros }
+            let step_sum = FedJobStepCostSum(&g_job)
+            if g_job.FedMaxCostMicros > 0i64 && ClusterIdentityCostMicros() > g_job.FedMaxCostMicros {
+                var elen = 0usize
+                fed_write_err(g_http_resp[0..1024], &mut elen, b"EUS5101", b"EUS5101: local cluster rate exceeds max_cost_micros", escrow, ClusterIdentityCostMicros())
+                let _ = gw_send_json(conn, 402, b"", g_http_resp[0..elen])
+                gw_close_conn(conn)
+                continue
+            }
+            if escrow > 0i64 && (step_sum > escrow || !FedEscrowGate(g_job.BudgetMicros, escrow, step_sum)) {
+                var elen = 0usize
+                fed_write_err(g_http_resp[0..1024], &mut elen, b"EUS5101", b"EUS5101: step cost exceeds escrow budget", escrow, step_sum)
+                let _ = gw_send_json(conn, 402, b"", g_http_resp[0..elen])
+                gw_close_conn(conn)
+                continue
+            }
+            if g_job.OriginArtifactLen > 0 && origin_hdr.len > 0 {
+                var pull_len = 0usize
+                let pst = FedPullArtifact(
+                    cluster_dir,
+                    &mut t,
+                    origin_hdr,
+                    g_job.OriginArtifact[0..g_job.OriginArtifactLen],
+                    b"fed",
+                    now_ms,
+                    g_fed_exec_resp[0..4096],
+                    &mut pull_len,
+                )
+                if pst < 200 || pst >= 300 {
+                    let _ = gw_send_json(conn, 502, b"", b"{\"error\":\"failed to pull origin_artifact from origin cluster\"}")
+                    gw_close_conn(conn)
+                    continue
+                }
+            }
+            // Force strict local execution so federated jobs can never loop across peers.
+            g_job.FedDataStrict = true
+            let prev_fed_rev = t.Revision
+            g_fed_exec_out[0] = 0u8
+            let frc = SubmitJob(cluster_dir, &mut t, &g_job, now_ms, g_fed_exec_out[0..g_fed_exec_out.len])
+            if t.Revision != prev_fed_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_fed_rev, t.Revision)
+            }
+            let flen = cstr_len(g_fed_exec_out[0..g_fed_exec_out.len])
+            let fraw = g_fed_exec_out[0..flen]
+            let end_ms = (clock.wall_ns() / 1000000u64) as i64
+            var dur_ms = end_ms - now_ms
+            if dur_ms < 1i64 { dur_ms = 1i64 }
+            var spent = step_sum + (ClusterIdentityCostMicros() * dur_ms + 999i64) / 1000i64
+            if spent < 0i64 { spent = 0i64 }
+            if escrow > 0i64 && spent > escrow { spent = escrow }
+            var refunded = 0i64
+            if escrow > spent { refunded = escrow - spent }
+            var out_un: [32768]u8
+            let out_un_len = json_unescape_copy(j_str(fraw, b"stdout"), out_un[0..32768])
+            var st_b: [64]u8
+            var st_n = c_copy(st_b[0..64], j_str(fraw, b"status"))
+            if st_n == 0 {
+                if frc == 0 { st_n = c_copy(st_b[0..64], b"ok") }
+                else { st_n = c_copy(st_b[0..64], b"domain_failed") }
+            }
+            var fw = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut fw, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"status")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], st_b[0..st_n])
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"run_id")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], j_str(fraw, b"run_id"))
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"executed_on")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], ClusterIdentityID())
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"region")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], ClusterIdentityRegion())
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"tier")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], ClusterIdentityTier())
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"peer_cn")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], g_srv_peer_cn[0..g_srv_peer_cn_len])
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"issuer_cn")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], g_srv_peer_issuer_cn[0..g_srv_peer_issuer_cn_len])
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"spent_micros")
+            json.I64Val(&mut fw, g_http_resp[0..g_http_resp.len], spent)
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"escrow_micros")
+            json.I64Val(&mut fw, g_http_resp[0..g_http_resp.len], escrow)
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"refunded_micros")
+            json.I64Val(&mut fw, g_http_resp[0..g_http_resp.len], refunded)
+            json.Key(&mut fw, g_http_resp[0..g_http_resp.len], b"stdout")
+            json.StrVal(&mut fw, g_http_resp[0..g_http_resp.len], out_un[0..out_un_len])
+            json.ObjEnd(&mut fw, g_http_resp[0..g_http_resp.len])
+            let _ = EmitClusterEvent(now_ms, b"fed.job_executed", origin_hdr, j_str(fraw, b"run_id"))
+            let _ = gw_write_json(conn, 200, g_http_resp[0..fw.pos])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/artifact-pull" && req.method == http.Method.Post {
+            var pid_b: [64]u8
+            var pid_n = json_unescape_copy(j_str(req.body, b"peer_id"), pid_b[0..64])
+            if pid_n == 0 {
+                pid_n = json_unescape_copy(j_str(req.body, b"peer"), pid_b[0..64])
+            }
+            var key_b: [256]u8
+            let key_n = json_unescape_copy(j_str(req.body, b"key"), key_b[0..256])
+            var rid_b: [128]u8
+            let rid_n = json_unescape_copy(j_str(req.body, b"run_id"), rid_b[0..128])
+            var plen = 0usize
+            let pst = FedPullArtifact(cluster_dir, &mut t, pid_b[0..pid_n], key_b[0..key_n], rid_b[0..rid_n], now_ms, g_http_resp[0..g_http_resp.len], &mut plen)
+            let _ = gw_send_json(conn, pst as usize, b"", g_http_resp[0..plen])
+            gw_close_conn(conn)
+            continue
         }
 
         if ps == "/api/v1/ca/issue" && req.method == http.Method.Post {
@@ -2635,7 +2911,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 g_http_resp[0] = 0u8
                 let jrc = SubmitJobJSON(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
                 let plen = cstr_len(g_http_resp[0..g_http_resp.len])
-                if jrc < 0 {
+                if jrc == -2 {
+                    let _ = gw_send_json(conn, 402, b"", g_http_resp[0..plen])
+                } else if jrc < 0 {
                     let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
                 } else {
                     let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
