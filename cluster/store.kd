@@ -412,7 +412,8 @@ func upsert_row(tid: i32, key: []u8) -> i32 {
     if existing >= 0 {
         return existing
     }
-    let row = storage.TblInsertAuto(tid)
+    let pk = storage.TxHashBytes(key) as i64
+    let row = storage.TblInsert(tid, pk)
     if row < 0 { return row }
     let _ = storage.TblSetCell(row, 0, key)
     return row
@@ -1172,7 +1173,7 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"backend")
-    json.StrVal(&mut w, dst, b"deltadb-v0.6.0")
+    json.StrVal(&mut w, dst, b"deltadb-v0.8.0")
     json.Key(&mut w, dst, b"ready")
     json.BoolVal(&mut w, dst, t.Ready)
     json.Key(&mut w, dst, b"tables")

@@ -565,6 +565,26 @@ func PrepareCrunBundle(
         json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     }
 
+    // Optional real GPU device passthrough (/dev/nvidia* or /dev/kfd).
+    var gpu_devs: [8][64]u8
+    var gpu_dev_lens: [8]usize
+    let gpu_cnt = GpuCollectRealDevPaths(actor_id, gpu_devs[0..8], gpu_dev_lens[0..8])
+    if gpu_cnt > 0 {
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"devices")
+        json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        for gi in 0usize..gpu_cnt {
+            json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+            json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"path")
+            json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], gpu_devs[gi][0..gpu_dev_lens[gi]])
+            json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+            json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"c")
+            json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"fileMode")
+            json.U64Val(&mut w, g_oci_cfg[0..g_oci_cfg.len], 432u64)
+            json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        }
+        json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    }
+
     json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"namespaces")
     json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     add_ns_entry(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"user")

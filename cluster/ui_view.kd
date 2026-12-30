@@ -1,6 +1,6 @@
 // Shimu-powered SSR + partial-navigation Web UI for standalone Kudanetes (k8d).
 // Supports full HTML documents and `X-Shimu-Nav: 1` partial fragments across
-// /ui, /ui/actors, /ui/jobs, /ui/registry, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via x.web.
+// /ui, /ui/actors, /ui/jobs, /ui/registry, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via std.web.
 pkg cluster
 
 import (
@@ -8,7 +8,7 @@ import (
     shimu.web.nav
     shimu.web.style
     std.json
-    x.web
+    std.web
 )
 
 var g_k8d_ui_css: [16384]u8
@@ -21,7 +21,9 @@ func k8d_put(mut out: []mut u8, pos: usize, s: []u8) -> usize {
 }
 
 func k8d_build_css() -> usize {
-    var n = style.Sheet(g_k8d_ui_css[0..16384], b".k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem;margin-top:1rem}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;font:13px/1.45 ui-monospace,monospace}.k8d-tbl th,.k8d-tbl td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e2e8e4;vertical-align:top}.k8d-tbl th{color:#3c4a42;font-weight:600}")
+    let layout_css = b"body{font:15px/1.55 system-ui,-apple-system,sans-serif;color:#17221b;background:#f5f7f5;margin:0}header{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:1rem 1.5rem;border-bottom:1px solid #d5ddd6;background:#fff}nav{display:flex;flex-wrap:wrap;gap:1rem}main{max-width:1100px;margin:0 auto;padding:1.5rem}footer{max-width:1100px;margin:2rem auto 0;padding:1rem 1.5rem;border-top:1px solid #d5ddd6;display:flex;justify-content:space-between;gap:1rem;color:#4a5a50;font-size:.9rem}.brand{font-weight:700;color:#17221b;text-decoration:none}.eyebrow{font:600 .78rem/1.3 ui-monospace,monospace;text-transform:uppercase;color:#2354cc}"
+    let page_css = b".k8d-card{background:#fff;border:1px solid #c5cfc6;border-radius:10px;padding:1rem 1.2rem;margin-top:1rem}.k8d-pre{background:#101a2f;color:#e6edf7;border-radius:10px;padding:1rem;overflow:auto;font:13px/1.45 ui-monospace,monospace}.k8d-tbl{width:100%;border-collapse:collapse;font:13px/1.45 ui-monospace,monospace}.k8d-tbl th,.k8d-tbl td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid #e2e8e4;vertical-align:top}.k8d-tbl th{color:#3c4a42;font-weight:600}"
+    var n = style.Layers(g_k8d_ui_css[0..16384], layout_css, page_css)
     n = web.CssToken(g_k8d_ui_css[0..16384], n, b"k8d", b"accent", b"#2354cc")
     n = web.CssRule(g_k8d_ui_css[0..16384], n, b"k8d", b"eyebrow", b"letter-spacing", b"0.08em")
     return n
@@ -193,7 +195,7 @@ func RenderClusterShimuPage(
         }
         n = k8d_put(out, n, b"</tbody></table></div>")
     } else {
-        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.20.0 &middot; deltadb v0.6.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
+        n = k8d_put(out, n, b"<div class='eyebrow'>Pure Kuda 0.21.0 &middot; deltadb v0.8.0 &middot; Zero Go / Zero CGO</div><h1>Kudanetes (k8d) Control Plane</h1>")
         var sec_cnt_b: [32]u8
         let sec_cnt_s = fmt_u64(storage.TblRowCount(t.Secrets) as u64, sec_cnt_b[0..32])
         var cron_cnt_b: [32]u8
@@ -221,7 +223,7 @@ func RenderClusterShimuPage(
     if partial {
         n = k8d_put(out, n, b"</main>")
     } else {
-        n = k8d_put(out, n, b"</main><footer><span>Kudanetes (k8d)</span><span>Rendered by Shimu v0.6.1 &middot; deltadb v0.6.0</span></footer></body></html>")
+        n = k8d_put(out, n, b"</main><footer><span>Kudanetes (k8d)</span><span>Rendered by Shimu v0.8.1 &middot; deltadb v0.8.0</span></footer></body></html>")
     }
     return n
 }

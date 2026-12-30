@@ -19,7 +19,7 @@ jobs:
       - name: Bootstrap Kuda compiler
         run: |
           mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
-          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.20.0/kuda-selfhost-linux-amd64.tar.gz \
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.21.0/kuda-selfhost-linux-amd64.tar.gz \
             | tar -xz -C /tmp/kuda-seed
           SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
           test -n "$SEED"
@@ -31,8 +31,8 @@ jobs:
 
       - name: Fetch Kuda dependencies
         run: |
-          kuda get github.com/odvcencio/deltadb@v0.6.0 --git
-          kuda get github.com/odvcencio/shimu@v0.6.1 --git
+          kuda get github.com/odvcencio/deltadb@v0.8.0 --git
+          kuda get github.com/odvcencio/shimu@v0.8.1 --git
 
       - name: Verify formal invariants, build, test, e2e, release, and check zero Go/sh/py
         run: |

@@ -6,6 +6,7 @@ import (
     kudanetes.cluster
     std.crypto
     std.factotum
+    std.fs as stdfs
     std.http
     std.json
     std.mesh
@@ -118,7 +119,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", 1000i64, mcp_resp[0..32768])
     if ml == 0 || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_submit_job") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_gateway_egress") { return 731 }
     let mc = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_status\",\"arguments\":{}}}", 1000i64, mcp_resp[0..32768])
-    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.6.0") { return 732 }
+    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.8.0") { return 732 }
 
     // v0.4.0: CronJob manifest apply, Prometheus metrics, cordon/uncordon, 14-tool MCP, HMAC-SHA256 webhooks.
     let cron_yaml = b"---\nkind: CronJob\nname: nightly\ninterval_ms: 5000\ncommand: \"echo tick\"\n"
@@ -127,7 +128,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.20.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.21.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -296,7 +297,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.20.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.21.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -572,7 +573,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1094 }
     rl = p9.EncodeTread(req_b[0..4096], 3u16, 2u32, 0u64, 4096u32) ?? 0usize
     rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
-    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.6.0") { return 1095 }
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.8.0") { return 1095 }
 
     // /secrets metadata only (no raw secret leak!)
     var w_sec: [1]str; w_sec[0] = "secrets"
@@ -1064,7 +1065,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if !cluster.MtlsPolicyGate(true, true, 9usize) { return 1315 }
     // WriteCaStatusJSON includes pq_group and peer_cn when set.
     var ca_js: [512]u8
-    let ca_jn = cluster.WriteCaStatusJSON(true, b"k8d-admin", ca_js[0..512])
+    let ca_jn = cluster.WriteCaStatusJSON(true, b"k8d-admin", b"X25519MLKEM768", ca_js[0..512])
     if ca_jn == 0 || !cluster.BytesHasSub(ca_js[0..ca_jn], b"X25519MLKEM768") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"mtls_only\":true") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"peer_cn\":\"k8d-admin\"") { return 1316 }
 
     // v0.19.0: CrlDecisionGate, DeltaDB CRL (16th table), join tokens, live rotation,
@@ -1227,6 +1228,513 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     // Reset default identity for cleanliness.
     cluster.FedResetPeers()
     cluster.SetClusterIdentity("local", "local", "cpu", 0i64)
+
+    // v0.21.0: Reactor, Cloud Functions, CoW Volumes, Identity Service Mesh, GPU Leasing, K8s YAML import.
+    if !cluster.ReactorSlotGate(0u64, 32u64) { return 1400 }
+    if cluster.ReactorSlotGate(32u64, 32u64) { return 1401 }
+
+    // Function traffic split & scale-to-zero gates.
+    var w_ok: [2]i32 = [80i32, 20i32]
+    var w_bad: [2]i32 = [70i32, 20i32]
+    var w_neg: [2]i32 = [-10i32, 110i32]
+    if !cluster.FnTrafficSplitGate(w_ok[0..2], 2) { return 1402 }
+    if cluster.FnTrafficSplitGate(w_bad[0..2], 2) { return 1403 }
+    if cluster.FnTrafficSplitGate(w_neg[0..2], 2) { return 1404 }
+    if cluster.FnScaleGate(0i32, 4i32, 0i32, 30000i64, 30000i64) != 0i32 { return 1405 }
+    if cluster.FnScaleGate(1i32, 4i32, 0i32, 90000i64, 30000i64) != 1i32 { return 1406 }
+    if cluster.FnScaleGate(0i32, 2i32, 5i32, 0i64, 30000i64) != 2i32 { return 1407 }
+
+    // Deterministic 80/20 revision selector over 100 calls.
+    cluster.FnResetAll()
+    var t_v21: cluster.Tables
+    if !cluster.Init(&mut t_v21) { return 1408 }
+    let v21_dir = "/tmp/k8d_ut_v21"
+    let _ = fs.mkdir_all(v21_dir)
+    var fn_out: [4096]u8
+    if cluster.FnDeploy(v21_dir, &mut t_v21, b"{\"name\":\"ut-fn\",\"argv\":[\"/bin/echo\",\"r1\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1409 }
+    if cluster.FnDeploy(v21_dir, &mut t_v21, b"{\"name\":\"ut-fn\",\"canary_weight\":20,\"argv\":[\"/bin/echo\",\"r2\"]}", 2000i64, fn_out[0..4096]) != 0 { return 1410 }
+    let fidx = cluster.FnFind(b"ut-fn") as usize
+    var c0 = 0usize
+    var c1 = 0usize
+    for _k in 0usize..100 {
+        let sel = cluster.FnSelectRevision(fidx)
+        if sel == 0 { c0 = c0 + 1 }
+        else if sel == 1 { c1 = c1 + 1 }
+    }
+    if c0 != 80 || c1 != 20 { return 1411 }
+
+    // CoW volume create, put, path-traversal reject, snapshot, clone, ACL gate.
+    cluster.VolResetAll()
+    if !cluster.VolCreate(v21_dir, b"vdata", b"owner-cn", false, 0i64, 1000i64) { return 1412 }
+    if cluster.VolPutFile(v21_dir, b"vdata", b"../escape.txt", b"no", 1001i64) { return 1413 }
+    if !cluster.VolPutFile(v21_dir, b"vdata", b"hello.txt", b"cow-volume-ok", 1002i64) { return 1414 }
+    var vdig: [64]u8
+    if !cluster.VolSnapshot(v21_dir, b"vdata", b"s1", 1003i64, vdig[0..64]) { return 1415 }
+    if !cluster.VolClone(v21_dir, b"vdata", b"s1", b"vclone", b"owner-cn", 1004i64) { return 1416 }
+    var vgot: [128]u8
+    let vgn = cluster.VolGetFile(v21_dir, b"vclone", b"hello.txt", vgot[0..128])
+    if vgn != 13 || !cluster.BytesHasSub(vgot[0..vgn as usize], b"cow-volume-ok") { return 1417 }
+    let vidx = cluster.VolFind(b"vdata") as usize
+    if !cluster.VolAclGate(&cluster.g_volumes[vidx], b"owner-cn", true, false) { return 1418 }
+    if cluster.VolAclGate(&cluster.g_volumes[vidx], b"stranger-cn", false, false) { return 1419 }
+    if !cluster.VolAclGate(&cluster.g_volumes[vidx], b"stranger-cn", false, true) { return 1420 }
+
+    // Identity-routed service mesh ACL gate.
+    cluster.SvcMeshResetAll()
+    if !cluster.SvcMeshRegisterJSON(v21_dir, b"{\"name\":\"pay\",\"kind\":\"http\",\"target\":\"http://127.0.0.1:19999\",\"require_mtls\":true,\"allowed_callers\":[\"worker-a\"]}") { return 1421 }
+    let midx = cluster.SvcMeshFind(b"pay") as usize
+    if !cluster.SvcMeshAclGate(&cluster.g_mesh_svcs[midx], b"worker-a", true, false) { return 1422 }
+    if cluster.SvcMeshAclGate(&cluster.g_mesh_svcs[midx], b"worker-b", true, false) { return 1423 }
+    if cluster.SvcMeshAclGate(&cluster.g_mesh_svcs[midx], b"worker-a", false, false) { return 1424 }
+
+    // Exclusive GPU leasing & rollback.
+    cluster.GpuResetForTest()
+    if cluster.GpuRegisterSimulated(2usize, 16384i64, 500i64) != 2 { return 1425 }
+    var gdevs: [64]u8
+    var gdl = 0usize
+    if !cluster.GpuLease(b"act-1", 1i32, 60000i64, 1000i64, gdevs[0..64], &mut gdl) { return 1426 }
+    if cluster.GpuLease(b"act-2", 2i32, 60000i64, 1001i64, gdevs[0..64], &mut gdl) { return 1427 }
+    if cluster.GpuFreeCount() != 1 { return 1428 }
+    if cluster.GpuRelease(b"act-1") != 1 { return 1429 }
+    if cluster.GpuFreeCount() != 2 { return 1430 }
+
+    // Pure Kubernetes YAML import (Deployment + Job + CronJob + Secret).
+    let k8s_yaml = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n  template:\n    spec:\n      containers:\n      - name: web\n        image: alpine:3.20\n        command: [\"/bin/echo\", \"hi\"]\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: train\nspec:\n  template:\n    spec:\n      containers:\n      - name: t\n        image: cuda:12\n        resources:\n          limits:\n            nvidia.com/gpu: 2\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\nstringData:\n  PASSWORD: secret\n"
+    var k8s_out: [8192]u8
+    let kn = cluster.K8sImportYAML(k8s_yaml, k8s_out[0..8192])
+    if kn == 0 || !cluster.BytesHasSub(k8s_out[0..kn], b"\"count\":3") || !cluster.BytesHasSub(k8s_out[0..kn], b"\"kind\":\"function\"") || !cluster.BytesHasSub(k8s_out[0..kn], b"\"gpu\":2") || !cluster.BytesHasSub(k8s_out[0..kn], b"\"redacted\":true") { return 1431 }
+
+    // JobSpec v0.21 fields: volumes, service_binds, gpu.
+    var v21_job: cluster.JobSpec
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"vj\",\"gpu\":1,\"volumes\":[{\"name\":\"vdata\",\"mount\":\"data\",\"read_only\":false}],\"service_binds\":[\"pay\"],\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut v21_job) { return 1432 }
+    if v21_job.GpuCount != 1 || v21_job.VolumeCount != 1 || v21_job.ServiceBindCount != 1 { return 1433 }
+
+    // --- Astra remediation regression suite (FINDING-002..012) ---
+    var rdir_b: [96]u8
+    var nb_u: [32]u8
+    var rdp = 0usize
+    let rpfx = b"/tmp/k8d_ut_v21_reg_"
+    for k in 0usize..rpfx.len { rdir_b[rdp] = rpfx[k]; rdp = rdp + 1 }
+    let ts_u = clock.wall_ns() / 1000u64
+    var ttmp = ts_u
+    var tdig: [24]u8
+    var tdn = 0usize
+    if ttmp == 0u64 { tdig[0] = 48u8; tdn = 1 }
+    while ttmp > 0u64 && tdn < 24 {
+        tdig[tdn] = (48u64 + (ttmp % 10u64)) as u8
+        ttmp = ttmp / 10u64
+        tdn = tdn + 1
+    }
+    for k in 0usize..tdn { rdir_b[rdp] = tdig[tdn - 1 - k]; rdp = rdp + 1 }
+    let _ = nb_u
+    let reg_dir = str.from_bytes(rdir_b[0..rdp])
+    let _ = fs.mkdir_all(reg_dir)
+
+    // FINDING-002: 129-file volume snapshot must fail closed (never silently omit file #129).
+    cluster.VolResetAll()
+    if !cluster.VolCreate(reg_dir, b"vbig", b"owner-cn", false, 0i64, 1000i64) { return 1434 }
+    for fi in 0usize..129 {
+        var fn_b: [32]u8
+        var fp = 0usize
+        fn_b[fp] = 102u8; fp = fp + 1 // 'f'
+        var ftmp = fi
+        var fdig: [12]u8
+        var fdn = 0usize
+        if ftmp == 0 { fdig[0] = 48u8; fdn = 1 }
+        while ftmp > 0 && fdn < 12 {
+            fdig[fdn] = (48usize + (ftmp % 10usize)) as u8
+            ftmp = ftmp / 10usize
+            fdn = fdn + 1
+        }
+        for fk in 0usize..fdn { fn_b[fp] = fdig[fdn - 1 - fk]; fp = fp + 1 }
+        let fext = b".txt"
+        for fk in 0usize..fext.len { fn_b[fp] = fext[fk]; fp = fp + 1 }
+        if !cluster.VolPutFile(reg_dir, b"vbig", fn_b[0..fp], b"x", 1001i64) { return 1435 }
+    }
+    var big_dig: [64]u8
+    if cluster.VolSnapshot(reg_dir, b"vbig", b"s129", 1002i64, big_dig[0..64]) { return 1436 }
+    let vbig_idx = cluster.VolFind(b"vbig") as usize
+    if cluster.g_volumes[vbig_idx].SnapCount != 0 { return 1437 }
+
+    // FINDING-003: nested volume directories copied recursively on attach & write-back; missing vol fails.
+    if !cluster.VolCreate(reg_dir, b"vnest", b"owner-cn", false, 0i64, 1000i64) { return 1438 }
+    if !cluster.VolPutFile(reg_dir, b"vnest", b"config/app.json", b"{\"k\":\"v1\"}", 1001i64) { return 1439 }
+    if cluster.VolAttachToWorkspace(reg_dir, b"ut-vol-act", b"no-such-vol", b"mnt", false) { return 1440 }
+    if !cluster.VolAttachToWorkspace(reg_dir, b"ut-vol-act", b"vnest", b"mnt", false) { return 1441 }
+    var ws_b: [512]u8
+    let act_ws = cluster.EnsureActorWorkspace(reg_dir, b"ut-vol-act", ws_b[0..512])
+    var nest_p_b: [512]u8
+    var npp = 0usize
+    let awb = act_ws.as_bytes()
+    for k in 0usize..awb.len { nest_p_b[npp] = awb[k]; npp = npp + 1 }
+    let cfg_sfx = b"/mnt/config/app.json"
+    for k in 0usize..cfg_sfx.len { nest_p_b[npp] = cfg_sfx[k]; npp = npp + 1 }
+    if !fs.exists(str.from_bytes(nest_p_b[0..npp])) { return 1442 }
+    var out_d_b: [512]u8
+    var odp = 0usize
+    for k in 0usize..awb.len { out_d_b[odp] = awb[k]; odp = odp + 1 }
+    let out_d_sfx = b"/mnt/out/sub"
+    for k in 0usize..out_d_sfx.len { out_d_b[odp] = out_d_sfx[k]; odp = odp + 1 }
+    let _ = fs.mkdir_all(str.from_bytes(out_d_b[0..odp]))
+    var out_f_b: [512]u8
+    var ofp = 0usize
+    for k in 0usize..odp { out_f_b[ofp] = out_d_b[k]; ofp = ofp + 1 }
+    let out_f_sfx = b"/result.txt"
+    for k in 0usize..out_f_sfx.len { out_f_b[ofp] = out_f_sfx[k]; ofp = ofp + 1 }
+    if (fs.write_file(str.from_bytes(out_f_b[0..ofp]), b"nested-out-ok") ?? 0usize) != 13usize { return 1443 }
+    if !cluster.VolDetachFromWorkspace(reg_dir, b"ut-vol-act", b"vnest", b"mnt", false, 1005i64) { return 1444 }
+    var ngot: [64]u8
+    let ngn = cluster.VolGetFile(reg_dir, b"vnest", b"out/sub/result.txt", ngot[0..64])
+    if ngn != 13 || !cluster.BytesHasSub(ngot[0..ngn as usize], b"nested-out-ok") { return 1445 }
+
+    // FINDING-004: GPU step alias propagates non-simulated device path into OCI config.json.
+    cluster.GpuResetForTest()
+    if !cluster.GpuRegisterRealForTest(b"/dev/nvidia0", b"nvidia") { return 1446 }
+    if !cluster.GpuLease(b"job-parent", 1i32, 60000i64, 1000i64, gdevs[0..64], &mut gdl) { return 1447 }
+    if !cluster.GpuBindStepActor(b"job-parent", b"job-parent-s0a1") { return 1448 }
+    var rdevs: [8][64]u8
+    var rdev_lens: [8]usize
+    if cluster.GpuCollectRealDevPaths(b"job-parent-s0a1", rdevs[0..8], rdev_lens[0..8]) != 1 { return 1449 }
+    if !cluster.BytesHasSub(rdevs[0][0..rdev_lens[0]], b"/dev/nvidia0") { return 1450 }
+    var oci_dir_b: [512]u8
+    var oci_dir_n = 0usize
+    var oci_cid_b: [128]u8
+    var oci_cid_n = 0usize
+    var oci_argv: [1]str = ["/bin/true"]
+    var oci_env: [0]str
+    if !cluster.PrepareCrunBundle(reg_dir, b"job-parent-s0a1", act_ws, b"", oci_argv[0..1], oci_env[0..0], false, oci_dir_b[0..512], &mut oci_dir_n, oci_cid_b[0..128], &mut oci_cid_n) { return 1451 }
+    var ocfg_p: [544]u8
+    var ocp = 0usize
+    for k in 0usize..oci_dir_n { ocfg_p[ocp] = oci_dir_b[k]; ocp = ocp + 1 }
+    let ocfg_sfx = b"/config.json"
+    for k in 0usize..ocfg_sfx.len { ocfg_p[ocp] = ocfg_sfx[k]; ocp = ocp + 1 }
+    let ocfg_fd = fs.open_ro(str.from_bytes(ocfg_p[0..ocp])) ?? -1i32
+    if ocfg_fd < 0 { return 1452 }
+    var ocfg_buf: [16384]u8
+    let ocfg_n = fs.pread(ocfg_fd, 0u64, ocfg_buf[0..16384]) ?? 0usize
+    fs.close(ocfg_fd)
+    if !cluster.BytesHasSub(ocfg_buf[0..ocfg_n], b"/dev/nvidia0") { return 1453 }
+    let _ = cluster.GpuRelease(b"job-parent")
+    if cluster.GpuCollectRealDevPaths(b"job-parent-s0a1", rdevs[0..8], rdev_lens[0..8]) != 0 { return 1454 }
+
+    // FINDING-005: Federated spillover carries image, isolation, gpu, K8D_FN_*, CE_*; rejects local-only state.
+    cluster.FnResetAll()
+    var t_reg: cluster.Tables
+    if !cluster.Init(&mut t_reg) { return 1455 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"sp-gpu\",\"image\":\"cuda:12\",\"isolation\":\"oci\",\"gpu\":2,\"fed_spillover\":true,\"argv\":[\"/bin/echo\",\"ok\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1456 }
+    let sp_idx = cluster.FnFind(b"sp-gpu") as usize
+    var sp_json: [8192]u8
+    let sp_n = cluster.FnBuildFedSpilloverJSON(sp_idx, 0usize, b"POST", b"/infer", b"ai.req", b"src", b"id1", b"payload", sp_json[0..8192])
+    if sp_n == 0 { return 1457 }
+    var sp_job: cluster.JobSpec
+    if !cluster.ParseJobSpecJSON(sp_json[0..sp_n], &mut sp_job) { return 1458 }
+    if sp_job.GpuCount != 2 || !cluster.BytesHasSub(sp_job.Image[0..sp_job.ImageLen], b"cuda:12") || !cluster.BytesHasSub(sp_job.Isolation[0..sp_job.IsolationLen], b"oci") { return 1459 }
+    if !cluster.BytesHasSub(sp_json[0..sp_n], b"K8D_FN_METHOD=POST") || !cluster.BytesHasSub(sp_json[0..sp_n], b"K8D_FN_PATH=/infer") || !cluster.BytesHasSub(sp_json[0..sp_n], b"K8D_FN_BODY=payload") || !cluster.BytesHasSub(sp_json[0..sp_n], b"CE_TYPE=ai.req") || !cluster.BytesHasSub(sp_json[0..sp_n], b"CE_SOURCE=src") || !cluster.BytesHasSub(sp_json[0..sp_n], b"CE_ID=id1") { return 1460 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"sp-sec\",\"secrets\":[\"s1\"],\"fed_spillover\":true,\"argv\":[\"/bin/echo\",\"no\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1461 }
+    if cluster.FnBuildFedSpilloverJSON(cluster.FnFind(b"sp-sec") as usize, 0usize, b"POST", b"/", b"", b"", b"", b"", sp_json[0..8192]) != 0 { return 1462 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"sp-vol\",\"volume\":\"vnest\",\"fed_spillover\":true,\"argv\":[\"/bin/echo\",\"no\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1463 }
+    if cluster.FnBuildFedSpilloverJSON(cluster.FnFind(b"sp-vol") as usize, 0usize, b"POST", b"/", b"", b"", b"", b"", sp_json[0..8192]) != 0 { return 1464 }
+
+    // FINDING-006: Invalid deploys never allocate slots or evict existing revisions.
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"bad-fn\"}", 1000i64, fn_out[0..4096]) == 0 { return 1465 }
+    if cluster.FnFind(b"bad-fn") >= 0 { return 1466 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"1\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1467 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"2\"]}", 1001i64, fn_out[0..4096]) != 0 { return 1468 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"3\"]}", 1002i64, fn_out[0..4096]) != 0 { return 1469 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"4\"]}", 1003i64, fn_out[0..4096]) != 0 { return 1470 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"gpu\":2}", 1004i64, fn_out[0..4096]) == 0 { return 1471 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"gpu\":9,\"argv\":[\"/bin/echo\",\"5\"]}", 1005i64, fn_out[0..4096]) == 0 { return 1472 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[]}", 1006i64, fn_out[0..4096]) == 0 { return 1473 }
+    let tx_i = cluster.FnFind(b"fn-tx") as usize
+    if cluster.g_funcs[tx_i].RevCount != 4 || cluster.g_funcs[tx_i].NextRevNum != 5u32 || cluster.g_funcs[tx_i].GpuCount != 0 { return 1474 }
+    if !cluster.BytesHasSub(cluster.g_funcs[tx_i].Revs[0].RevID[0..cluster.g_funcs[tx_i].Revs[0].RevIDLen], b"r1") || !cluster.BytesHasSub(cluster.g_funcs[tx_i].Revs[3].RevID[0..cluster.g_funcs[tx_i].Revs[3].RevIDLen], b"r4") { return 1475 }
+
+    // FINDING-007: TrafficCursor persists across separate load -> select -> save cycles.
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-cur\",\"argv\":[\"/bin/echo\",\"1\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1476 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-cur\",\"canary_weight\":20,\"argv\":[\"/bin/echo\",\"2\"]}", 1001i64, fn_out[0..4096]) != 0 { return 1477 }
+    var rc0 = 0usize
+    var rc1 = 0usize
+    for _ck in 0usize..100 {
+        let _ = cluster.LoadFunctions(reg_dir)
+        let ci = cluster.FnFind(b"fn-cur") as usize
+        let csel = cluster.FnSelectRevision(ci)
+        if csel == 0 { rc0 = rc0 + 1 }
+        else if csel == 1 { rc1 = rc1 + 1 }
+        if !cluster.SaveFunctions(reg_dir) { return 1478 }
+    }
+    if rc0 != 80 || rc1 != 20 { return 1479 }
+
+    // FINDING-008: K8sImportYAML preserves final document with and without trailing newline.
+    let k8s_no_nl = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: one\nspec:\n  template:\n    spec:\n      containers:\n      - name: one\n        image: alpine:3.20\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: two\nspec:\n  template:\n    spec:\n      containers:\n      - name: two\n        image: alpine:3.20"
+    let kn2 = cluster.K8sImportYAML(k8s_no_nl, k8s_out[0..8192])
+    if kn2 == 0 || !cluster.BytesHasSub(k8s_out[0..kn2], b"\"count\":2") || !cluster.BytesHasSub(k8s_out[0..kn2], b"\"name\":\"two\"") { return 1480 }
+    let k8s_single_no_nl = b"kind: Deployment\nmetadata:\n  name: solo"
+    let kn3 = cluster.K8sImportYAML(k8s_single_no_nl, k8s_out[0..8192])
+    if kn3 == 0 || !cluster.BytesHasSub(k8s_out[0..kn3], b"\"count\":1") || !cluster.BytesHasSub(k8s_out[0..kn3], b"\"name\":\"solo\"") { return 1481 }
+
+    // FINDING-010: EnsureClusterPKI recovers from stale .init.lock when all 6 files already exist.
+    var pki_root_b: [128]u8
+    var prp = 0usize
+    for k in 0usize..rdp { pki_root_b[prp] = rdir_b[k]; prp = prp + 1 }
+    let pki_s = b"/pki_stale"
+    for k in 0usize..pki_s.len { pki_root_b[prp] = pki_s[k]; prp = prp + 1 }
+    let pki_root = str.from_bytes(pki_root_b[0..prp])
+    let _ = fs.mkdir_all(pki_root)
+    cluster.g_pki_ready = false
+    if !cluster.EnsureClusterPKI(pki_root) { return 1482 }
+    var lk_p_b: [160]u8
+    var lkp = 0usize
+    for k in 0usize..prp { lk_p_b[lkp] = pki_root_b[k]; lkp = lkp + 1 }
+    let lk_s = b"/.k8d/pki/.init.lock"
+    for k in 0usize..lk_s.len { lk_p_b[lkp] = lk_s[k]; lkp = lkp + 1 }
+    let old_ms = ((clock.wall_ns() / 1000000u64) as i64) - 60000i64
+    var oms_b: [32]u8
+    var oms_n = 0usize
+    var otmp = old_ms
+    var odig: [24]u8
+    var odn = 0usize
+    while otmp > 0i64 && odn < 24 {
+        odig[odn] = (48i64 + (otmp % 10i64)) as u8
+        otmp = otmp / 10i64
+        odn = odn + 1
+    }
+    for k in 0usize..odn { oms_b[oms_n] = odig[odn - 1 - k]; oms_n = oms_n + 1 }
+    let _ = fs.write_file(str.from_bytes(lk_p_b[0..lkp]), oms_b[0..oms_n])
+    cluster.g_pki_ready = false
+    if !cluster.EnsureClusterPKI(pki_root) { return 1483 }
+
+    // FINDING-011: Reject out-of-range and non-integer explicit gpu at top-level and limits.gpu.
+    var gj: cluster.JobSpec
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":-1,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1484 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":9,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1485 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":\"two\",\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1486 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":0,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 0 { return 1487 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":8,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 8 { return 1488 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":-1},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1489 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":9},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1490 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":\"bad\"},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1491 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":0},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 0 { return 1492 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":8},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 8 { return 1493 }
+
+    // FINDING-012: Direct production gate boundary checks.
+    if cluster.ReactorSlotGate(0u64, 0u64) { return 1494 }
+    if cluster.GpuLeaseGate(0u64, 0u64, 1u64) { return 1495 }
+    if cluster.GpuLeaseGate(2u64, 2u64, 1u64) { return 1496 }
+    if cluster.GpuLeaseGate(2u64, 0u64, 0u64) { return 1497 }
+    if cluster.FnScaleGate(0i32, 4i32, 0i32, 1000i64, 30000i64) != 1i32 { return 1498 }
+    var ro_vol: cluster.VolumeDef
+    ro_vol.InUse = true
+    ro_vol.ReadOnlyDefault = true
+    if cluster.VolAclGate(&ro_vol, b"k8d-admin", true, true) { return 1499 }
+
+    // Astra Round-2 FINDING-001: Recursive volume delete removes nested dirs before reuse.
+    let vdel_dir = "/tmp/k8d_unit_vdel"
+    let _ = stdfs.RemoveAll(vdel_dir)
+    let _ = fs.mkdir_all(vdel_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vdel_dir, b"vdel1", b"alice", false, 0i64, 1000i64) { return 1500 }
+    if !cluster.VolPutFile(vdel_dir, b"vdel1", b"sub/deep/secret.txt", b"alice-data", 1001i64) { return 1501 }
+    if !cluster.VolDelete(vdel_dir, b"vdel1") { return 1502 }
+    if !cluster.VolCreate(vdel_dir, b"vdel1", b"bob", false, 0i64, 1002i64) { return 1503 }
+    var vdel_out: [64]u8
+    if cluster.VolGetFile(vdel_dir, b"vdel1", b"sub/deep/secret.txt", vdel_out[0..64]) >= 0 { return 1504 }
+
+    // Astra Round-2 FINDING-003: K8s CronJob translates supported schedules & fails closed on unsupported/empty.
+    var imp_b: [8192]u8
+    let cron_y1 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-5m\nspec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            command: [\"/bin/echo\", \"tick\"]"
+    let cy1 = cluster.K8sImportYAML(cron_y1, imp_b[0..8192])
+    if cy1 == 0 || !cluster.BytesHasSub(imp_b[0..cy1], b"\"interval_ms\":300000") || !cluster.BytesHasSub(imp_b[0..cy1], b"\"argv\":[\"/bin/echo\",\"tick\"]") { return 1505 }
+    let cron_y2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-hr\nspec:\n  schedule: \"@every 1h\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            image: local://gpu-cron:v1\n            resources:\n              limits:\n                nvidia.com/gpu: 2\n            command: [\"/bin/echo\", \"hr\"]"
+    let cy2 = cluster.K8sImportYAML(cron_y2, imp_b[0..8192])
+    if cy2 == 0 || !cluster.BytesHasSub(imp_b[0..cy2], b"\"interval_ms\":3600000") || !cluster.BytesHasSub(imp_b[0..cy2], b"\"image\":\"local://gpu-cron:v1\"") || !cluster.BytesHasSub(imp_b[0..cy2], b"\"gpu\":2") { return 1506 }
+    var ct_imp: cluster.Tables
+    if !cluster.Init(&mut ct_imp) { return 1507 }
+    var cn_b: [128]u8
+    var cn_n = 0usize
+    var c_iv = 0i64
+    let cr_sf = json.Field(imp_b[0..cy2], b"resources")
+    if cr_sf.err != 0 { return 1508 }
+    let cr_r0 = json.ReadValue(imp_b[0..cy2], json.SkipWs(imp_b[0..cy2], cr_sf.val.start + 1))
+    if cr_r0.err != 0 { return 1509 }
+    let cr_obj = imp_b[cr_r0.val.start..cr_r0.val.end]
+    let cr_spec = json.Field(cr_obj, b"spec")
+    if cr_spec.err != 0 { return 1510 }
+    let cr_spec_b = cr_obj[cr_spec.val.start..cr_spec.val.end]
+    if !cluster.CreateCronJobFromJSON(&mut ct_imp, cr_spec_b, cn_b[0..128], &mut cn_n, &mut c_iv) || c_iv != 3600000i64 {
+        return 1511
+    }
+    let crow = cluster.FindRowByKey(ct_imp.CronJobs, b"cj-hr")
+    if crow < 0 { return 1546 }
+    var ccmd_b: [4096]u8
+    let ccmd_n = storage.TblGetCell(crow, 2, ccmd_b[0..4096])
+    var cjob: cluster.JobSpec
+    if !cluster.ParseJobSpecJSON(ccmd_b[0..ccmd_n], &mut cjob) { return 1547 }
+    if cjob.GpuCount != 2 || !cluster.BytesHasSub(cjob.Image[0..cjob.ImageLen], b"local://gpu-cron:v1") { return 1548 }
+    // Calendar-pinned schedules MUST be rejected fail-closed.
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c1\nspec:\n  schedule: \"30 * * * *\"\n", imp_b[0..8192]) != 0 { return 1549 }
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c2\nspec:\n  schedule: \"30 9 * * *\"\n", imp_b[0..8192]) != 0 { return 1550 }
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c3\nspec:\n  schedule: \"@daily\"\n", imp_b[0..8192]) != 0 { return 1551 }
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c4\nspec:\n  schedule: \"@hourly\"\n", imp_b[0..8192]) != 0 { return 1552 }
+    let cron_bad1 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-bad\nspec:\n  schedule: \"0 9 * * 1-5\"\n"
+    if cluster.K8sImportYAML(cron_bad1, imp_b[0..8192]) != 0 { return 1512 }
+    let cron_bad2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-empty\n"
+    if cluster.K8sImportYAML(cron_bad2, imp_b[0..8192]) != 0 { return 1513 }
+
+    // Astra Round-2 FINDING-004: GPU alias reclamation across >16 sequential child actors + fail-closed 65th.
+    cluster.GpuResetForTest()
+    if !cluster.GpuRegisterRealForTest(b"/dev/nvidia0", b"nvidia") { return 1514 }
+    if !cluster.GpuLease(b"gpu-parent", 1i32, 60000i64, 1000i64, gdevs[0..64], &mut gdl) { return 1515 }
+    for seq in 0usize..20usize {
+        var ch_b: [16]u8
+        ch_b[0] = 115u8; ch_b[1] = 45u8
+        ch_b[2] = 48u8 + ((seq / 10usize) as u8)
+        ch_b[3] = 48u8 + ((seq % 10usize) as u8)
+        if !cluster.GpuBindStepActor(b"gpu-parent", ch_b[0..4]) { return 1516 }
+        cluster.GpuUnbindStepActor(ch_b[0..4])
+    }
+    for occ in 0usize..64usize {
+        var ch_b: [16]u8
+        ch_b[0] = 111u8; ch_b[1] = 45u8
+        ch_b[2] = 48u8 + ((occ / 10usize) as u8)
+        ch_b[3] = 48u8 + ((occ % 10usize) as u8)
+        if !cluster.GpuBindStepActor(b"gpu-parent", ch_b[0..4]) { return 1517 }
+    }
+    if cluster.GpuBindStepActor(b"gpu-parent", b"occ-child-64") { return 1518 }
+    let _ = cluster.GpuRelease(b"gpu-parent")
+
+    // Astra Round-2 FINDING-005: VolVerifySyncDigest fail-closed checks.
+    let good_d = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let good_u = b"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let bad_d = b"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let bad_hx = b"zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    if cluster.VolVerifySyncDigest(b"", good_d) { return 1519 }
+    if cluster.VolVerifySyncDigest(good_d[0..63], good_d) { return 1520 }
+    if cluster.VolVerifySyncDigest(bad_hx, good_d) { return 1521 }
+    if cluster.VolVerifySyncDigest(bad_d, good_d) { return 1522 }
+    if !cluster.VolVerifySyncDigest(good_d, good_d) { return 1523 }
+    if !cluster.VolVerifySyncDigest(good_u, good_d) { return 1524 }
+
+    // Astra Round-2 FINDING-006: 48-byte, 49-byte, and 63-byte snapshot IDs survive Save/Load/Clone; 64 rejected.
+    let vsnap_dir = "/tmp/k8d_unit_vsnap"
+    let _ = stdfs.RemoveAll(vsnap_dir)
+    let _ = fs.mkdir_all(vsnap_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vsnap_dir, b"vsnap", b"alice", false, 0i64, 1000i64) { return 1525 }
+    if !cluster.VolPutFile(vsnap_dir, b"vsnap", b"k.txt", b"snap-ok", 1001i64) { return 1526 }
+    let id48 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+    let id49 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa12"
+    let id63 = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    let id64 = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb34"
+    var sdig: [64]u8
+    if !cluster.VolSnapshot(vsnap_dir, b"vsnap", id48, 1002i64, sdig[0..64]) { return 1527 }
+    if !cluster.VolSnapshot(vsnap_dir, b"vsnap", id49, 1003i64, sdig[0..64]) { return 1528 }
+    if !cluster.VolSnapshot(vsnap_dir, b"vsnap", id63, 1004i64, sdig[0..64]) { return 1529 }
+    if cluster.VolSnapshot(vsnap_dir, b"vsnap", id64, 1005i64, sdig[0..64]) { return 1530 }
+    if cluster.LoadVolumes(vsnap_dir) != 1 { return 1531 }
+    var vl_json: [4096]u8
+    let vln = cluster.VolWriteListJSON(vl_json[0..4096])
+    if !cluster.BytesHasSub(vl_json[0..vln], id49) || !cluster.BytesHasSub(vl_json[0..vln], id63) { return 1532 }
+    if !cluster.VolClone(vsnap_dir, b"vsnap", id49, b"vsnap-c49", b"alice", 1006i64) { return 1533 }
+    if cluster.VolGetFile(vsnap_dir, b"vsnap-c49", b"k.txt", vdel_out[0..64]) != 7 { return 1534 }
+
+    // Astra Round-2 FINDING-007 & FINDING-008: Canary weight omitted/0/25/100 + failed SaveFunctions rollback.
+    let fn_dir = "/tmp/k8d_unit_fn2"
+    let _ = stdfs.RemoveAll(fn_dir)
+    let _ = fs.mkdir_all(fn_dir)
+    var ft: cluster.Tables
+    if !cluster.Init(&mut ft) { return 1535 }
+    cluster.FnResetAll()
+    var fn_resp: [4096]u8
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"argv\":[\"/bin/echo\",\"r1\"]}", 1000i64, fn_resp[0..4096]) != 0 { return 1536 }
+    var flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r1\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1537 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"r2\"]}", 1001i64, fn_resp[0..4096]) != 0 { return 1538 }
+    flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r1\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") || !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r2\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":0") { return 1539 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"canary_weight\":25,\"argv\":[\"/bin/echo\",\"r3\"]}", 1002i64, fn_resp[0..4096]) != 0 { return 1540 }
+    flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r2\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":75") || !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r3\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":25") { return 1541 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"canary_weight\":100,\"argv\":[\"/bin/echo\",\"r4\"]}", 1003i64, fn_resp[0..4096]) != 0 { return 1542 }
+    flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r3\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":0") || !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r4\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1543 }
+    // FINDING-008: make <fn_dir>/.k8d/functions.json a directory so WriteFileAtomic fails -> rc == -3 and weights unchanged.
+    let bad_fn_dir = "/tmp/k8d_unit_fn_ro"
+    let _ = stdfs.RemoveAll(bad_fn_dir)
+    let _ = fs.mkdir_all("/tmp/k8d_unit_fn_ro/.k8d/functions.json")
+    fn_resp[0] = 0u8
+    if cluster.FnSetTraffic(bad_fn_dir, b"can-fn", b"{\"r1\":100,\"r2\":0,\"r3\":0,\"r4\":0}", 1004i64, fn_resp[0..4096]) != -3 { return 1544 }
+    var fn_chk: [4096]u8
+    let fcn = cluster.FnWriteListJSON(fn_chk[0..4096])
+    if fcn == 0 || !cluster.BytesHasSub(fn_chk[0..fcn], b"\"id\":\"r4\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1545 }
+
+    // Astra Round-3 FINDING-002: Failed VolDelete (metadata save error) restores directory intact.
+    let vf_dir = "/tmp/k8d_unit_vdel_fail"
+    let _ = stdfs.RemoveAll(vf_dir)
+    let _ = fs.mkdir_all(vf_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vf_dir, b"vkeep", b"alice", false, 0i64, 1000i64) { return 1553 }
+    if !cluster.VolPutFile(vf_dir, b"vkeep", b"sub/keep.txt", b"do-not-lose", 1001i64) { return 1554 }
+    let _ = stdfs.RemoveIfExists("/tmp/k8d_unit_vdel_fail/.k8d/volumes.json")
+    let _ = fs.mkdir_all("/tmp/k8d_unit_vdel_fail/.k8d/volumes.json")
+    if cluster.VolDelete(vf_dir, b"vkeep") { return 1555 }
+    if cluster.VolGetFile(vf_dir, b"vkeep", b"sub/keep.txt", vdel_out[0..64]) != 11 { return 1556 }
+
+    // Astra Round-3 FINDING-003: Volume snapshots preserve marker filenames (.ready, sub/.mounted).
+    let vm_dir = "/tmp/k8d_unit_vmark"
+    let _ = stdfs.RemoveAll(vm_dir)
+    let _ = fs.mkdir_all(vm_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vm_dir, b"vmark", b"alice", false, 0i64, 1000i64) { return 1557 }
+    if !cluster.VolPutFile(vm_dir, b"vmark", b".ready", b"root-ok", 1001i64) { return 1558 }
+    if !cluster.VolPutFile(vm_dir, b"vmark", b"sub/.mounted", b"nest-ok", 1002i64) { return 1559 }
+    if !cluster.VolSnapshot(vm_dir, b"vmark", b"sm1", 1003i64, sdig[0..64]) { return 1560 }
+    if !cluster.VolClone(vm_dir, b"vmark", b"sm1", b"vmark2", b"alice", 1004i64) { return 1561 }
+    if cluster.VolGetFile(vm_dir, b"vmark2", b".ready", vdel_out[0..64]) != 7 { return 1562 }
+    if cluster.VolGetFile(vm_dir, b"vmark2", b"sub/.mounted", vdel_out[0..64]) != 7 { return 1563 }
+
+    // Astra Round-3 FINDING-004: 5th canary_weight:0 deploy keeps active revision serving; never all-zero split.
+    let ev_dir = "/tmp/k8d_unit_fnev"
+    let _ = stdfs.RemoveAll(ev_dir)
+    let _ = fs.mkdir_all(ev_dir)
+    cluster.FnResetAll()
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"argv\":[\"/bin/echo\",\"e1\"]}", 1000i64, fn_resp[0..4096]) != 0 { return 1564 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e2\"]}", 1001i64, fn_resp[0..4096]) != 0 { return 1565 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e3\"]}", 1002i64, fn_resp[0..4096]) != 0 { return 1566 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e4\"]}", 1003i64, fn_resp[0..4096]) != 0 { return 1567 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e5\"]}", 1004i64, fn_resp[0..4096]) != 0 { return 1568 }
+    if cluster.LoadFunctions(ev_dir) != 1 { return 1569 }
+    let efn_idx = cluster.FnFind(b"ev-fn") as usize
+    if cluster.FnSelectRevision(efn_idx) != 0 { return 1570 }
+    // When all 4 slots carry weight > 0, canary_weight:0 must fail closed (rc == -2).
+    if cluster.FnSetTraffic(ev_dir, b"ev-fn", b"{\"r1\":25,\"r3\":25,\"r4\":25,\"r5\":25}", 1005i64, fn_resp[0..4096]) != 0 { return 1571 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e6\"]}", 1006i64, fn_resp[0..4096]) != -2 { return 1572 }
+
+    // Astra Round-4 FINDING-001: VolDelete("data") must NOT touch live volume ".deleting-data".
+    let vt_dir = "/tmp/k8d_unit_vtrash_disjoint"
+    let _ = stdfs.RemoveAll(vt_dir)
+    let _ = fs.mkdir_all(vt_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vt_dir, b"data", b"alice", false, 0i64, 1000i64) { return 1573 }
+    if !cluster.VolCreate(vt_dir, b".deleting-data", b"bob", false, 0i64, 1001i64) { return 1574 }
+    if !cluster.VolPutFile(vt_dir, b".deleting-data", b"keep.txt", b"bob-safe", 1002i64) { return 1575 }
+    if !cluster.VolSnapshot(vt_dir, b".deleting-data", b"bs1", 1003i64, sdig[0..64]) { return 1576 }
+    if !cluster.VolDelete(vt_dir, b"data") { return 1577 }
+    if cluster.VolGetFile(vt_dir, b".deleting-data", b"keep.txt", vdel_out[0..64]) != 8 { return 1578 }
+    if !cluster.VolClone(vt_dir, b".deleting-data", b"bs1", b"bob-clone", b"bob", 1004i64) { return 1579 }
+
+    // Astra Round-4 FINDING-002: Duplicate snapshot IDs rejected after reload.
+    if cluster.LoadVolumes(vt_dir) != 2 { return 1580 }
+    if cluster.VolSnapshot(vt_dir, b".deleting-data", b"bs1", 1005i64, sdig[0..64]) { return 1581 }
+
+    // Astra Round-4 FINDING-005: max_scale=0 yields 0 from FnScaleGate and is rejected by FnDeploy.
+    if cluster.FnScaleGate(0i32, 0i32, 0i32, 1000i64, 30000i64) != 0i32 { return 1582 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"zmax-fn\",\"min_scale\":0,\"max_scale\":0,\"argv\":[\"/bin/true\"]}", 1007i64, fn_resp[0..4096]) != -1 { return 1583 }
     return 0
 }
 

@@ -1,0 +1,158 @@
+// Non-Blocking Parked-Connection Reactor (Wave 8A).
+// Keeps DeltaDB single-writer while allowing up to 32 slow synchronous jobs to execute
+// concurrently via async_jobs without stalling /healthz, 9P, Factotum, or fast jobs.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.http
+    std.json
+    std.tls
+)
+
+const MAX_PARKED_CONNS: usize = 32
+const REACTOR_KIND_JOB: u8 = 0
+
+struct ParkedConnMeta {
+    InUse: bool,
+    Fd: i32,
+    IsTls: bool,
+    Kind: u8,
+    RunID: [64]u8,
+    RunIDLen: usize,
+    EscrowMicros: i64,
+    StepCostSum: i64,
+    OriginCluster: [64]u8,
+    OriginClusterLen: usize,
+    PeerCN: [256]u8,
+    PeerCNLen: usize,
+    IssuerCN: [256]u8,
+    IssuerCNLen: usize,
+    StartMs: i64,
+    DeadlineMs: i64,
+}
+
+var g_parked: [32]ParkedConnMeta
+var g_parked_tls: [32]tls.Conn
+var g_reactor_completed: u64 = 0u64
+var g_reactor_timeouts: u64 = 0u64
+var g_reactor_resp: [131072]u8
+var g_reactor_hdr: [1024]u8
+
+// ReactorSlotGate verifies active parked slots remain strictly below max_slots.
+func ReactorSlotGate(active: u64, max_slots: u64) -> bool {
+    return active < max_slots
+}
+
+func ReactorActiveCount() -> usize {
+    var cnt = 0usize
+    for i in 0usize..MAX_PARKED_CONNS {
+        if g_parked[i].InUse { cnt = cnt + 1 }
+    }
+    return cnt
+}
+
+func ReactorStats(mut active_out: &mut u64, mut completed_out: &mut u64, mut timeouts_out: &mut u64) {
+    *active_out = ReactorActiveCount() as u64
+    *completed_out = g_reactor_completed
+    *timeouts_out = g_reactor_timeouts
+}
+
+func ReactorPark(
+    conn: i32,
+    is_tls: bool,
+    tls_src: &tls.Conn,
+    kind: u8,
+    run_id: []u8,
+    escrow_micros: i64,
+    step_cost_sum: i64,
+    origin_cluster: []u8,
+    peer_cn: []u8,
+    issuer_cn: []u8,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> bool {
+    let active = ReactorActiveCount() as u64
+    if !ReactorSlotGate(active, MAX_PARKED_CONNS as u64) { return false }
+    var slot = -1i32
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { slot = i as i32; break }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_parked[idx].InUse = true
+    g_parked[idx].Fd = conn
+    g_parked[idx].IsTls = is_tls
+    if is_tls {
+        g_parked_tls[idx] = *tls_src
+    }
+    g_parked[idx].Kind = kind
+    g_parked[idx].RunIDLen = c_copy(g_parked[idx].RunID[0..64], run_id)
+    g_parked[idx].EscrowMicros = escrow_micros
+    g_parked[idx].StepCostSum = step_cost_sum
+    g_parked[idx].OriginClusterLen = c_copy(g_parked[idx].OriginCluster[0..64], origin_cluster)
+    g_parked[idx].PeerCNLen = c_copy(g_parked[idx].PeerCN[0..256], peer_cn)
+    g_parked[idx].IssuerCNLen = c_copy(g_parked[idx].IssuerCN[0..256], issuer_cn)
+    g_parked[idx].StartMs = now_ms
+    var eff_to = timeout_ms
+    if eff_to <= 0i64 { eff_to = 60000i64 }
+    g_parked[idx].DeadlineMs = now_ms + eff_to
+    return true
+}
+
+func reactor_write_and_close(slot: usize, status: usize, body: []u8) uses /net:rw, /clock:ro {
+    let conn = g_parked[slot].Fd
+    if g_parked[slot].IsTls {
+        var n = http.Head(g_reactor_hdr[0..1024], status, b"")
+        n = n + c_copy(g_reactor_hdr[n..1024], b"Content-Type: application/json\r\nContent-Length: ")
+        var nb: [32]u8
+        n = n + c_copy(g_reactor_hdr[n..1024], fmt_u64(body.len as u64, nb[0..32]))
+        n = n + c_copy(g_reactor_hdr[n..1024], b"\r\nConnection: close\r\n\r\n")
+        let _ = tls.Write(&mut g_parked_tls[slot], conn, g_reactor_hdr[0..n])
+        var off = 0usize
+        while off < body.len {
+            var end = off + 16384usize
+            if end > body.len { end = body.len }
+            let wr = tls.Write(&mut g_parked_tls[slot], conn, body[off..end])
+            if wr.err != 0 { break }
+            off = end
+        }
+        tls.Close(&mut g_parked_tls[slot], conn)
+    } else {
+        let _ = http.SendJSON(conn, status, b"", body)
+    }
+    net.close(conn)
+    g_parked[slot].InUse = false
+    g_parked[slot].Fd = -1i32
+    g_parked[slot].IsTls = false
+    g_parked[slot].RunIDLen = 0
+}
+
+// ReactorPump flushes HTTP/PQ-mTLS responses for completed or timed-out parked connections.
+func ReactorPump(cluster_dir: str, t: &mut Tables, now_ms: i64) -> usize uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
+    var flushed = 0usize
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { continue }
+        var rid_b: [64]u8
+        let rid_n = c_copy(rid_b[0..64], g_parked[i].RunID[0..g_parked[i].RunIDLen])
+        if now_ms >= g_parked[i].DeadlineMs {
+            let _ = CancelAsyncJob(cluster_dir, t, rid_b[0..rid_n])
+            reactor_write_and_close(i, 504usize, b"{\"error\":\"reactor request timeout\"}")
+            g_reactor_timeouts = g_reactor_timeouts + 1u64
+            flushed = flushed + 1
+            continue
+        }
+        let rrow = FindRowByKey(t.WorkflowRuns, rid_b[0..rid_n])
+        if rrow < 0 { continue }
+        var st_b: [32]u8
+        let st_n = storage.TblGetCell(rrow, 3, st_b[0..32])
+        let is_term = c_eq(st_b[0..st_n], b"ok") || c_eq(st_b[0..st_n], b"domain_failed") || c_eq(st_b[0..st_n], b"cancelled")
+        if !is_term { continue }
+
+        let rn = FormatAsyncJobFinalJSON(t, rid_b[0..rid_n], g_reactor_resp[0..g_reactor_resp.len])
+        reactor_write_and_close(i, 200usize, g_reactor_resp[0..rn])
+        g_reactor_completed = g_reactor_completed + 1u64
+        flushed = flushed + 1
+    }
+    return flushed
+}

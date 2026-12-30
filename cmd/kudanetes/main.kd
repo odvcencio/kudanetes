@@ -1,5 +1,5 @@
 // Kudanetes (k8d): tiny, zero-GC, agent-native sandbox and job orchestrator
-// in pure Kuda 0.20.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
+// in pure Kuda 0.21.0 + deltadb v0.8.0. Zero Go, zero containerd, zero shims.
 pkg main
 
 import (
@@ -13,7 +13,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.20.0"
+const K8D_VERSION: str = "0.21.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -410,7 +410,8 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
         sub == "backup" || sub == "restore" || sub == "exec" ||
         sub == "cron" || sub == "artifacts" || sub == "secret" ||
-        sub == "vault" || sub == "rollout" || sub == "ca" || sub == "fed"
+        sub == "vault" || sub == "rollout" || sub == "ca" || sub == "fed" ||
+        sub == "fn" || sub == "vol" || sub == "svc-mesh" || sub == "gpu"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -3027,8 +3028,72 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     if sub == "_cell-exec" {
         return cluster.RunCellExecChild(argc)
     }
+    if sub == "fn" || sub == "vol" || sub == "svc-mesh" || sub == "gpu" || sub == "import" {
+        var v21_dir = ".k8d"
+        var v21_srv = ""
+        var v21_srv_explicit = false
+        var v21_tok = ""
+        var v21_local = false
+        var v21_no_mtls = false
+        var v21_ca = ""
+        var v21_cert = ""
+        var v21_key = ""
+        var v21_flags = true
+        var vi = 2usize
+        while vi < argc {
+            let va = os.argv(vi)
+            if v21_flags && va == "--" { v21_flags = false; vi = vi + 1; continue }
+            if v21_flags && va == "--dir" && vi + 1 < argc { v21_dir = os.argv(vi + 1); vi = vi + 2; continue }
+            if v21_flags && va == "--server" && vi + 1 < argc { v21_srv = os.argv(vi + 1); v21_srv_explicit = true; vi = vi + 2; continue }
+            if v21_flags && va == "--token" && vi + 1 < argc { v21_tok = os.argv(vi + 1); vi = vi + 2; continue }
+            if v21_flags && va == "--local" { v21_local = true; vi = vi + 1; continue }
+            if v21_flags && va == "--no-mtls" { v21_no_mtls = true; vi = vi + 1; continue }
+            if v21_flags && va == "--ca" && vi + 1 < argc { v21_ca = os.argv(vi + 1); vi = vi + 2; continue }
+            if v21_flags && va == "--cert" && vi + 1 < argc { v21_cert = os.argv(vi + 1); vi = vi + 2; continue }
+            if v21_flags && va == "--key" && vi + 1 < argc { v21_key = os.argv(vi + 1); vi = vi + 2; continue }
+            vi = vi + 1
+        }
+        if v21_local && v21_srv_explicit {
+            eprintln("k8d: --local and --server cannot be used together")
+            return 2
+        }
+        if v21_srv.len == 0 && !v21_local {
+            v21_srv = env.GetOr("KUDANETES_SERVER", "")
+        }
+        if v21_tok.len == 0 {
+            v21_tok = env.GetOr("KUDANETES_TOKEN", "")
+            if v21_tok.len == 0 {
+                v21_tok = env.GetOr("K8D_CLUSTER_TOKEN", "")
+            }
+        }
+        if is_autodiscover_cmd(sub) {
+            if v21_tok.len == 0 && !v21_local {
+                let tlen = try_load_local_token(v21_dir, g_auto_tok[0..256])
+                if tlen > 0 { v21_tok = str.from_bytes(g_auto_tok[0..tlen]) }
+            }
+            if v21_srv.len == 0 && !v21_local {
+                let elen = try_discover_local_endpoint(v21_dir, g_auto_ep[0..128])
+                if elen > 0 { v21_srv = str.from_bytes(g_auto_ep[0..elen]) }
+            }
+        }
+        if v21_ca.len > 0 || v21_cert.len > 0 || v21_key.len > 0 {
+            if v21_ca.len == 0 || v21_cert.len == 0 || v21_key.len == 0 {
+                eprintln("k8d: --ca, --cert, and --key must all be supplied together")
+                return 2
+            }
+            if !cluster.SetClientMtlsFiles(v21_ca, v21_cert, v21_key) {
+                eprintln("k8d: failed to load client mTLS credentials")
+                return 1
+            }
+        } else if !v21_no_mtls && sub != "import" {
+            let _ = cluster.SetClientMtlsDir(v21_dir)
+        }
+        let v21_now = (clock.wall_ns() / 1000000u64) as i64
+        let v21_rc = cmd_v21_dispatch(sub, argc, v21_dir, v21_srv, v21_tok, v21_now)
+        if v21_rc >= 0 { return v21_rc }
+    }
     if sub == "version" || sub == "--version" || sub == "-v" {
-        println("kudanetes v{} (k8d, pure-kuda 0.20.0, deltadb v0.6.0)", K8D_VERSION)
+        println("kudanetes v{} (k8d, pure-kuda 0.21.0, deltadb v0.8.0)", K8D_VERSION)
         return 0
     }
     if sub == "egress-call" {
@@ -3045,7 +3110,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.6.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
+        println("kudanetes self-check ok (deltadb-v0.8.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
         return 0
     }
 
@@ -4037,11 +4102,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
                 if st >= 200 && st < 300 { return 0 }
                 return 1
             }
-            if !cluster.EnsureClusterPKI(cdir) {
-                eprintln("k8d ca status: failed to initialize PKI")
-                return 1
-            }
-            let wn = cluster.WriteCaStatusJSON(false, b"", g_out[0..1024])
+            let _ = cluster.LoadClusterPKI(cdir)
+            let wn = cluster.WriteCaStatusJSON(false, b"", b"none", g_out[0..1024])
             println("{}", str.from_bytes(g_out[0..wn]))
             return 0
         }
@@ -4052,8 +4114,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
                 if st >= 200 && st < 300 { return 0 }
                 return 1
             }
-            if !cluster.EnsureClusterPKI(cdir) {
-                eprintln("k8d ca cert: failed to initialize PKI")
+            if !cluster.LoadClusterPKI(cdir) {
+                eprintln("k8d ca cert: cluster PKI not initialized")
                 return 1
             }
             print("{}", str.from_bytes(cluster.PkiCaPem()))
