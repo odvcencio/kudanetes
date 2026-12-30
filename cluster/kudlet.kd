@@ -170,7 +170,7 @@ func is_safe_rel_path(p: []u8) -> bool {
     return true
 }
 
-func collect_bundle_files_checked(root_dir: str, rel_prefix: []u8, depth: usize, mut count: &mut usize, mut truncated: &mut bool) uses /fs:ro {
+func collect_bundle_files_checked(root_dir: str, rel_prefix: []u8, depth: usize, skip_markers: bool, mut count: &mut usize, mut truncated: &mut bool) uses /fs:ro {
     if depth > 4 {
         *truncated = true
         return
@@ -202,7 +202,8 @@ func collect_bundle_files_checked(root_dir: str, rel_prefix: []u8, depth: usize,
         while end < off + reclen && g_b_dir_bufs[depth][end] != 0u8 { end = end + 1 }
         let nm = g_b_dir_bufs[depth][off + 19..end]
         off = off + reclen
-        if nm.len == 0 || is_internal_marker(nm) { continue }
+        if nm.len == 0 || c_eq(nm, b".") || c_eq(nm, b"..") { continue }
+        if skip_markers && is_internal_marker(nm) { continue }
 
         var rel_b: [192]u8
         var rp = 0usize
@@ -218,7 +219,7 @@ func collect_bundle_files_checked(root_dir: str, rel_prefix: []u8, depth: usize,
         rp = rp + c_copy(rel_b[rp..192], nm)
 
         if dtype == 4u8 {
-            collect_bundle_files_checked(root_dir, rel_b[0..rp], depth + 1, count, truncated)
+            collect_bundle_files_checked(root_dir, rel_b[0..rp], depth + 1, skip_markers, count, truncated)
             if *truncated { return }
         } else if dtype == 8u8 || dtype == 0u8 {
             if *count >= 128 {
@@ -232,10 +233,10 @@ func collect_bundle_files_checked(root_dir: str, rel_prefix: []u8, depth: usize,
     }
 }
 
-func pack_dir_to_bundle_checked(src_dir: str, mut truncated: &mut bool) -> usize uses /fs:ro {
+func pack_dir_to_bundle_checked_opts(src_dir: str, skip_markers: bool, mut truncated: &mut bool) -> usize uses /fs:ro {
     *truncated = false
     var count = 0usize
-    collect_bundle_files_checked(src_dir, b"", 0usize, &mut count, truncated)
+    collect_bundle_files_checked(src_dir, b"", 0usize, skip_markers, &mut count, truncated)
     if *truncated { return 0 }
 
     // Insertion sort relative paths for deterministic content-addressed SHA-256.
@@ -285,6 +286,10 @@ func pack_dir_to_bundle_checked(src_dir: str, mut truncated: &mut bool) -> usize
     }
     put_u16le(g_bundle_buf[0..8], 6, packed)
     return pos
+}
+
+func pack_dir_to_bundle_checked(src_dir: str, mut truncated: &mut bool) -> usize uses /fs:ro {
+    return pack_dir_to_bundle_checked_opts(src_dir, true, truncated)
 }
 
 func collect_bundle_files(root_dir: str, rel_prefix: []u8, depth: usize, mut count: &mut usize) uses /fs:ro {

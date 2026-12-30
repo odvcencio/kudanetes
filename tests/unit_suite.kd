@@ -1544,17 +1544,17 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let cron_y1 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-5m\nspec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            command: [\"/bin/echo\", \"tick\"]"
     let cy1 = cluster.K8sImportYAML(cron_y1, imp_b[0..8192])
     if cy1 == 0 || !cluster.BytesHasSub(imp_b[0..cy1], b"\"interval_ms\":300000") || !cluster.BytesHasSub(imp_b[0..cy1], b"\"argv\":[\"/bin/echo\",\"tick\"]") { return 1505 }
-    let cron_y2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-hr\nspec:\n  schedule: \"@hourly\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            command: [\"/bin/echo\", \"hr\"]"
+    let cron_y2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-hr\nspec:\n  schedule: \"@every 1h\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            image: local://gpu-cron:v1\n            resources:\n              limits:\n                nvidia.com/gpu: 2\n            command: [\"/bin/echo\", \"hr\"]"
     let cy2 = cluster.K8sImportYAML(cron_y2, imp_b[0..8192])
-    if cy2 == 0 || !cluster.BytesHasSub(imp_b[0..cy2], b"\"interval_ms\":3600000") { return 1506 }
+    if cy2 == 0 || !cluster.BytesHasSub(imp_b[0..cy2], b"\"interval_ms\":3600000") || !cluster.BytesHasSub(imp_b[0..cy2], b"\"image\":\"local://gpu-cron:v1\"") || !cluster.BytesHasSub(imp_b[0..cy2], b"\"gpu\":2") { return 1506 }
     var ct_imp: cluster.Tables
     if !cluster.Init(&mut ct_imp) { return 1507 }
     var cn_b: [128]u8
     var cn_n = 0usize
     var c_iv = 0i64
-    let cr_sf = json.Field(imp_b[0..cy1], b"resources")
+    let cr_sf = json.Field(imp_b[0..cy2], b"resources")
     if cr_sf.err != 0 { return 1508 }
-    let cr_r0 = json.ReadValue(imp_b[0..cy1], json.SkipWs(imp_b[0..cy1], cr_sf.val.start + 1))
+    let cr_r0 = json.ReadValue(imp_b[0..cy2], json.SkipWs(imp_b[0..cy2], cr_sf.val.start + 1))
     if cr_r0.err != 0 { return 1509 }
     let cr_obj = imp_b[cr_r0.val.start..cr_r0.val.end]
     let cr_spec = json.Field(cr_obj, b"spec")
@@ -1563,6 +1563,18 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if !cluster.CreateCronJobFromJSON(&mut ct_imp, cr_spec_b, cn_b[0..128], &mut cn_n, &mut c_iv) || c_iv != 3600000i64 {
         return 1511
     }
+    let crow = cluster.FindRowByKey(ct_imp.CronJobs, b"cj-hr")
+    if crow < 0 { return 1546 }
+    var ccmd_b: [4096]u8
+    let ccmd_n = storage.TblGetCell(crow, 2, ccmd_b[0..4096])
+    var cjob: cluster.JobSpec
+    if !cluster.ParseJobSpecJSON(ccmd_b[0..ccmd_n], &mut cjob) { return 1547 }
+    if cjob.GpuCount != 2 || !cluster.BytesHasSub(cjob.Image[0..cjob.ImageLen], b"local://gpu-cron:v1") { return 1548 }
+    // Calendar-pinned schedules MUST be rejected fail-closed.
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c1\nspec:\n  schedule: \"30 * * * *\"\n", imp_b[0..8192]) != 0 { return 1549 }
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c2\nspec:\n  schedule: \"30 9 * * *\"\n", imp_b[0..8192]) != 0 { return 1550 }
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c3\nspec:\n  schedule: \"@daily\"\n", imp_b[0..8192]) != 0 { return 1551 }
+    if cluster.K8sImportYAML(b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-c4\nspec:\n  schedule: \"@hourly\"\n", imp_b[0..8192]) != 0 { return 1552 }
     let cron_bad1 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-bad\nspec:\n  schedule: \"0 9 * * 1-5\"\n"
     if cluster.K8sImportYAML(cron_bad1, imp_b[0..8192]) != 0 { return 1512 }
     let cron_bad2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-empty\n"
@@ -1658,6 +1670,50 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var fn_chk: [4096]u8
     let fcn = cluster.FnWriteListJSON(fn_chk[0..4096])
     if fcn == 0 || !cluster.BytesHasSub(fn_chk[0..fcn], b"\"id\":\"r4\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1545 }
+
+    // Astra Round-3 FINDING-002: Failed VolDelete (metadata save error) restores directory intact.
+    let vf_dir = "/tmp/k8d_unit_vdel_fail"
+    let _ = stdfs.RemoveAll(vf_dir)
+    let _ = fs.mkdir_all(vf_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vf_dir, b"vkeep", b"alice", false, 0i64, 1000i64) { return 1553 }
+    if !cluster.VolPutFile(vf_dir, b"vkeep", b"sub/keep.txt", b"do-not-lose", 1001i64) { return 1554 }
+    let _ = stdfs.RemoveIfExists("/tmp/k8d_unit_vdel_fail/.k8d/volumes.json")
+    let _ = fs.mkdir_all("/tmp/k8d_unit_vdel_fail/.k8d/volumes.json")
+    if cluster.VolDelete(vf_dir, b"vkeep") { return 1555 }
+    if cluster.VolGetFile(vf_dir, b"vkeep", b"sub/keep.txt", vdel_out[0..64]) != 11 { return 1556 }
+
+    // Astra Round-3 FINDING-003: Volume snapshots preserve marker filenames (.ready, sub/.mounted).
+    let vm_dir = "/tmp/k8d_unit_vmark"
+    let _ = stdfs.RemoveAll(vm_dir)
+    let _ = fs.mkdir_all(vm_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vm_dir, b"vmark", b"alice", false, 0i64, 1000i64) { return 1557 }
+    if !cluster.VolPutFile(vm_dir, b"vmark", b".ready", b"root-ok", 1001i64) { return 1558 }
+    if !cluster.VolPutFile(vm_dir, b"vmark", b"sub/.mounted", b"nest-ok", 1002i64) { return 1559 }
+    if !cluster.VolSnapshot(vm_dir, b"vmark", b"sm1", 1003i64, sdig[0..64]) { return 1560 }
+    if !cluster.VolClone(vm_dir, b"vmark", b"sm1", b"vmark2", b"alice", 1004i64) { return 1561 }
+    if cluster.VolGetFile(vm_dir, b"vmark2", b".ready", vdel_out[0..64]) != 7 { return 1562 }
+    if cluster.VolGetFile(vm_dir, b"vmark2", b"sub/.mounted", vdel_out[0..64]) != 7 { return 1563 }
+
+    // Astra Round-3 FINDING-004: 5th canary_weight:0 deploy keeps active revision serving; never all-zero split.
+    let ev_dir = "/tmp/k8d_unit_fnev"
+    let _ = stdfs.RemoveAll(ev_dir)
+    let _ = fs.mkdir_all(ev_dir)
+    cluster.FnResetAll()
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"argv\":[\"/bin/echo\",\"e1\"]}", 1000i64, fn_resp[0..4096]) != 0 { return 1564 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e2\"]}", 1001i64, fn_resp[0..4096]) != 0 { return 1565 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e3\"]}", 1002i64, fn_resp[0..4096]) != 0 { return 1566 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e4\"]}", 1003i64, fn_resp[0..4096]) != 0 { return 1567 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e5\"]}", 1004i64, fn_resp[0..4096]) != 0 { return 1568 }
+    if cluster.LoadFunctions(ev_dir) != 1 { return 1569 }
+    let efn_idx = cluster.FnFind(b"ev-fn") as usize
+    if cluster.FnSelectRevision(efn_idx) != 0 { return 1570 }
+    // When all 4 slots carry weight > 0, canary_weight:0 must fail closed (rc == -2).
+    if cluster.FnSetTraffic(ev_dir, b"ev-fn", b"{\"r1\":25,\"r3\":25,\"r4\":25,\"r5\":25}", 1005i64, fn_resp[0..4096]) != 0 { return 1571 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e6\"]}", 1006i64, fn_resp[0..4096]) != -2 { return 1572 }
     return 0
 }
 

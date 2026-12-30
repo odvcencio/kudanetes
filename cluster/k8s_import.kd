@@ -82,9 +82,6 @@ func k8s_parse_uint_strict(s: []u8, mut out: &mut i64) -> bool {
 func k8s_schedule_to_interval_ms(sched: []u8) -> i64 {
     let s = k8s_trim(sched)
     if s.len == 0 { return 0i64 }
-    if c_eq(s, b"@hourly") { return 3600000i64 }
-    if c_eq(s, b"@daily") || c_eq(s, b"@midnight") { return 86400000i64 }
-    if c_eq(s, b"@weekly") { return 604800000i64 }
     if s.len > 7 && c_eq(s[0..7], b"@every ") {
         let rest = k8s_trim(s[7..s.len])
         if rest.len < 2 { return 0i64 }
@@ -115,28 +112,13 @@ func k8s_schedule_to_interval_ms(sched: []u8) -> i64 {
     let f2 = s[starts[2]..ends[2]]
     let f3 = s[starts[3]..ends[3]]
     let f4 = s[starts[4]..ends[4]]
-    if !c_eq(f2, b"*") || !c_eq(f3, b"*") || !c_eq(f4, b"*") { return 0i64 }
-    if c_eq(f0, b"*") && c_eq(f1, b"*") { return 60000i64 }
-    if f0.len > 2 && f0[0] == 42u8 && f0[1] == 47u8 && c_eq(f1, b"*") {
+    if !c_eq(f1, b"*") || !c_eq(f2, b"*") || !c_eq(f3, b"*") || !c_eq(f4, b"*") { return 0i64 }
+    if c_eq(f0, b"*") { return 60000i64 }
+    if f0.len > 2 && f0[0] == 42u8 && f0[1] == 47u8 {
         var nm = 0i64
         if k8s_parse_uint_strict(f0[2..f0.len], &mut nm) && nm >= 1i64 && nm <= 59i64 {
             return nm * 60000i64
         }
-        return 0i64
-    }
-    var mm = 0i64
-    if !k8s_parse_uint_strict(f0, &mut mm) || mm < 0i64 || mm > 59i64 { return 0i64 }
-    if c_eq(f1, b"*") { return 3600000i64 }
-    if f1.len > 2 && f1[0] == 42u8 && f1[1] == 47u8 {
-        var nh = 0i64
-        if k8s_parse_uint_strict(f1[2..f1.len], &mut nh) && nh >= 1i64 && nh <= 23i64 {
-            return nh * 3600000i64
-        }
-        return 0i64
-    }
-    var hh = 0i64
-    if k8s_parse_uint_strict(f1, &mut hh) && hh >= 0i64 && hh <= 23i64 {
-        return 86400000i64
     }
     return 0i64
 }
@@ -184,6 +166,14 @@ func k8s_emit_doc_json(doc: &K8sImportDoc, mut w: &mut json.JsonBuf, mut dst: []
         json.I64Val(w, dst, iv_ms)
         json.Key(w, dst, b"every_seconds")
         json.I64Val(w, dst, iv_ms / 1000i64)
+        if doc.ImageLen > 0 {
+            json.Key(w, dst, b"image")
+            json.StrVal(w, dst, doc.Image[0..doc.ImageLen])
+        }
+        if doc.GpuCount > 0i64 {
+            json.Key(w, dst, b"gpu")
+            json.I64Val(w, dst, doc.GpuCount)
+        }
         json.Key(w, dst, b"argv")
         json.ArrBegin(w, dst)
         if doc.ArgvCount > 0 {

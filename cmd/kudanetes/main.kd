@@ -3031,6 +3031,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     if sub == "fn" || sub == "vol" || sub == "svc-mesh" || sub == "gpu" || sub == "import" {
         var v21_dir = ".k8d"
         var v21_srv = ""
+        var v21_srv_explicit = false
         var v21_tok = ""
         var v21_local = false
         var v21_no_mtls = false
@@ -3043,7 +3044,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             let va = os.argv(vi)
             if v21_flags && va == "--" { v21_flags = false; vi = vi + 1; continue }
             if v21_flags && va == "--dir" && vi + 1 < argc { v21_dir = os.argv(vi + 1); vi = vi + 2; continue }
-            if v21_flags && va == "--server" && vi + 1 < argc { v21_srv = os.argv(vi + 1); vi = vi + 2; continue }
+            if v21_flags && va == "--server" && vi + 1 < argc { v21_srv = os.argv(vi + 1); v21_srv_explicit = true; vi = vi + 2; continue }
             if v21_flags && va == "--token" && vi + 1 < argc { v21_tok = os.argv(vi + 1); vi = vi + 2; continue }
             if v21_flags && va == "--local" { v21_local = true; vi = vi + 1; continue }
             if v21_flags && va == "--no-mtls" { v21_no_mtls = true; vi = vi + 1; continue }
@@ -3052,7 +3053,11 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             if v21_flags && va == "--key" && vi + 1 < argc { v21_key = os.argv(vi + 1); vi = vi + 2; continue }
             vi = vi + 1
         }
-        if v21_srv.len == 0 {
+        if v21_local && v21_srv_explicit {
+            eprintln("k8d: --local and --server cannot be used together")
+            return 2
+        }
+        if v21_srv.len == 0 && !v21_local {
             v21_srv = env.GetOr("KUDANETES_SERVER", "")
         }
         if v21_tok.len == 0 {
@@ -3062,7 +3067,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             }
         }
         if is_autodiscover_cmd(sub) {
-            if v21_tok.len == 0 {
+            if v21_tok.len == 0 && !v21_local {
                 let tlen = try_load_local_token(v21_dir, g_auto_tok[0..256])
                 if tlen > 0 { v21_tok = str.from_bytes(g_auto_tok[0..tlen]) }
             }

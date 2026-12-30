@@ -618,10 +618,34 @@ func FnDeploy(
         }
     }
 
-    // Shift oldest revision out if all 4 slots are used.
+    // Evict a zero-weight revision first if all 4 slots are used; refuse to evict an
+    // active serving revision when deploying with explicit canary_weight: 0.
+    let canary = parsed_canary as i32
     var ridx = g_funcs[idx].RevCount
     if ridx >= MAX_FN_REVISIONS {
-        for k in 1usize..MAX_FN_REVISIONS {
+        var evict_idx = -1i32
+        for k in 0usize..MAX_FN_REVISIONS {
+            if g_funcs[idx].Revs[k].Weight == 0 {
+                evict_idx = k as i32
+                break
+            }
+        }
+        if evict_idx < 0 {
+            if canary_rc > 0 && canary == 0 {
+                if was_existing {
+                    g_funcs[idx] = g_fn_backup
+                } else {
+                    g_funcs[idx].InUse = false
+                    g_funcs[idx].NameLen = 0
+                    g_funcs[idx].RevCount = 0
+                }
+                let n = c_copy(out_json, b"{\"error\":\"cannot evict active serving revision with canary_weight 0\"}")
+                if n < out_json.len { out_json[n] = 0u8 }
+                return -2
+            }
+            evict_idx = 0i32
+        }
+        for k in ((evict_idx as usize) + 1)..MAX_FN_REVISIONS {
             g_funcs[idx].Revs[k - 1] = g_funcs[idx].Revs[k]
         }
         ridx = MAX_FN_REVISIONS - 1
@@ -636,7 +660,6 @@ func FnDeploy(
     g_fn_tmp_rev.RevIDLen = rid_p
     g_funcs[idx].Revs[ridx] = g_fn_tmp_rev
 
-    let canary = parsed_canary as i32
     if ridx > 0 && canary_rc > 0 {
         if canary == 0 {
             g_funcs[idx].Revs[ridx].Weight = 0
@@ -659,6 +682,23 @@ func FnDeploy(
         g_funcs[idx].Revs[ridx].Weight = 100
     }
     g_funcs[idx].RevCount = ridx + 1
+
+    var staged_w: [4]i32
+    for k in 0usize..g_funcs[idx].RevCount {
+        staged_w[k] = g_funcs[idx].Revs[k].Weight
+    }
+    if !FnTrafficSplitGate(staged_w[0..g_funcs[idx].RevCount], g_funcs[idx].RevCount) {
+        if was_existing {
+            g_funcs[idx] = g_fn_backup
+        } else {
+            g_funcs[idx].InUse = false
+            g_funcs[idx].NameLen = 0
+            g_funcs[idx].RevCount = 0
+        }
+        let n = c_copy(out_json, b"{\"error\":\"invalid staged traffic split\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -2
+    }
 
     // Persist before registering routes or emitting events; rollback on failure.
     if !SaveFunctions(cluster_dir) {

@@ -3915,6 +3915,39 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         kill_all_bg(); eprintln("FAIL: imported cron job missing from /api/v1/cron: {}", str.from_bytes(g_e2e_body[0..out_n])); return 558
     }
 
+    // 35r. Astra Round-3 FINDING-001: --local conflicts with explicit --server (exit 2).
+    var confl_cmd: [5]str = ["vol", "list", "--local", "--server", v21_ep]
+    if run_bin(k8d, confl_cmd[0..5], 5000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: vol list --local --server should fail closed"); return 559
+    }
+
+    // 35s. Astra Round-3 FINDING-007: strict --gpu parsing + explicit --gpu 0 clears GPU count.
+    var g_bad1: [8]str = ["fn", "deploy", "--name", "gcli", "--gpu", "-1", "--local", "--dir"]
+    var g_bad1_full: [11]str = [g_bad1[0], g_bad1[1], g_bad1[2], g_bad1[3], g_bad1[4], g_bad1[5], "--local", "--dir", cron_local_dir, "--", "/bin/true"]
+    if run_bin(k8d, g_bad1_full[0..11], 5000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: fn deploy --gpu -1 should fail"); return 560
+    }
+    var g_bad2_full: [11]str = ["fn", "deploy", "--name", "gcli", "--gpu", "1.5", "--local", "--dir", cron_local_dir, "--", "/bin/true"]
+    if run_bin(k8d, g_bad2_full[0..11], 5000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: fn deploy --gpu 1.5 should fail"); return 561
+    }
+    var g_one_loc: [11]str = ["fn", "deploy", "--name", "gcli", "--gpu", "1", "--local", "--dir", cron_local_dir, "--", "/bin/true"]
+    if run_bin(k8d, g_one_loc[0..11], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"gpu\":1") {
+        kill_all_bg(); eprintln("FAIL: local fn deploy --gpu 1: {}", str.from_bytes(g_e2e_out[0..out_n])); return 562
+    }
+    var g_clr_loc: [11]str = ["fn", "deploy", "--name", "gcli", "--gpu", "0", "--local", "--dir", cron_local_dir, "--", "/bin/true"]
+    if run_bin(k8d, g_clr_loc[0..11], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"gpu\":0") {
+        kill_all_bg(); eprintln("FAIL: local fn deploy --gpu 0 did not clear gpu: {}", str.from_bytes(g_e2e_out[0..out_n])); return 563
+    }
+    var g_one_rem: [10]str = ["fn", "deploy", "--name", "gcli-r", "--gpu", "1", "--server", v21_ep, "--", "/bin/true"]
+    if run_bin(k8d, g_one_rem[0..10], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"gpu\":1") {
+        kill_all_bg(); eprintln("FAIL: remote fn deploy --gpu 1: {}", str.from_bytes(g_e2e_out[0..out_n])); return 564
+    }
+    var g_clr_rem: [10]str = ["fn", "deploy", "--name", "gcli-r", "--gpu", "0", "--server", v21_ep, "--", "/bin/true"]
+    if run_bin(k8d, g_clr_rem[0..10], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"gpu\":0") {
+        kill_all_bg(); eprintln("FAIL: remote fn deploy --gpu 0 did not clear gpu: {}", str.from_bytes(g_e2e_out[0..out_n])); return 565
+    }
+
     kill_all_bg()
     println("ALL KUDANETES E2E TESTS PASSED")
     return 0

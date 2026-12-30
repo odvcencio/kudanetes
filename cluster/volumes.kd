@@ -391,7 +391,7 @@ func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut d
     if g_volumes[idx].SnapCount >= MAX_VOL_SNAPS { return false }
     let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
     var truncated = false
-    let blen = pack_dir_to_bundle_checked(ddir, &mut truncated)
+    let blen = pack_dir_to_bundle_checked_opts(ddir, false, &mut truncated)
     if truncated || blen < 8 { return false }
     var dig: [64]u8
     let dn = sha256_hex(g_bundle_buf[0..blen], dig[0..64])
@@ -585,12 +585,32 @@ func VolSyncFromPeer(
     return 200i32
 }
 
+func vol_trash_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    var p = c_copy(dst, kdir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"volumes/.deleting-")
+    p = p + c_copy(dst[p..dst.len], name)
+    return str.from_bytes(dst[0..p])
+}
+
 func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
     let idx_i = VolFind(name)
     if idx_i < 0 { return false }
-    let vroot = vol_root_dir(cluster_dir, name, g_vol_path1[0..512])
-    if fs.exists(vroot) && stdfs.RemoveAll(vroot).err != 0 {
+    var vroot_b: [512]u8
+    var vtrash_b: [512]u8
+    let vroot = vol_root_dir(cluster_dir, name, vroot_b[0..512])
+    let vtrash = vol_trash_dir(cluster_dir, name, vtrash_b[0..512])
+    if fs.exists(vtrash) && stdfs.RemoveAll(vtrash).err != 0 {
         return false
+    }
+    var moved = false
+    if fs.exists(vroot) {
+        if fs.rename(vroot, vtrash).err != 0 {
+            return false
+        }
+        moved = true
     }
     let idx = idx_i as usize
     let backup = g_volumes[idx]
@@ -599,7 +619,13 @@ func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
     g_volumes[idx].SnapCount = 0
     if !SaveVolumes(cluster_dir) {
         g_volumes[idx] = backup
+        if moved {
+            let _ = fs.rename(vtrash, vroot)
+        }
         return false
+    }
+    if moved {
+        let _ = stdfs.RemoveAll(vtrash)
     }
     return true
 }

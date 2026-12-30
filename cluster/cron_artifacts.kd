@@ -115,11 +115,29 @@ func FindArtifactKeyByRunAndName(t: &Tables, run_id: []u8, name: []u8, mut key_o
 }
 
 func BuildCronCommandFromJSON(body: []u8, mut out: []mut u8) -> usize {
-    let img = j_str(body, b"image")
+    var img = j_str(body, b"image")
     let cmd = j_str(body, b"command")
     let af = json.Field(body, b"argv")
     let has_argv = af.err == 0 && af.val.start < body.len && body[af.val.start] == 91u8
-    if img.len == 0 && !has_argv {
+    var parsed_gpu = 0i64
+    var gpu_rc = parse_strict_i64_field(body, b"gpu", &mut parsed_gpu)
+    if gpu_rc < 0 || (gpu_rc > 0 && (parsed_gpu < 0i64 || parsed_gpu > 8i64)) {
+        return 0
+    }
+    let jf = json.Field(body, b"job")
+    if jf.err == 0 && jf.val.start < body.len && body[jf.val.start] == 123u8 {
+        let job_obj = body[jf.val.start..jf.val.end]
+        if img.len == 0 {
+            img = j_str(job_obj, b"image")
+        }
+        if gpu_rc == 0 {
+            gpu_rc = parse_strict_i64_field(job_obj, b"gpu", &mut parsed_gpu)
+            if gpu_rc < 0 || (gpu_rc > 0 && (parsed_gpu < 0i64 || parsed_gpu > 8i64)) {
+                return 0
+            }
+        }
+    }
+    if img.len == 0 && !has_argv && parsed_gpu == 0i64 {
         return json_unescape_copy(cmd, out)
     }
     var iso = j_str(body, b"isolation")
@@ -139,6 +157,10 @@ func BuildCronCommandFromJSON(body: []u8, mut out: []mut u8) -> usize {
     if img.len > 0 {
         json.Key(&mut w, out, b"image")
         json.StrVal(&mut w, out, img)
+    }
+    if parsed_gpu > 0i64 {
+        json.Key(&mut w, out, b"gpu")
+        json.I64Val(&mut w, out, parsed_gpu)
     }
     json.Key(&mut w, out, b"steps")
     json.ArrBegin(&mut w, out)
