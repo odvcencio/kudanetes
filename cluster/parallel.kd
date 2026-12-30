@@ -360,7 +360,7 @@ func PollLocalAsync(
     mut rc_out: &mut i32,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> bool uses /fs:rw, /proc:exec, /net:rw {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     *done_out = false
     *rc_out = 0
     *out_len = 0

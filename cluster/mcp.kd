@@ -1,5 +1,5 @@
 // Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over POST /mcp.
-// Exposes 22 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, secret, cron, federation, and gateway primitives directly to
+// Exposes 30 Kudanetes sandbox, job, artifact, node, service, webhook, registry, event, secret, cron, federation, and gateway primitives directly to
 // orchestrator agents with zero external glue code.
 pkg cluster
 
