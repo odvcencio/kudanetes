@@ -1,0 +1,830 @@
+// Zero-alloc Cells v0.6.0 dataplane integration (cells-zygote + cells-shim)
+// speaking the binary CELLREQ1 (3840 B) / CELLRSP1 (64 B) wire protocol.
+// Provides a persistent warm fork-zygote hot path for sub-millisecond Cloud
+// Functions (k8d fn) and Job steps under Landlock + cBPF seccomp + namespaces.
+pkg cluster
+
+import (
+    std.env
+    std.text
+)
+
+const (
+    DP_CELL_REQ_MAGIC: u64 = 0x315145524C4C4543u64
+    DP_CELL_RESP_MAGIC: u64 = 0x315053524C4C4543u64
+
+    DP_CELL_REQ_SIZE: usize = 3840
+    DP_CELL_RESP_SIZE: usize = 64
+    DP_CELL_STRTAB_OFF: usize = 256
+    DP_CELL_STRTAB_CAP: usize = 3584
+
+    DP_CELL_MAX_ARGS: usize = 32
+    DP_CELL_MAX_ENVS: usize = 32
+    DP_CELL_MAX_MOUNTS: usize = 8
+
+    DP_FLAG_NETWORK_ISOLATE: u32 = 1
+    DP_FLAG_NO_NEW_PRIVS: u32 = 2
+    DP_FLAG_LANDLOCK: u32 = 4
+    DP_FLAG_STDIO_DEVNULL: u32 = 8
+    DP_FLAG_SECCOMP: u32 = 16
+    DP_FLAG_STDOUT_FILE: u32 = 32
+    DP_FLAG_SKIP_USERNS: u32 = 64
+    DP_FLAG_CANCEL_REQ: u32 = 0x80000000u32
+
+    DP_ZYGOTE_MAX_INFLIGHT: usize = 64
+    DP_POLLIN: u16 = 1u16
+    DP_POLLERR: u16 = 8u16
+    DP_POLLHUP: u16 = 16u16
+    DP_POLLNVAL: u16 = 32u16
+)
+
+struct DpCellResp {
+    Magic: u64,
+    ReqID: u64,
+    ExitCode: i32,
+    TermSignal: i32,
+    InitStep: i32,
+    InitErrno: i32,
+    DurationNs: u64,
+    PeakRssBytes: u64,
+    UserCpuUs: u64,
+    SysCpuUs: u64,
+}
+
+struct DpZygoteJob {
+    InUse: bool,
+    Done: bool,
+    ReqID: u64,
+    OutPath: [640]u8,
+    OutPathLen: usize,
+    ExitCode: i32,
+    TermSignal: i32,
+    InitStep: i32,
+    InitErrno: i32,
+    DurationNs: u64,
+}
+
+var g_dp_req: [3840]u8
+var g_dp_resp: [64]u8
+var g_dp_out_tmp: [65536]u8
+var g_dp_strtab_len: usize = 1
+var g_dp_base_abs: [640]u8
+var g_dp_ws_abs: [640]u8
+var g_dp_out_path: [640]u8
+var g_dp_bin_path: [512]u8
+var g_dp_self_exe: [512]u8
+var g_dp_cand: [512]u8
+var g_dp_zbin: [512]u8
+var g_dp_sbin: [512]u8
+var g_dp_cbin: [512]u8
+var g_dp_env_home: [640]u8
+var g_dp_cwd: [512]u8
+
+var g_zygote_pid: i32 = 0
+var g_zygote_in_fd: i32 = -1
+var g_zygote_out_fd: i32 = -1
+var g_zygote_req_seq: u64 = 0
+var g_zygote_execs: u64 = 0
+var g_zygote_last_dur_ns: u64 = 0
+var g_zygote_restarts: u64 = 0
+var g_zjobs: [64]DpZygoteJob
+var g_dp_poll_fds: [1]i32
+var g_dp_poll_ev: [1]u16
+var g_dp_poll_out: [1]u16
+
+func dp_put_u16le(mut dst: []mut u8, off: usize, v: u16) {
+    dst[off] = (v & 0xffu16) as u8
+    dst[off + 1] = ((v >> 8u16) & 0xffu16) as u8
+}
+
+func dp_put_u32le(mut dst: []mut u8, off: usize, v: u32) {
+    dst[off] = (v & 0xffu32) as u8
+    dst[off + 1] = ((v >> 8u32) & 0xffu32) as u8
+    dst[off + 2] = ((v >> 16u32) & 0xffu32) as u8
+    dst[off + 3] = ((v >> 24u32) & 0xffu32) as u8
+}
+
+func dp_put_u64le(mut dst: []mut u8, off: usize, v: u64) {
+    var x = v
+    for i in 0usize..8 {
+        dst[off + i] = (x & 0xffu64) as u8
+        x = x >> 8u64
+    }
+}
+
+func dp_get_u32le(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) |
+        ((src[off + 1] as u32) << 8u32) |
+        ((src[off + 2] as u32) << 16u32) |
+        ((src[off + 3] as u32) << 24u32)
+}
+
+func dp_get_u64le(src: []u8, off: usize) -> u64 {
+    var v: u64 = 0u64
+    for i in 0usize..8 {
+        v = v | ((src[off + i] as u64) << ((i * 8) as u64))
+    }
+    return v
+}
+
+func dp_req_reset(req_id: u64, flags: u32, landlock_abi: i32) {
+    for i in 0usize..DP_CELL_REQ_SIZE {
+        g_dp_req[i] = 0u8
+    }
+    dp_put_u64le(g_dp_req[0..DP_CELL_REQ_SIZE], 0, DP_CELL_REQ_MAGIC)
+    dp_put_u64le(g_dp_req[0..DP_CELL_REQ_SIZE], 8, req_id)
+    dp_put_u32le(g_dp_req[0..DP_CELL_REQ_SIZE], 16, flags)
+    dp_put_u32le(g_dp_req[0..DP_CELL_REQ_SIZE], 20, landlock_abi as u32)
+    g_dp_strtab_len = 1
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 82, 1u16)
+}
+
+func dp_req_intern(s: []u8) -> u16 {
+    if s.len == 0 { return 0u16 }
+    for i in 0usize..s.len {
+        if s[i] == 0u8 { return 0u16 }
+    }
+    let cur = g_dp_strtab_len
+    if cur == 0 || cur >= DP_CELL_STRTAB_CAP { return 0u16 }
+    if s.len >= DP_CELL_STRTAB_CAP - cur { return 0u16 }
+    let off = cur as u16
+    for i in 0usize..s.len {
+        g_dp_req[DP_CELL_STRTAB_OFF + cur + i] = s[i]
+    }
+    g_dp_req[DP_CELL_STRTAB_OFF + cur + s.len] = 0u8
+    g_dp_strtab_len = cur + s.len + 1
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 82, g_dp_strtab_len as u16)
+    return off
+}
+
+func DpEncodeTestReq(req_id: u64, flags: u32, bin: []u8, arg1: []u8, env0: []u8, mut out_buf: []mut u8) -> usize {
+    if out_buf.len < DP_CELL_REQ_SIZE { return 0 }
+    dp_req_reset(req_id, flags, -1i32)
+    let a0 = dp_req_intern(bin)
+    let a1 = dp_req_intern(arg1)
+    let e0 = dp_req_intern(env0)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 74, 2u16)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 76, 1u16)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 96, a0)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 98, a1)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160, e0)
+    return c_copy(out_buf, g_dp_req[0..DP_CELL_REQ_SIZE])
+}
+
+func DpEncodeResp(resp: &DpCellResp, mut out_buf: []mut u8) -> bool {
+    if out_buf.len < DP_CELL_RESP_SIZE || resp.Magic != DP_CELL_RESP_MAGIC { return false }
+    dp_put_u64le(out_buf, 0, resp.Magic)
+    dp_put_u64le(out_buf, 8, resp.ReqID)
+    dp_put_u32le(out_buf, 16, resp.ExitCode as u32)
+    dp_put_u32le(out_buf, 20, resp.TermSignal as u32)
+    dp_put_u32le(out_buf, 24, resp.InitStep as u32)
+    dp_put_u32le(out_buf, 28, resp.InitErrno as u32)
+    dp_put_u64le(out_buf, 32, resp.DurationNs)
+    dp_put_u64le(out_buf, 40, resp.PeakRssBytes)
+    dp_put_u64le(out_buf, 48, resp.UserCpuUs)
+    dp_put_u64le(out_buf, 56, resp.SysCpuUs)
+    return true
+}
+
+func DpDecodeResp(data: []u8, mut out_resp: &mut DpCellResp) -> bool {
+    if data.len < DP_CELL_RESP_SIZE { return false }
+    let magic = dp_get_u64le(data, 0)
+    if magic != DP_CELL_RESP_MAGIC { return false }
+    out_resp.Magic = magic
+    out_resp.ReqID = dp_get_u64le(data, 8)
+    out_resp.ExitCode = dp_get_u32le(data, 16) as i32
+    out_resp.TermSignal = dp_get_u32le(data, 20) as i32
+    out_resp.InitStep = dp_get_u32le(data, 24) as i32
+    out_resp.InitErrno = dp_get_u32le(data, 28) as i32
+    out_resp.DurationNs = dp_get_u64le(data, 32)
+    out_resp.PeakRssBytes = dp_get_u64le(data, 40)
+    out_resp.UserCpuUs = dp_get_u64le(data, 48)
+    out_resp.SysCpuUs = dp_get_u64le(data, 56)
+    return true
+}
+
+func dp_find_tool(env_var: str, bin_name: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let ev = env.GetOr(env_var, "")
+    if ev.len > 0 && fs.exists(ev) {
+        let n = c_copy(dst, ev.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    let dir_ev = env.GetOr("CELLS_BIN_DIR", "")
+    if dir_ev.len > 0 {
+        let cand = c_join(dir_ev, bin_name, g_dp_cand[0..512])
+        if fs.exists(cand) {
+            let n = c_copy(dst, cand.as_bytes())
+            return str.from_bytes(dst[0..n])
+        }
+    }
+    let self_exe = os.self_exe(g_dp_self_exe[0..512])
+    if self_exe.len > 0 {
+        let sb = self_exe.as_bytes()
+        var last_slash: i64 = -1
+        for i in 0usize..sb.len {
+            if sb[i] == 47u8 { last_slash = i as i64 }
+        }
+        if last_slash > 0 {
+            let self_dir = str.from_bytes(sb[0..last_slash as usize])
+            let cand = c_join(self_dir, bin_name, g_dp_cand[0..512])
+            if fs.exists(cand) {
+                let n = c_copy(dst, cand.as_bytes())
+                return str.from_bytes(dst[0..n])
+            }
+        }
+    }
+    let home = env.GetOr("HOME", "")
+    if home.len > 0 {
+        var hbuf: [512]u8
+        let hloc = c_join(home, ".local/bin", hbuf[0..512])
+        let cand = c_join(hloc, bin_name, g_dp_cand[0..512])
+        if fs.exists(cand) {
+            let n = c_copy(dst, cand.as_bytes())
+            return str.from_bytes(dst[0..n])
+        }
+    }
+    var sys_dirs: [2]str
+    sys_dirs[0] = "/usr/local/bin"
+    sys_dirs[1] = "/usr/bin"
+    for i in 0usize..2 {
+        let cand = c_join(sys_dirs[i], bin_name, g_dp_cand[0..512])
+        if fs.exists(cand) {
+            let n = c_copy(dst, cand.as_bytes())
+            return str.from_bytes(dst[0..n])
+        }
+    }
+    return ""
+}
+
+func FindCellsZygoteBin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    return dp_find_tool("KUDANETES_CELLS_ZYGOTE_BIN", "cells-zygote", dst)
+}
+
+func FindCellsShimBin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    return dp_find_tool("KUDANETES_CELLS_SHIM_BIN", "cells-shim", dst)
+}
+
+func FindCellsCliBin(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    return dp_find_tool("KUDANETES_CELLS_BIN", "cells", dst)
+}
+
+func dp_abs_path(p: str, mut dst: []mut u8) -> str uses /proc:exec {
+    let pb = p.as_bytes()
+    if pb.len > 0 && pb[0] == 47u8 {
+        let n = c_copy(dst, pb)
+        return str.from_bytes(dst[0..n])
+    }
+    let cwd = proc.cell_here(g_dp_cwd[0..512])
+    if cwd.len > 0 {
+        let joined = c_join(cwd, p, dst)
+        return joined
+    }
+    let n = c_copy(dst, pb)
+    return str.from_bytes(dst[0..n])
+}
+
+func dp_write_exact(fd: i32, src: []u8) -> bool uses /fs:rw {
+    var sent: usize = 0
+    while sent < src.len {
+        let w = fs.write_fd(fd, src[sent..src.len])
+        if w.err != 0 || w.val == 0 { return false }
+        sent = sent + w.val
+    }
+    return true
+}
+
+func dp_read_exact(fd: i32, mut dst: []mut u8) -> bool uses /fs:ro {
+    var got: usize = 0
+    while got < dst.len {
+        let r = fs.read_fd(fd, dst[got..dst.len])
+        if r.err != 0 || r.val == 0 { return false }
+        got = got + r.val
+    }
+    return true
+}
+
+func dp_zygote_alive() -> bool uses /proc:exec {
+    if g_zygote_pid <= 0 || g_zygote_in_fd < 0 || g_zygote_out_fd < 0 {
+        return false
+    }
+    var ec: i32 = 0
+    let wr = proc.wait_nb(g_zygote_pid, &mut ec)
+    if wr.err != 0 || wr.val {
+        if g_zygote_in_fd >= 0 { fs.close(g_zygote_in_fd); g_zygote_in_fd = -1 }
+        if g_zygote_out_fd >= 0 { fs.close(g_zygote_out_fd); g_zygote_out_fd = -1 }
+        g_zygote_pid = 0
+        return false
+    }
+    return true
+}
+
+func dp_zygote_fail_all_inflight() {
+    for i in 0usize..DP_ZYGOTE_MAX_INFLIGHT {
+        if g_zjobs[i].InUse && !g_zjobs[i].Done {
+            g_zjobs[i].Done = true
+            g_zjobs[i].ExitCode = 125i32
+            g_zjobs[i].TermSignal = 0i32
+            g_zjobs[i].InitStep = 22i32
+            g_zjobs[i].InitErrno = 5i32
+            g_zjobs[i].DurationNs = 0u64
+        }
+    }
+}
+
+func CellsZygoteInflightCount() -> usize {
+    var cnt: usize = 0
+    for i in 0usize..DP_ZYGOTE_MAX_INFLIGHT {
+        if g_zjobs[i].InUse && !g_zjobs[i].Done {
+            cnt = cnt + 1
+        }
+    }
+    return cnt
+}
+
+// CellsZygoteShutdown terminates the persistent warm cells-zygote worker.
+func CellsZygoteShutdown() uses /fs:rw, /proc:exec {
+    dp_zygote_fail_all_inflight()
+    if g_zygote_in_fd >= 0 { fs.close(g_zygote_in_fd); g_zygote_in_fd = -1 }
+    if g_zygote_out_fd >= 0 { fs.close(g_zygote_out_fd); g_zygote_out_fd = -1 }
+    if g_zygote_pid > 0 {
+        let pid = g_zygote_pid
+        g_zygote_pid = 0
+        let _ = proc.kill(pid, 9i32)
+        var ec: i32 = 0
+        for _ in 0usize..25 {
+            let wr = proc.wait_nb(pid, &mut ec)
+            if wr.err != 0 || wr.val { break }
+            clock.sleep_ms(1u32)
+        }
+    }
+}
+
+func dp_zygote_drain(wait_ms: u32) -> bool uses /fs:rw, /proc:exec, /net:rw {
+    if g_zygote_out_fd < 0 { return false }
+    var cur_ms = wait_ms
+    while true {
+        g_dp_poll_fds[0] = g_zygote_out_fd
+        g_dp_poll_ev[0] = DP_POLLIN
+        g_dp_poll_out[0] = 0u16
+        let pr = net.poll(g_dp_poll_fds[..], g_dp_poll_ev[..], g_dp_poll_out[..], cur_ms)
+        if pr.err != 0 || pr.val == 0 {
+            return true
+        }
+        let rev = g_dp_poll_out[0]
+        if (rev & DP_POLLIN) == 0u16 {
+            if (rev & (DP_POLLHUP | DP_POLLERR | DP_POLLNVAL)) != 0u16 {
+                CellsZygoteShutdown()
+                return false
+            }
+            return true
+        }
+        if !dp_read_exact(g_zygote_out_fd, g_dp_resp[0..DP_CELL_RESP_SIZE]) {
+            CellsZygoteShutdown()
+            return false
+        }
+        var resp: DpCellResp
+        if DpDecodeResp(g_dp_resp[0..DP_CELL_RESP_SIZE], &mut resp) {
+            for i in 0usize..DP_ZYGOTE_MAX_INFLIGHT {
+                if g_zjobs[i].InUse && !g_zjobs[i].Done && g_zjobs[i].ReqID == resp.ReqID {
+                    g_zjobs[i].Done = true
+                    g_zjobs[i].ExitCode = resp.ExitCode
+                    g_zjobs[i].TermSignal = resp.TermSignal
+                    g_zjobs[i].InitStep = resp.InitStep
+                    g_zjobs[i].InitErrno = resp.InitErrno
+                    g_zjobs[i].DurationNs = resp.DurationNs
+                    g_zygote_execs = g_zygote_execs + 1u64
+                    g_zygote_last_dur_ns = resp.DurationNs
+                    break
+                }
+            }
+        }
+        cur_ms = 0u32
+    }
+    return true
+}
+
+func dp_req_out_path(abs_base: str, req_id: u64, mut dst: []mut u8) -> str {
+    var name_b: [64]u8
+    var nb: [32]u8
+    var np = c_copy(name_b[0..64], b".cell.")
+    np = np + c_copy(name_b[np..64], fmt_u64(req_id, nb[0..32]))
+    np = np + c_copy(name_b[np..64], b".out")
+    return c_join(abs_base, str.from_bytes(name_b[0..np]), dst)
+}
+
+func dp_find_free_zjob() -> i32 {
+    for i in 0usize..DP_ZYGOTE_MAX_INFLIGHT {
+        if !g_zjobs[i].InUse { return i as i32 }
+    }
+    return -1i32
+}
+
+func dp_find_zjob(req_id: u64) -> i32 {
+    if req_id == 0u64 { return -1i32 }
+    for i in 0usize..DP_ZYGOTE_MAX_INFLIGHT {
+        if g_zjobs[i].InUse && g_zjobs[i].ReqID == req_id {
+            return i as i32
+        }
+    }
+    return -1i32
+}
+
+// CellsZygoteWarmup ensures a persistent zero-alloc cells-zygote process is running.
+func CellsZygoteWarmup() -> bool uses /fs:rw, /env:ro, /proc:exec {
+    if dp_zygote_alive() { return true }
+    let zbin = FindCellsZygoteBin(g_dp_zbin[0..512])
+    if zbin.len == 0 { return false }
+    CellsZygoteShutdown()
+    var empty_args: [0]str
+    var empty_env: [0]str
+    var in_fd: i32 = -1
+    var out_fd: i32 = -1
+    let sp = proc.start_pipes(zbin, empty_args[..], empty_env[..], "", &mut in_fd, &mut out_fd)
+    if sp.err != 0 || sp.val <= 0 {
+        if in_fd >= 0 { fs.close(in_fd) }
+        if out_fd >= 0 { fs.close(out_fd) }
+        return false
+    }
+    g_zygote_pid = sp.val
+    g_zygote_in_fd = in_fd
+    g_zygote_out_fd = out_fd
+    if g_zygote_execs > 0u64 {
+        g_zygote_restarts = g_zygote_restarts + 1u64
+    }
+    return true
+}
+
+func CellsZygoteLastDurNs() -> u64 {
+    return g_zygote_last_dur_ns
+}
+
+func CellsZygoteStats(mut execs: &mut u64, mut last_ns: &mut u64, mut active: &mut bool) {
+    *execs = g_zygote_execs
+    *last_ns = g_zygote_last_dur_ns
+    *active = g_zygote_pid > 0 && g_zygote_in_fd >= 0 && g_zygote_out_fd >= 0
+}
+
+func dp_parse_limit_env(env_extras: []str, prefix: str) -> u64 {
+    for i in 0usize..env_extras.len {
+        let e = env_extras[i]
+        if str.starts_with(e, prefix) {
+            let tail = str.slice(e, prefix.len, e.len).as_bytes()
+            let v = text.ParseInt(tail) ?? 0i64
+            if v > 0i64 { return v as u64 }
+        }
+    }
+    return 0u64
+}
+
+func dp_build_request(
+    req_id: u64,
+    abs_base: str,
+    abs_ws: str,
+    out_path: str,
+    resolved_bin: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+) -> bool uses /proc:exec {
+    var flags: u32 = DP_FLAG_NO_NEW_PRIVS | DP_FLAG_SECCOMP | DP_FLAG_STDOUT_FILE
+    if airgap {
+        flags = flags | DP_FLAG_NETWORK_ISOLATE
+    }
+    let ll_abi = proc.cell_landlock()
+    if ll_abi > 0 {
+        flags = flags | DP_FLAG_LANDLOCK
+    }
+    dp_req_reset(req_id, flags, -1i32)
+
+    let mem_mb = dp_parse_limit_env(env_extras, "KUDANETES_CELL_RLIMIT_AS_MB=")
+    if mem_mb > 0u64 {
+        dp_put_u64le(g_dp_req[0..DP_CELL_REQ_SIZE], 24, mem_mb * 1048576u64)
+    }
+    let cpu_sec = dp_parse_limit_env(env_extras, "KUDANETES_CELL_RLIMIT_CPU=")
+    if cpu_sec > 0u64 {
+        dp_put_u64le(g_dp_req[0..DP_CELL_REQ_SIZE], 32, cpu_sec * 1000u64)
+    }
+
+    // Intern argv first so executable arguments always fit inside strtab.
+    var ac: usize = argv.len
+    if ac > DP_CELL_MAX_ARGS { ac = DP_CELL_MAX_ARGS }
+    if ac == 0 { return false }
+    let a0 = dp_req_intern(resolved_bin.as_bytes())
+    if a0 == 0u16 { return false }
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 96, a0)
+    var real_ac: usize = 1
+    for i in 1usize..ac {
+        let ab = argv[i].as_bytes()
+        if ab.len == 0 { continue }
+        let off = dp_req_intern(ab)
+        if off == 0u16 { return false }
+        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 96 + real_ac * 2, off)
+        real_ac = real_ac + 1
+    }
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 74, real_ac as u16)
+
+    let merged_off = dp_req_intern(abs_ws.as_bytes())
+    let temp_off = dp_req_intern(abs_base.as_bytes())
+    let out_off = dp_req_intern(out_path.as_bytes())
+    if merged_off == 0u16 || temp_off == 0u16 || out_off == 0u16 {
+        return false
+    }
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 54, merged_off)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 56, temp_off)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 64, out_off)
+
+    // Allow Landlock RO+X access on resolved_bin even outside standard /usr|/bin dirs.
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 78, 1u16)
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 224, a0)
+
+    // Build scrubbed envp: PATH, HOME, KUDANETES_ISOLATION=cells, plus caller extras.
+    var ec: usize = 0
+    let e_path = dp_req_intern(b"PATH=/usr/local/bin:/usr/bin:/bin")
+    if e_path != 0u16 {
+        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, e_path)
+        ec = ec + 1
+    }
+    var hp = c_copy(g_dp_env_home[0..640], b"HOME=")
+    hp = hp + c_copy(g_dp_env_home[hp..640], abs_ws.as_bytes())
+    let e_home = dp_req_intern(g_dp_env_home[0..hp])
+    if e_home != 0u16 && ec < DP_CELL_MAX_ENVS {
+        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, e_home)
+        ec = ec + 1
+    }
+    let e_iso = dp_req_intern(b"KUDANETES_ISOLATION=cells")
+    if e_iso != 0u16 && ec < DP_CELL_MAX_ENVS {
+        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, e_iso)
+        ec = ec + 1
+    }
+    for i in 0usize..env_extras.len {
+        if ec >= DP_CELL_MAX_ENVS { break }
+        let eb = env_extras[i].as_bytes()
+        if eb.len == 0 { continue }
+        let eoff = dp_req_intern(eb)
+        if eoff == 0u16 { continue }
+        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, eoff)
+        ec = ec + 1
+    }
+    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 76, ec as u16)
+    return true
+}
+
+func dp_format_init_err(prefix: []u8, step: i32, eno: i32, mut dst: []mut u8) -> usize {
+    var nb: [32]u8
+    var p = c_copy(dst, prefix)
+    p = p + c_copy(dst[p..dst.len], b" init failed step=")
+    p = p + c_copy(dst[p..dst.len], fmt_i64(step as i64, nb[0..32]))
+    p = p + c_copy(dst[p..dst.len], b" errno=")
+    p = p + c_copy(dst[p..dst.len], fmt_i64(eno as i64, nb[0..32]))
+    return p
+}
+
+func dp_collect_output(out_path: str, mut out_buf: []mut u8, mut out_len: &mut usize) uses /fs:rw {
+    let n = read_file_bytes(out_path, g_dp_out_tmp[0..g_dp_out_tmp.len])
+    if n > 0 {
+        *out_len = c_copy(out_buf, g_dp_out_tmp[0..n as usize])
+    } else {
+        *out_len = 0
+    }
+    fs.unlink(out_path)
+}
+
+// CellsZygoteSubmitAsync submits argv to the persistent 64-slot multiplexed
+// cells-zygote worker without blocking for completion.
+func CellsZygoteSubmitAsync(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut req_id_out: &mut u64,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *req_id_out = 0u64
+    if argv.len == 0 { return false }
+    let zbin = FindCellsZygoteBin(g_dp_zbin[0..512])
+    if zbin.len == 0 { return false }
+    let _ = dp_zygote_drain(0u32)
+    let slot_i = dp_find_free_zjob()
+    if slot_i < 0 { return false }
+    let slot = slot_i as usize
+
+    let resolved_bin = cell_resolve_bin(argv[0], g_dp_bin_path[0..512])
+    var base_rel_b: [512]u8
+    let base_rel = actor_base_dir(cluster_dir, actor_id, base_rel_b[0..512])
+    let abs_base = dp_abs_path(base_rel, g_dp_base_abs[0..640])
+    let abs_ws = dp_abs_path(ws, g_dp_ws_abs[0..640])
+    let _ = fs.mkdir_all(abs_base)
+    let _ = fs.mkdir_all(abs_ws)
+
+    let req_id = g_zygote_req_seq + 1u64
+    g_zygote_req_seq = req_id
+    let out_path = dp_req_out_path(abs_base, req_id, g_dp_out_path[0..640])
+    fs.unlink(out_path)
+
+    if !dp_build_request(req_id, abs_base, abs_ws, out_path, resolved_bin, argv, env_extras, airgap) {
+        return false
+    }
+
+    var wrote = false
+    if CellsZygoteWarmup() {
+        wrote = dp_write_exact(g_zygote_in_fd, g_dp_req[0..DP_CELL_REQ_SIZE])
+    }
+    if !wrote && CellsZygoteInflightCount() == 0 {
+        CellsZygoteShutdown()
+        if CellsZygoteWarmup() {
+            wrote = dp_write_exact(g_zygote_in_fd, g_dp_req[0..DP_CELL_REQ_SIZE])
+        }
+    }
+    if !wrote {
+        fs.unlink(out_path)
+        return false
+    }
+
+    g_zjobs[slot].InUse = true
+    g_zjobs[slot].Done = false
+    g_zjobs[slot].ReqID = req_id
+    g_zjobs[slot].OutPathLen = c_copy(g_zjobs[slot].OutPath[0..640], out_path.as_bytes())
+    g_zjobs[slot].ExitCode = 0i32
+    g_zjobs[slot].TermSignal = 0i32
+    g_zjobs[slot].InitStep = 0i32
+    g_zjobs[slot].InitErrno = 0i32
+    g_zjobs[slot].DurationNs = 0u64
+    *req_id_out = req_id
+    return true
+}
+
+// CellsZygotePollAsync drains ready CELLRSP1 frames and finishes req_id when complete.
+func CellsZygotePollAsync(
+    req_id: u64,
+    mut done_out: &mut bool,
+    mut rc_out: &mut i32,
+    mut dur_ns_out: &mut u64,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> bool uses /fs:rw, /proc:exec, /net:rw {
+    *done_out = false
+    *rc_out = 0i32
+    *dur_ns_out = 0u64
+    *out_len = 0
+    let _ = dp_zygote_drain(0u32)
+    let slot_i = dp_find_zjob(req_id)
+    if slot_i < 0 { return false }
+    let slot = slot_i as usize
+    if !g_zjobs[slot].Done {
+        return true
+    }
+    let out_path = str.from_bytes(g_zjobs[slot].OutPath[0..g_zjobs[slot].OutPathLen])
+    dp_collect_output(out_path, out_buf, out_len)
+    if g_zjobs[slot].InitStep != 0 && *out_len == 0 {
+        *out_len = dp_format_init_err(b"cells-zygote", g_zjobs[slot].InitStep, g_zjobs[slot].InitErrno, out_buf)
+    }
+    *rc_out = g_zjobs[slot].ExitCode
+    *dur_ns_out = g_zjobs[slot].DurationNs
+    *done_out = true
+    g_zjobs[slot].InUse = false
+    g_zjobs[slot].Done = false
+    g_zjobs[slot].ReqID = 0u64
+    g_zjobs[slot].OutPathLen = 0
+    return true
+}
+
+// CellsZygoteCancelAsync sends CELL_FLAG_CANCEL_REQ for an inflight zygote execution.
+func CellsZygoteCancelAsync(req_id: u64) -> bool uses /fs:rw, /proc:exec, /net:rw {
+    let slot_i = dp_find_zjob(req_id)
+    if slot_i < 0 { return false }
+    let slot = slot_i as usize
+    if !g_zjobs[slot].Done && dp_zygote_alive() {
+        dp_req_reset(req_id, DP_FLAG_CANCEL_REQ, -1i32)
+        let _ = dp_write_exact(g_zygote_in_fd, g_dp_req[0..DP_CELL_REQ_SIZE])
+    }
+    if g_zjobs[slot].OutPathLen > 0 {
+        fs.unlink(str.from_bytes(g_zjobs[slot].OutPath[0..g_zjobs[slot].OutPathLen]))
+    }
+    g_zjobs[slot].InUse = false
+    g_zjobs[slot].Done = false
+    g_zjobs[slot].ReqID = 0u64
+    g_zjobs[slot].OutPathLen = 0
+    return true
+}
+
+// ExecViaCellsDataplane executes argv inside Cells v0.6.0's zero-alloc dataplane:
+//   1. Persistent warm cells-zygote (64-slot multiplexed CELLREQ1/CELLRSP1)
+//   2. One-shot cells-shim (CELLREQ1/CELLRSP1)
+//   3. cells CLI (run --tier=1 -- argv...)
+//   4. Legacy crun OCI fallback only when no cells binary is installed.
+func ExecViaCellsDataplane(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *out_len = 0
+    if argv.len == 0 {
+        *out_len = c_copy(out_buf, b"cells dataplane: empty argv")
+        return 127
+    }
+
+    // 1. Hot path: persistent warm 64-slot multiplexed cells-zygote.
+    let zbin = FindCellsZygoteBin(g_dp_zbin[0..512])
+    if zbin.len > 0 {
+        var req_id = 0u64
+        if CellsZygoteSubmitAsync(cluster_dir, actor_id, ws, argv, env_extras, airgap, &mut req_id) {
+            let start_ns = clock.mono_ns()
+            var spin: usize = 0
+            while true {
+                var done = false
+                var rc = 125i32
+                var dur_ns = 0u64
+                if !CellsZygotePollAsync(req_id, &mut done, &mut rc, &mut dur_ns, out_buf, out_len) {
+                    break
+                }
+                if done {
+                    return rc
+                }
+                if (clock.mono_ns() - start_ns) > 60000000000u64 {
+                    let _ = CellsZygoteCancelAsync(req_id)
+                    *out_len = c_copy(out_buf, b"cells-zygote execution timed out")
+                    return 124
+                }
+                if spin < 200 {
+                    spin = spin + 1
+                    let _ = dp_zygote_drain(0u32)
+                } else {
+                    let _ = dp_zygote_drain(1u32)
+                }
+            }
+        }
+    }
+
+    let resolved_bin = cell_resolve_bin(argv[0], g_dp_bin_path[0..512])
+    var base_rel_b: [512]u8
+    let base_rel = actor_base_dir(cluster_dir, actor_id, base_rel_b[0..512])
+    let abs_base = dp_abs_path(base_rel, g_dp_base_abs[0..640])
+    let abs_ws = dp_abs_path(ws, g_dp_ws_abs[0..640])
+    let _ = fs.mkdir_all(abs_base)
+    let _ = fs.mkdir_all(abs_ws)
+    let out_path = c_join(abs_base, ".cell.out", g_dp_out_path[0..640])
+    fs.unlink(out_path)
+
+    let req_id = g_zygote_req_seq + 1u64
+    g_zygote_req_seq = req_id
+    let built = dp_build_request(req_id, abs_base, abs_ws, out_path, resolved_bin, argv, env_extras, airgap)
+
+    if built {
+        // 2. One-shot zero-alloc cells-shim fallback.
+        let sbin = FindCellsShimBin(g_dp_sbin[0..512])
+        if sbin.len > 0 {
+            var empty_args: [0]str
+            var rlen: usize = 0
+            let rc = proc.run(sbin, empty_args[..], g_dp_req[0..DP_CELL_REQ_SIZE], g_dp_resp[0..DP_CELL_RESP_SIZE], &mut rlen, 60000) ?? -1i32
+            if rlen == DP_CELL_RESP_SIZE {
+                var resp: DpCellResp
+                if DpDecodeResp(g_dp_resp[0..DP_CELL_RESP_SIZE], &mut resp) {
+                    g_zygote_last_dur_ns = resp.DurationNs
+                    dp_collect_output(out_path, out_buf, out_len)
+                    if resp.InitStep != 0 && *out_len == 0 {
+                        *out_len = dp_format_init_err(b"cells-shim", resp.InitStep, resp.InitErrno, out_buf)
+                    }
+                    return resp.ExitCode
+                }
+            }
+            dp_collect_output(out_path, out_buf, out_len)
+            if *out_len == 0 {
+                *out_len = c_copy(out_buf, b"cells-shim execution failed")
+            }
+            if rc != 0 { return rc }
+            return 125
+        }
+    }
+
+    // 3. cells CLI fallback with exact argv forwarding (no space-joining).
+    let cbin = FindCellsCliBin(g_dp_cbin[0..512])
+    if cbin.len > 0 {
+        var args: [36]str
+        var ac: usize = 0
+        args[ac] = "run"; ac = ac + 1
+        args[ac] = "--tier=1"; ac = ac + 1
+        if airgap {
+            args[ac] = "--net=none"; ac = ac + 1
+        }
+        args[ac] = "--"; ac = ac + 1
+        for i in 0usize..argv.len {
+            if ac < 36 {
+                args[ac] = argv[i]
+                ac = ac + 1
+            }
+        }
+        var n: usize = 0
+        let rc = proc.run(cbin, args[0..ac], b"", g_dp_out_tmp[0..g_dp_out_tmp.len], &mut n, 60000) ?? -1i32
+        *out_len = c_copy(out_buf, g_dp_out_tmp[0..n])
+        return rc
+    }
+
+    // 4. Last-resort crun fallback when no cells binaries are installed.
+    return exec_via_crun_oci(cluster_dir, actor_id, ws, b"", argv, env_extras, airgap, out_buf, out_len)
+}

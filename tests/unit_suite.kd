@@ -1735,6 +1735,239 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     // Astra Round-4 FINDING-005: max_scale=0 yields 0 from FnScaleGate and is rejected by FnDeploy.
     if cluster.FnScaleGate(0i32, 0i32, 0i32, 1000i64, 30000i64) != 0i32 { return 1582 }
     if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"zmax-fn\",\"min_scale\":0,\"max_scale\":0,\"argv\":[\"/bin/true\"]}", 1007i64, fn_resp[0..4096]) != -1 { return 1583 }
+
+    // Cells v0.6.0 zero-alloc dataplane wire round-trip + live warm zygote execution.
+    var dp_req: [3840]u8
+    let dp_rn = cluster.DpEncodeTestReq(77u64, cluster.DP_FLAG_NO_NEW_PRIVS | cluster.DP_FLAG_SECCOMP, b"/bin/echo", b"hi", b"K=V", dp_req[0..3840])
+    if dp_rn != 3840 { return 1590 }
+    if dp_req[0] != 0x43u8 || dp_req[1] != 0x45u8 || dp_req[7] != 0x31u8 { return 1591 }
+    var dp_r1 = cluster.DpCellResp.{
+        Magic: cluster.DP_CELL_RESP_MAGIC,
+        ReqID: 77u64,
+        ExitCode: 7i32,
+        TermSignal: 0i32,
+        InitStep: 0i32,
+        InitErrno: 0i32,
+        DurationNs: 420000u64,
+        PeakRssBytes: 0u64,
+        UserCpuUs: 10u64,
+        SysCpuUs: 5u64,
+    }
+    var dp_rbuf: [64]u8
+    if !cluster.DpEncodeResp(&dp_r1, dp_rbuf[0..64]) { return 1592 }
+    var dp_r2: cluster.DpCellResp
+    if !cluster.DpDecodeResp(dp_rbuf[0..64], &mut dp_r2) { return 1593 }
+    if dp_r2.ReqID != 77u64 || dp_r2.ExitCode != 7i32 || dp_r2.DurationNs != 420000u64 { return 1594 }
+    var zbin_b: [512]u8
+    let zbin = cluster.FindCellsZygoteBin(zbin_b[0..512])
+    if zbin.len > 0 {
+        let dp_dir = "/tmp/k8d_unit_cells_dp"
+        let _ = stdfs.RemoveAll(dp_dir)
+        let _ = fs.mkdir_all(dp_dir)
+        let dp_ws = "/tmp/k8d_unit_cells_dp/actors/dp-a1/workspace"
+        let _ = fs.mkdir_all(dp_ws)
+        var dp_argv: [3]str = ["/bin/sh", "-c", "echo DP=$DP_VAL:$KUDANETES_ISOLATION && pwd"]
+        var dp_env: [1]str = ["DP_VAL=z060"]
+        var dp_out: [4096]u8
+        var dp_olen: usize = 0
+        let rc1 = cluster.ExecViaCellsDataplane(dp_dir, b"dp-a1", dp_ws, dp_argv[0..3], dp_env[0..1], false, dp_out[0..4096], &mut dp_olen)
+        if rc1 != 0 || !cluster.BytesHasSub(dp_out[0..dp_olen], b"DP=z060:cells") || !cluster.BytesHasSub(dp_out[0..dp_olen], dp_ws.as_bytes()) {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(dp_dir)
+            return 1595
+        }
+        var dp_argv2: [3]str = ["/bin/sh", "-c", "echo AIRGAP=$DP_VAL && exit 9"]
+        let rc2 = cluster.ExecViaCellsDataplane(dp_dir, b"dp-a1", dp_ws, dp_argv2[0..3], dp_env[0..1], true, dp_out[0..4096], &mut dp_olen)
+        if rc2 != 9 || !cluster.BytesHasSub(dp_out[0..dp_olen], b"AIRGAP=z060") {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(dp_dir)
+            return 1596
+        }
+        var z_execs = 0u64
+        var z_last = 0u64
+        var z_active = false
+        cluster.CellsZygoteStats(&mut z_execs, &mut z_last, &mut z_active)
+        if z_execs < 2u64 || z_last == 0u64 || !z_active {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(dp_dir)
+            return 1597
+        }
+        cluster.CellsZygoteShutdown()
+        let _ = stdfs.RemoveAll(dp_dir)
+    }
+
+    // 32. 64-slot concurrent cells-zygote multiplexing & live cancel via kudanetes client.
+    if zbin.len > 0 {
+        let mc_dir = "/tmp/k8d_unit_cells_mux"
+        let _ = stdfs.RemoveAll(mc_dir)
+        let _ = fs.mkdir_all(mc_dir)
+        let mc_ws = "/tmp/k8d_unit_cells_mux/actors/mux-a1/workspace"
+        let _ = fs.mkdir_all(mc_ws)
+        var empty_e: [0]str
+        var rids: [4]u64
+        var mc_argv0: [3]str = ["/bin/sh", "-c", "sleep 0.25 && echo MUX_0"]
+        var mc_argv1: [3]str = ["/bin/sh", "-c", "sleep 0.25 && echo MUX_1"]
+        var mc_argv2: [3]str = ["/bin/sh", "-c", "sleep 0.25 && echo MUX_2"]
+        var mc_argv3: [3]str = ["/bin/sh", "-c", "sleep 0.25 && echo MUX_3"]
+        let tm0 = clock.mono_ns()
+        if !cluster.CellsZygoteSubmitAsync(mc_dir, b"mux-a1", mc_ws, mc_argv0[0..3], empty_e[0..0], false, &mut rids[0]) ||
+            !cluster.CellsZygoteSubmitAsync(mc_dir, b"mux-a1", mc_ws, mc_argv1[0..3], empty_e[0..0], false, &mut rids[1]) ||
+            !cluster.CellsZygoteSubmitAsync(mc_dir, b"mux-a1", mc_ws, mc_argv2[0..3], empty_e[0..0], false, &mut rids[2]) ||
+            !cluster.CellsZygoteSubmitAsync(mc_dir, b"mux-a1", mc_ws, mc_argv3[0..3], empty_e[0..0], false, &mut rids[3]) {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(mc_dir)
+            return 1598
+        }
+        var done_mask: [4]bool
+        var done_cnt: usize = 0
+        var mc_out: [4096]u8
+        var mc_olen: usize = 0
+        var mc_iter: usize = 0
+        while done_cnt < 4 && mc_iter < 2000 {
+            for k in 0usize..4 {
+                if done_mask[k] { continue }
+                var d = false
+                var rck = 0i32
+                var durk = 0u64
+                if !cluster.CellsZygotePollAsync(rids[k], &mut d, &mut rck, &mut durk, mc_out[0..4096], &mut mc_olen) {
+                    cluster.CellsZygoteShutdown()
+                    let _ = stdfs.RemoveAll(mc_dir)
+                    return 1599
+                }
+                if d {
+                    if rck != 0 {
+                        cluster.CellsZygoteShutdown()
+                        let _ = stdfs.RemoveAll(mc_dir)
+                        return 1600
+                    }
+                    var exp_b: [8]u8 = [77u8, 85u8, 88u8, 95u8, (48 + k) as u8, 0u8, 0u8, 0u8]
+                    if !cluster.BytesHasSub(mc_out[0..mc_olen], exp_b[0..5]) {
+                        cluster.CellsZygoteShutdown()
+                        let _ = stdfs.RemoveAll(mc_dir)
+                        return 1601
+                    }
+                    done_mask[k] = true
+                    done_cnt = done_cnt + 1
+                }
+            }
+            if done_cnt < 4 {
+                clock.sleep_ms(1u32)
+            }
+            mc_iter = mc_iter + 1
+        }
+        let mux_ms = (clock.mono_ns() - tm0) / 1000000u64
+        if done_cnt != 4 || mux_ms >= 800u64 {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(mc_dir)
+            return 1602
+        }
+        // Cancel an inflight long-running request.
+        var long_id = 0u64
+        var long_argv: [3]str = ["/bin/sh", "-c", "sleep 5"]
+        if !cluster.CellsZygoteSubmitAsync(mc_dir, b"mux-a1", mc_ws, long_argv[0..3], empty_e[0..0], false, &mut long_id) {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(mc_dir)
+            return 1603
+        }
+        clock.sleep_ms(20u32)
+        if !cluster.CellsZygoteCancelAsync(long_id) {
+            cluster.CellsZygoteShutdown()
+            let _ = stdfs.RemoveAll(mc_dir)
+            return 1604
+        }
+        cluster.CellsZygoteShutdown()
+        let _ = stdfs.RemoveAll(mc_dir)
+    }
+
+    // 33. GPU capacity in FedCapacityJSON & GPU-aware federated spillover gating.
+    cluster.GpuResetForTest()
+    let _ = cluster.GpuRegisterSimulated(2, 16384i64, 500i64)
+    var gcap_buf: [2048]u8
+    let gcap_n = cluster.FedCapacityJSON(&t, gcap_buf[0..2048])
+    if gcap_n == 0 || !cluster.BytesHasSub(gcap_buf[0..gcap_n], b"\"total_gpus\":2") || !cluster.BytesHasSub(gcap_buf[0..gcap_n], b"\"free_gpus\":2") {
+        return 1605
+    }
+    var gdev_b: [64]u8
+    var gdev_n: usize = 0
+    if !cluster.GpuLease(b"unit-gpu-holder", 1i32, 60000i64, 1000i64, gdev_b[0..64], &mut gdev_n) {
+        return 1606
+    }
+    let gcap_n2 = cluster.FedCapacityJSON(&t, gcap_buf[0..2048])
+    if !cluster.BytesHasSub(gcap_buf[0..gcap_n2], b"\"total_gpus\":2") || !cluster.BytesHasSub(gcap_buf[0..gcap_n2], b"\"free_gpus\":1") {
+        let _ = cluster.GpuRelease(b"unit-gpu-holder")
+        return 1607
+    }
+    // FedGpuPlacementGate unit checks.
+    if !cluster.FedGpuPlacementGate(true, false, 2i64, 1i64) { return 1608 }
+    if cluster.FedGpuPlacementGate(true, false, 0i64, 1i64) { return 1609 }
+    if cluster.FedGpuPlacementGate(true, true, 4i64, 1i64) { return 1610 }
+    if cluster.FedGpuPlacementGate(false, false, 4i64, 1i64) { return 1611 }
+    if !cluster.FedGpuPlacementGate(true, false, 0i64, 0i64) { return 1612 }
+
+    // FedLocalMatchesJob triggers spillover when local free GPUs < job.GpuCount (even with free CPU slots).
+    let _ = cluster.UpsertNode(&mut t, b"gpu-unit-node", b"127.0.0.1", 4, 0, b"local", 1000i64, b"Ready")
+    var gjob: cluster.JobSpec
+    let gj_ok = cluster.ParseJobSpecJSON(b"{\"name\":\"gpu-spill\",\"gpu\":2,\"federation\":{\"spillover\":true},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/true\"]}]}", &mut gjob)
+    if !gj_ok || cluster.FedLocalMatchesJob(&t, &gjob) {
+        let _ = cluster.GpuRelease(b"unit-gpu-holder")
+        return 1613
+    }
+    let _ = cluster.GpuRelease(b"unit-gpu-holder")
+    if !cluster.FedLocalMatchesJob(&t, &gjob) {
+        return 1614
+    }
+
+    // FedSelectPeer skips healthy peer with free_gpus == 0 and picks peer with free_gpus >= 2.
+    cluster.FedResetPeers()
+    var ca_b0: [4096]u8
+    var ca_b1: [4096]u8
+    let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_l")
+    let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p0")
+    let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p1")
+    cluster.SetClusterIdentity("gpu-p0", "us-west", "standard", 5i64)
+    if !cluster.EnsureClusterPKI("/tmp/k8d_unit_gpu_ca_p0") { return 1615 }
+    let p0_pem = cluster.PkiCaPem()
+    let p0_pem_l = p0_pem.len
+    for i in 0usize..p0_pem_l { ca_b0[i] = p0_pem[i] }
+    cluster.SetClusterIdentity("gpu-p1", "us-west", "standard", 20i64)
+    if !cluster.EnsureClusterPKI("/tmp/k8d_unit_gpu_ca_p1") { return 1615 }
+    let p1_pem = cluster.PkiCaPem()
+    let p1_pem_l = p1_pem.len
+    for i in 0usize..p1_pem_l { ca_b1[i] = p1_pem[i] }
+    cluster.SetClusterIdentity("gpu-local", "us-west", "standard", 10i64)
+    if !cluster.EnsureClusterPKI("/tmp/k8d_unit_gpu_ca_l") { return 1615 }
+    let p0_idx = cluster.FedAddPeer("", b"peer-nogpu", b"127.0.0.1:29001", ca_b0[0..p0_pem_l], b"us-west", b"standard", 5i64, b"", b"")
+    let p1_idx = cluster.FedAddPeer("", b"peer-gpu", b"127.0.0.1:29002", ca_b1[0..p1_pem_l], b"us-west", b"standard", 20i64, b"", b"")
+    if p0_idx < 0 || p1_idx < 0 {
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_l")
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p0")
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p1")
+        return 1615
+    }
+    cluster.FedSetPeerHealth(p0_idx as usize, true, 8i64, 8i64, 2i32)
+    cluster.FedSetPeerGpus(p0_idx as usize, 0i64, 0i64)
+    cluster.FedSetPeerHealth(p1_idx as usize, true, 4i64, 4i64, 2i32)
+    cluster.FedSetPeerGpus(p1_idx as usize, 2i64, 2i64)
+    if cluster.FedSelectPeer(&gjob) != p1_idx {
+        cluster.FedResetPeers()
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_l")
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p0")
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p1")
+        return 1616
+    }
+    cluster.FedSetPeerGpus(p1_idx as usize, 1i64, 2i64)
+    if cluster.FedSelectPeer(&gjob) != -1i32 {
+        cluster.FedResetPeers()
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_l")
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p0")
+        let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p1")
+        return 1617
+    }
+    cluster.FedResetPeers()
+    cluster.GpuResetForTest()
+    let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_l")
+    let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p0")
+    let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p1")
     return 0
 }
 

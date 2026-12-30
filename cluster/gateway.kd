@@ -26,6 +26,7 @@ var g_srv_tls: tls.Conn
 var g_srv_is_tls: bool = false
 var g_srv_mtls_only: bool = false
 var g_srv_no_mtls: bool = false
+var g_srv_shutdown: bool = false
 var g_srv_peer_cn: [256]u8
 var g_srv_peer_cn_len: usize = 0
 var g_srv_peer_issuer_cn: [256]u8
@@ -953,7 +954,8 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/fed/probe" ||
         ps == "/api/v1/fed/artifact-pull" ||
         ps == "/api/v1/snapshot" ||
-        ps == "/api/v1/snapshot/restore"
+        ps == "/api/v1/snapshot/restore" ||
+        ps == "/api/v1/shutdown"
 }
 
 func is_federated_allowed_route(ps: str, method: http.Method) -> bool {
@@ -1338,7 +1340,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         println("kudanetes factotum: unix:{}", eff_fact_sock)
     }
     println("kudanetes control plane: http://{}", listen_addr)
-    while true {
+    g_srv_shutdown = false
+    while !g_srv_shutdown {
         let tick_ms = (clock.wall_ns() / 1000000u64) as i64
         ServerTick(cluster_dir, &mut t, tick_ms)
         let _ = ReactorPump(cluster_dir, &mut t, tick_ms)
@@ -1352,7 +1355,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
 
         var accept_ms = 50u32
         if p9_enabled || fact_enabled { accept_ms = 10u32 }
-        if ReactorActiveCount() > 0 { accept_ms = 2u32 }
+        if ReactorActiveCount() > 0 || CellsZygoteInflightCount() > 0 { accept_ms = 1u32 }
         let conn = net.accept_timeout(listener.fd, accept_ms) ?? -1i32
         if conn < 0 { continue }
         let req_opt = srv_read_multiplexed_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
@@ -1543,6 +1546,14 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
+        }
+
+        if ps == "/api/v1/shutdown" && req.method == http.Method.Post {
+            let _ = EmitClusterEvent(now_ms, b"cluster.shutdown", ClusterIdentityID(), b"graceful")
+            let _ = gw_send_json(conn, 200, b"", b"{\"shutting_down\":true}")
+            gw_close_conn(conn)
+            g_srv_shutdown = true
+            break
         }
 
         if ps == "/api/v1/fed/capacity" && req.method == http.Method.Get {
@@ -2025,7 +2036,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
 
         let v21_is_admin = req_role_n == 0 || c_eq(req_role_b[0..req_role_n], b"admin")
-        if gw_handle_v21_routes(conn, cluster_dir, &mut t, g_srv_req[0..g_srv_req.len], &req, ps, now_ms, v21_is_admin) {
+        var v21_parked = false
+        if gw_handle_v21_routes(conn, cluster_dir, &mut t, g_srv_req[0..g_srv_req.len], &req, ps, now_ms, v21_is_admin, &mut v21_parked) {
+            if v21_parked {
+                g_srv_is_tls = false
+                g_srv_peer_cn_len = 0
+                g_srv_peer_issuer_cn_len = 0
+                g_srv_peer_sha_len = 0
+                continue
+            }
             gw_close_conn(conn)
             continue
         }
@@ -3075,11 +3094,16 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                     let _ = gw_send_json(conn, 202, b"", g_http_resp[0..plen])
                 }
             } else {
-                // Wave 8A: Non-blocking Reactor parks sync local jobs so slow jobs never stall API server.
+                // Wave 8A+: Non-blocking Reactor parks sync local/cells/oci jobs so slow jobs never stall API server.
                 var can_park = ReactorActiveCount() < MAX_PARKED_CONNS && ParseJobSpecJSON(req.body, &mut g_job)
                 let has_lim = g_job.Limits.CpuSec > 0u64 || g_job.Limits.MemMb > 0u64 || g_job.Limits.Nofile > 0u64 || g_job.Limits.FsizeMb > 0u64
-                let is_local_iso = g_job.IsolationLen == 0 || c_eq(g_job.Isolation[0..g_job.IsolationLen], b"local")
-                if can_park && (!is_local_iso || g_job.HasRace || g_job.HasFederation || g_job.ImageLen > 0 || g_job.SecretCount > 0 || has_lim || job_has_step_ns(&g_job)) {
+                let iso_s = g_job.Isolation[0..g_job.IsolationLen]
+                let is_parkable_iso = g_job.IsolationLen == 0 ||
+                    c_eq(iso_s, b"local") ||
+                    c_eq(iso_s, b"cells") ||
+                    c_eq(iso_s, b"cell") ||
+                    (c_eq(iso_s, b"oci") && fs.exists("/usr/bin/crun"))
+                if can_park && (!is_parkable_iso || g_job.HasRace || g_job.HasFederation || g_job.BudgetMicros > 0i64 || g_job.ImageLen > 0 || g_job.SecretCount > 0 || has_lim || job_has_step_ns(&g_job)) {
                     can_park = false
                 }
                 if can_park && g_job.GpuCount > 0 && GpuFreeCount() < g_job.GpuCount {
@@ -3311,6 +3335,25 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"not found\"}")
         }
         gw_close_conn(conn)
+    }
+    ReactorShutdownAll()
+    let _ = Save(cluster_dir)
+    let _ = SaveFunctions(cluster_dir)
+    let _ = SaveVolumes(cluster_dir)
+    let _ = SaveFedPeers(cluster_dir)
+    CellsZygoteShutdown()
+    let ovl_cleaned = UnmountClusterOverlays(cluster_dir)
+    if p9_enabled {
+        P9ServerStop()
+    }
+    if fact_enabled {
+        FactotumServerStop()
+    }
+    net.close(listener.fd)
+    if ovl_cleaned > 0 {
+        println("kudanetes server: graceful shutdown complete (unmounted {} overlay(s))", ovl_cleaned)
+    } else {
+        println("kudanetes server: graceful shutdown complete")
     }
     return 0
 }

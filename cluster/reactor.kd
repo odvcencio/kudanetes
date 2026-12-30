@@ -12,6 +12,7 @@ import (
 
 const MAX_PARKED_CONNS: usize = 32
 const REACTOR_KIND_JOB: u8 = 0
+const REACTOR_KIND_FN: u8 = 1
 
 struct ParkedConnMeta {
     InUse: bool,
@@ -32,12 +33,33 @@ struct ParkedConnMeta {
     DeadlineMs: i64,
 }
 
+struct ParkedFnMeta {
+    FnIdx: usize,
+    RevIdx: usize,
+    ActorID: [128]u8,
+    ActorIDLen: usize,
+    WasCold: bool,
+    LeasedGpu: bool,
+    UsesZygote: bool,
+    ZygoteReqID: u64,
+    Pid: i32,
+    OutPath: [640]u8,
+    OutPathLen: usize,
+    StartNs: u64,
+    StartMs: i64,
+    SecVals: [4][256]u8,
+    SecValLens: [4]usize,
+    SecValCount: usize,
+}
+
 var g_parked: [32]ParkedConnMeta
+var g_parked_fn: [32]ParkedFnMeta
 var g_parked_tls: [32]tls.Conn
 var g_reactor_completed: u64 = 0u64
 var g_reactor_timeouts: u64 = 0u64
 var g_reactor_resp: [131072]u8
 var g_reactor_hdr: [1024]u8
+var g_reactor_fn_hdr: [512]u8
 
 // ReactorSlotGate verifies active parked slots remain strictly below max_slots.
 func ReactorSlotGate(active: u64, max_slots: u64) -> bool {
@@ -100,11 +122,48 @@ func ReactorPark(
     return true
 }
 
-func reactor_write_and_close(slot: usize, status: usize, body: []u8) uses /net:rw, /clock:ro {
+func ReactorParkFn(
+    conn: i32,
+    is_tls: bool,
+    tls_src: &tls.Conn,
+    fn_meta: &ParkedFnMeta,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> bool {
+    let active = ReactorActiveCount() as u64
+    if !ReactorSlotGate(active, MAX_PARKED_CONNS as u64) { return false }
+    var slot = -1i32
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { slot = i as i32; break }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_parked[idx].InUse = true
+    g_parked[idx].Fd = conn
+    g_parked[idx].IsTls = is_tls
+    if is_tls {
+        g_parked_tls[idx] = *tls_src
+    }
+    g_parked[idx].Kind = REACTOR_KIND_FN
+    g_parked[idx].RunIDLen = 0
+    g_parked[idx].StartMs = now_ms
+    var eff_to = timeout_ms
+    if eff_to <= 0i64 { eff_to = 60000i64 }
+    g_parked[idx].DeadlineMs = now_ms + eff_to
+    g_parked_fn[idx] = *fn_meta
+    return true
+}
+
+func reactor_write_bytes_and_close(slot: usize, status: usize, mime: []u8, extra_hdrs: []u8, body: []u8) uses /net:rw, /clock:ro {
     let conn = g_parked[slot].Fd
     if g_parked[slot].IsTls {
-        var n = http.Head(g_reactor_hdr[0..1024], status, b"")
-        n = n + c_copy(g_reactor_hdr[n..1024], b"Content-Type: application/json\r\nContent-Length: ")
+        var n = http.Head(g_reactor_hdr[0..1024], status, extra_hdrs)
+        if mime.len > 0 {
+            n = n + c_copy(g_reactor_hdr[n..1024], b"Content-Type: ")
+            n = n + c_copy(g_reactor_hdr[n..1024], mime)
+            n = n + c_copy(g_reactor_hdr[n..1024], b"\r\n")
+        }
+        n = n + c_copy(g_reactor_hdr[n..1024], b"Content-Length: ")
         var nb: [32]u8
         n = n + c_copy(g_reactor_hdr[n..1024], fmt_u64(body.len as u64, nb[0..32]))
         n = n + c_copy(g_reactor_hdr[n..1024], b"\r\nConnection: close\r\n\r\n")
@@ -119,7 +178,7 @@ func reactor_write_and_close(slot: usize, status: usize, body: []u8) uses /net:r
         }
         tls.Close(&mut g_parked_tls[slot], conn)
     } else {
-        let _ = http.SendJSON(conn, status, b"", body)
+        let _ = http.SendBytes(conn, status, mime, extra_hdrs, body)
     }
     net.close(conn)
     g_parked[slot].InUse = false
@@ -128,11 +187,64 @@ func reactor_write_and_close(slot: usize, status: usize, body: []u8) uses /net:r
     g_parked[slot].RunIDLen = 0
 }
 
+func reactor_write_and_close(slot: usize, status: usize, body: []u8) uses /net:rw, /clock:ro {
+    reactor_write_bytes_and_close(slot, status, b"application/json", b"", body)
+}
+
+// ReactorShutdownAll cancels in-flight parked work and closes parked sockets cleanly.
+func ReactorShutdownAll() uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { continue }
+        if g_parked[i].Kind == REACTOR_KIND_FN {
+            FnCancelAsync(&mut g_parked_fn[i])
+        }
+        reactor_write_and_close(i, 503usize, b"{\"error\":\"server shutting down\"}")
+    }
+}
+
 // ReactorPump flushes HTTP/PQ-mTLS responses for completed or timed-out parked connections.
 func ReactorPump(cluster_dir: str, t: &mut Tables, now_ms: i64) -> usize uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     var flushed = 0usize
     for i in 0usize..MAX_PARKED_CONNS {
         if !g_parked[i].InUse { continue }
+        if g_parked[i].Kind == REACTOR_KIND_FN {
+            if now_ms >= g_parked[i].DeadlineMs {
+                FnCancelAsync(&mut g_parked_fn[i])
+                reactor_write_and_close(i, 504usize, b"{\"error\":\"reactor function timeout\"}")
+                g_reactor_timeouts = g_reactor_timeouts + 1u64
+                flushed = flushed + 1
+                continue
+            }
+            var done = false
+            var st = 200usize
+            var hlen = 0usize
+            var blen = 0usize
+            let ok = FnPollAndFinishAsync(
+                cluster_dir,
+                t,
+                &mut g_parked_fn[i],
+                now_ms,
+                &mut done,
+                &mut st,
+                g_reactor_fn_hdr[0..512],
+                &mut hlen,
+                g_reactor_resp[0..g_reactor_resp.len],
+                &mut blen,
+            )
+            if !ok {
+                FnCancelAsync(&mut g_parked_fn[i])
+                reactor_write_and_close(i, 500usize, b"{\"error\":\"function execution error\"}")
+                g_reactor_completed = g_reactor_completed + 1u64
+                flushed = flushed + 1
+                continue
+            }
+            if !done { continue }
+            reactor_write_bytes_and_close(i, st, b"text/plain; charset=utf-8", g_reactor_fn_hdr[0..hlen], g_reactor_resp[0..blen])
+            g_reactor_completed = g_reactor_completed + 1u64
+            flushed = flushed + 1
+            continue
+        }
+
         var rid_b: [64]u8
         let rid_n = c_copy(rid_b[0..64], g_parked[i].RunID[0..g_parked[i].RunIDLen])
         if now_ms >= g_parked[i].DeadlineMs {

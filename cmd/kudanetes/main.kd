@@ -30,7 +30,7 @@ var g_log_step_lens: [32]usize
 var g_log_step_seen: [32]usize
 var g_log_step_cnt: usize = 0
 var g_log_unesc: [65536]u8
-var g_det_env: [8][512]u8
+var g_det_env: [8][4096]u8
 
 func b_copy(mut dst: []mut u8, src: []u8) -> usize {
     var n = src.len
@@ -505,9 +505,15 @@ func append_parent_env(key: str, mut slot: &mut usize, mut envs: []mut str) uses
     let val = os.env(key) ?? ""
     if val.len == 0 || *slot >= envs.len || *slot >= 8 { return }
     let idx = *slot
-    var p = b_copy(g_det_env[idx][0..512], key.as_bytes())
-    if p < 512 { g_det_env[idx][p] = 61u8; p = p + 1 }
-    p = p + b_copy(g_det_env[idx][p..512], val.as_bytes())
+    let is_path = key == "PATH"
+    var lim = 4096usize
+    if is_path { lim = 4000usize }
+    var p = b_copy(g_det_env[idx][0..lim], key.as_bytes())
+    if p < lim { g_det_env[idx][p] = 61u8; p = p + 1 }
+    p = p + b_copy(g_det_env[idx][p..lim], val.as_bytes())
+    if is_path && !cluster.BytesHasSub(g_det_env[idx][0..p], b"/usr/bin") {
+        p = p + b_copy(g_det_env[idx][p..4096], b":/usr/local/bin:/usr/bin:/bin")
+    }
     envs[idx] = str.from_bytes(g_det_env[idx][0..p])
     *slot = idx + 1
 }
@@ -605,8 +611,8 @@ func run_up_detached(
     append_parent_env("USER", &mut ec, envs[0..8])
     append_parent_env("TERM", &mut ec, envs[0..8])
     if eff_tok.len > 0 && ec < 8 {
-        var tp = b_copy(g_det_env[ec][0..512], b"KUDANETES_TOKEN=")
-        tp = tp + b_copy(g_det_env[ec][tp..512], eff_tok.as_bytes())
+        var tp = b_copy(g_det_env[ec][0..4096], b"KUDANETES_TOKEN=")
+        tp = tp + b_copy(g_det_env[ec][tp..4096], eff_tok.as_bytes())
         envs[ec] = str.from_bytes(g_det_env[ec][0..tp])
         ec = ec + 1
     }
@@ -668,7 +674,9 @@ func run_up_detached(
     return 0
 }
 
-func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func run_down_cmd(dir: str, token: str, no_mtls: bool) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
+    var cdbuf: [512]u8
+    let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
     var pid_path_b: [512]u8
     let pid_path = join_dir(dir, b".k8d/server.pid", pid_path_b[0..512])
     var ep_path_b: [512]u8
@@ -677,27 +685,60 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     if pid <= 0 {
         let _ = stdfs.RemoveIfExists(pid_path)
         let _ = stdfs.RemoveIfExists(ep_path)
+        let ovl_idle = cluster.UnmountClusterOverlays(cdir)
+        if ovl_idle > 0 {
+            println("k8d down: unmounted {} cluster overlay(s)", ovl_idle)
+        }
         println("k8d down: no running server found in {}", dir)
         return 0
     }
+    var graceful = false
     if pid_alive(pid) {
-        let _ = proc.kill(pid, 15i32)
-        var stopped = false
-        for _ in 0usize..40 {
-            if !pid_alive(pid) {
-                stopped = true
-                break
+        var ep_b: [128]u8
+        let elen = try_discover_local_endpoint(dir, ep_b[0..128])
+        if elen > 0 {
+            var tok_b: [256]u8
+            var eff_tok = token.as_bytes()
+            if eff_tok.len == 0 {
+                let tlen = try_load_local_token(dir, tok_b[0..256])
+                if tlen > 0 { eff_tok = tok_b[0..tlen] }
             }
-            clock.sleep_ms(50u32)
+            if !no_mtls {
+                let _ = cluster.SetClientMtlsDir(dir)
+            }
+            var st = 0i32
+            let ep = str.from_bytes(ep_b[0..elen])
+            let _ = cluster.HttpCallWithHeadersTimeout(ep, b"POST", b"/api/v1/shutdown", eff_tok, b"application/json", b"", b"{}", g_out[0..4096], &mut st, 3000u32)
+            if st == 200 {
+                for _ in 0usize..40 {
+                    if !pid_alive(pid) {
+                        graceful = true
+                        break
+                    }
+                    clock.sleep_ms(50u32)
+                }
+            }
         }
-        if !stopped {
-            let _ = proc.kill(pid, 9i32)
-            for _ in 0usize..10 {
-                if !pid_alive(pid) { break }
+        if !graceful && pid_alive(pid) {
+            let _ = proc.kill(pid, 15i32)
+            var stopped = false
+            for _ in 0usize..40 {
+                if !pid_alive(pid) {
+                    stopped = true
+                    break
+                }
                 clock.sleep_ms(50u32)
+            }
+            if !stopped {
+                let _ = proc.kill(pid, 9i32)
+                for _ in 0usize..10 {
+                    if !pid_alive(pid) { break }
+                    clock.sleep_ms(50u32)
+                }
             }
         }
     }
+    let ovl_unmounted = cluster.UnmountClusterOverlays(cdir)
     let _ = stdfs.RemoveIfExists(pid_path)
     let _ = stdfs.RemoveIfExists(ep_path)
     var p9_sock_b: [512]u8
@@ -706,7 +747,14 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     var fact_sock_b: [512]u8
     let fact_sock = join_dir(dir, b".k8d/factotum.sock", fact_sock_b[0..512])
     let _ = stdfs.RemoveIfExists(fact_sock)
-    println("stopped k8d server (pid={})", pid)
+    if ovl_unmounted > 0 {
+        println("k8d down: unmounted {} cluster overlay(s)", ovl_unmounted)
+    }
+    if graceful {
+        println("stopped k8d server gracefully (pid={})", pid)
+    } else {
+        println("stopped k8d server (pid={})", pid)
+    }
     return 0
 }
 
@@ -3792,7 +3840,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             eprintln("k8d: failed to load client mTLS credentials")
             return 1
         }
-    } else if !no_mtls_flag && sub != "up" && sub != "server" && sub != "serve" && sub != "agent" && sub != "ingress" && sub != "mesh" && sub != "init" && sub != "down" && sub != "version" && sub != "help" && sub != "--help" && sub != "-h" {
+    } else if !no_mtls_flag && sub != "up" && sub != "server" && sub != "serve" && sub != "agent" && sub != "join" && sub != "ingress" && sub != "mesh" && sub != "init" && sub != "down" && sub != "version" && sub != "help" && sub != "--help" && sub != "-h" {
         let _ = cluster.SetClientMtlsDir(dir)
     }
     if pod_name.len == 0 {
@@ -3843,7 +3891,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
 
     if sub == "down" {
-        return run_down_cmd(dir)
+        return run_down_cmd(dir, token, no_mtls_flag)
     }
 
     if sub == "backup" {
@@ -4360,6 +4408,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         let jrn = cluster.HttpCallWithHeaders(server_addr, b"POST", b"/api/v1/cluster/join", b"", b"application/json", jhdr[0..jhp], g_doc[0..bw.pos], g_out[0..g_out.len], &mut jst)
         if jst < 200 || jst >= 300 {
             if jrn > 0 { eprintln("{}", str.from_bytes(g_out[0..jrn])) }
+            else { eprintln("k8d join: POST /api/v1/cluster/join to {} failed (status={}, err={})", server_addr, jst, cluster.HttpLastErr()) }
             return 1
         }
         var jpki_b: [512]u8
