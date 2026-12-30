@@ -413,7 +413,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.13.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.14.0\"}")
             net.close(conn)
             continue
         }
@@ -572,6 +572,8 @@ func ServeAgent(
                 rc = exec_via_runsc_gvisor(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "oci" {
                 rc = exec_via_crun_oci(agent_dir, aid, ws, rf_b[0..rf_n], argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
+            } else if eff_iso == "sealed" {
+                rc = ExecViaSealedCell(agent_dir, aid, ws, argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "cell" {
                 rc = ExecViaNativeCell(agent_dir, aid, ws, argv_s[0..ac], env_s[0..ec], airgap, g_agent_out[0..g_agent_out.len], &mut slen)
             } else if eff_iso == "cells" {

@@ -1,0 +1,1235 @@
+// Live 9P2000.L cluster filesystem backed directly by DeltaDB `Tables`.
+// Reuses std.plan9 wire codec, FidTable, and non-blocking transport directly
+// (zero duplicated 9P wire code, zero heap allocations).
+pkg cluster
+
+import (
+    deltadb.storage
+    std.crypto
+    std.json
+    std.plan9 as p9
+)
+
+const (
+    P9N_ROOT: u8 = 1
+    P9N_CTL: u8 = 2
+    P9N_STATUS: u8 = 3
+    P9N_EVENTS: u8 = 4
+    P9N_NODES_DIR: u8 = 5
+    P9N_NODE_DIR: u8 = 6
+    P9N_NODE_STATUS: u8 = 7
+    P9N_NODE_CTL: u8 = 8
+    P9N_ACTORS_DIR: u8 = 9
+    P9N_ACTOR_DIR: u8 = 10
+    P9N_ACTOR_STATUS: u8 = 11
+    P9N_ACTOR_CTL: u8 = 12
+    P9N_JOBS_DIR: u8 = 13
+    P9N_JOBS_CLONE: u8 = 14
+    P9N_JOB_DIR: u8 = 15
+    P9N_JOB_CTL: u8 = 16
+    P9N_JOB_STATUS: u8 = 17
+    P9N_JOB_STDOUT: u8 = 18
+    P9N_ARTIFACTS_DIR: u8 = 19
+    P9N_ARTIFACT_RUN_DIR: u8 = 20
+    P9N_ARTIFACT_FILE: u8 = 21
+    P9N_SECRETS: u8 = 22
+    P9N_REGISTRY: u8 = 23
+    P9N_FACTOTUM_DIR: u8 = 24
+    P9N_FACTOTUM_SIGN_DIR: u8 = 25
+    P9N_FACTOTUM_SIGN_FILE: u8 = 26
+
+    P9_JOB_SLOTS: usize = 16
+    P9_FACTOTUM_SLOTS: usize = 32
+    P9_MAX_CONNS: usize = 8
+    P9_RX_BUF_CAP: usize = 32768
+    P9_TX_BUF_CAP: usize = 32768
+)
+
+struct P9JobSlot {
+    Used: bool,
+    Submitted: bool,
+    Input: [16384]u8,
+    InputLen: usize,
+    Status: [16384]u8,
+    StatusLen: usize,
+    Stdout: [65536]u8,
+    StdoutLen: usize,
+}
+
+struct P9FactotumSlot {
+    Used: bool,
+    Name: [128]u8,
+    NameLen: usize,
+    Sig: [65]u8,
+    SigLen: usize,
+}
+
+struct P9Conn {
+    Fd: i32,
+    Msize: u32,
+    RxLen: usize,
+    RxBuf: [32768]u8,
+    Fids: p9.FidTable,
+}
+
+var g_p9_jobs: [16]P9JobSlot
+var g_p9_job_next: usize = 0
+var g_p9_factotum: [32]P9FactotumSlot
+var g_p9_factotum_next: usize = 0
+
+var g_p9_listen_fd: i32 = -1i32
+var g_p9_addr: [160]u8
+var g_p9_addr_len: usize = 0
+var g_p9_conns: [8]P9Conn
+var g_p9_conns_init: bool = false
+
+var g_p9_data: [262144]u8
+var g_p9_dir_out: [16384]u8
+var g_p9_resp: [32768]u8
+var g_p9_scan: [256]u32
+var g_p9_cell: [512]u8
+var g_p9_cell2: [512]u8
+var g_p9_segs: [8][128]u8
+var g_p9_seg_lens: [8]usize
+var g_p9_run_seen: [64][128]u8
+var g_p9_run_seen_lens: [64]usize
+var g_p9_ct: [128]u8
+var g_p9_dig: [64]u8
+var g_p9_job_resp: [32768]u8
+var g_p9_job_tmp: [65536]u8
+
+func p9_ensure_conns_init() {
+    if g_p9_conns_init { return }
+    for i in 0usize..P9_MAX_CONNS {
+        g_p9_conns[i].Fd = -1i32
+        g_p9_conns[i].Msize = p9.P9_DEFAULT_MSIZE
+        g_p9_conns[i].RxLen = 0
+        p9.FidInit(&mut g_p9_conns[i].Fids)
+    }
+    g_p9_conns_init = true
+}
+
+func P9ResetState() {
+    for i in 0usize..P9_JOB_SLOTS {
+        g_p9_jobs[i].Used = false
+        g_p9_jobs[i].Submitted = false
+        g_p9_jobs[i].InputLen = 0
+        g_p9_jobs[i].StatusLen = 0
+        g_p9_jobs[i].StdoutLen = 0
+    }
+    g_p9_job_next = 0
+    for i in 0usize..P9_FACTOTUM_SLOTS {
+        g_p9_factotum[i].Used = false
+        g_p9_factotum[i].NameLen = 0
+        g_p9_factotum[i].SigLen = 0
+    }
+    g_p9_factotum_next = 0
+}
+
+func p9_is_dir_kind(kind: u8) -> bool {
+    return kind == P9N_ROOT ||
+        kind == P9N_NODES_DIR ||
+        kind == P9N_NODE_DIR ||
+        kind == P9N_ACTORS_DIR ||
+        kind == P9N_ACTOR_DIR ||
+        kind == P9N_JOBS_DIR ||
+        kind == P9N_JOB_DIR ||
+        kind == P9N_ARTIFACTS_DIR ||
+        kind == P9N_ARTIFACT_RUN_DIR ||
+        kind == P9N_FACTOTUM_DIR ||
+        kind == P9N_FACTOTUM_SIGN_DIR
+}
+
+func p9_is_writable_kind(kind: u8) -> bool {
+    return kind == P9N_CTL ||
+        kind == P9N_NODE_CTL ||
+        kind == P9N_ACTOR_CTL ||
+        kind == P9N_JOB_CTL ||
+        kind == P9N_FACTOTUM_SIGN_FILE
+}
+
+func p9_make_qid(kind: u8, path: []u8) -> p9.P9Qid {
+    var qtype = p9.P9_QTFILE
+    if p9_is_dir_kind(kind) { qtype = p9.P9_QTDIR }
+    if kind == P9N_ROOT {
+        return p9.P9Qid.{ qtype: qtype, version: 0, path: 1u64 }
+    }
+    var h = crypto.Fnv64aInit()
+    var kb: [1]u8
+    kb[0] = kind
+    h = crypto.Fnv64aUpdate(h, kb[0..1])
+    h = crypto.Fnv64aUpdate(h, path)
+    if h == 0u64 { h = 2u64 }
+    return p9.P9Qid.{ qtype: qtype, version: 0, path: h }
+}
+
+func p9_trim_ws(raw: []u8) -> []u8 {
+    var s = 0usize
+    var e = raw.len
+    while s < e && (raw[s] == 32u8 || raw[s] == 9u8 || raw[s] == 10u8 || raw[s] == 13u8) {
+        s = s + 1
+    }
+    while e > s && (raw[e - 1] == 32u8 || raw[e - 1] == 9u8 || raw[e - 1] == 10u8 || raw[e - 1] == 13u8) {
+        e = e - 1
+    }
+    return raw[s..e]
+}
+
+func p9_parse_slot_id(seg: []u8) -> i32 {
+    if seg.len == 0 || seg.len > 2 { return -1 }
+    var v = 0i32
+    for i in 0usize..seg.len {
+        let b = seg[i]
+        if b < 48u8 || b > 57u8 { return -1 }
+        v = v * 10 + ((b - 48u8) as i32)
+    }
+    if v < 0 || (v as usize) >= P9_JOB_SLOTS { return -1 }
+    return v
+}
+
+func p9_split_path(path: []u8, mut segs: []mut [128]u8, mut lens: []mut usize) -> i32 {
+    var count = 0usize
+    var i = 0usize
+    while i < path.len {
+        while i < path.len && path[i] == 47u8 { i = i + 1 }
+        if i >= path.len { break }
+        let start = i
+        while i < path.len && path[i] != 47u8 { i = i + 1 }
+        let seg = path[start..i]
+        if c_eq(seg, b".") { continue }
+        if c_eq(seg, b"..") {
+            if count > 0 { count = count - 1 }
+            continue
+        }
+        if count >= segs.len || count >= lens.len || seg.len > 128 { return -1 }
+        lens[count] = c_copy(segs[count][0..128], seg)
+        count = count + 1
+    }
+    return count as i32
+}
+
+func p9_build_child_path(base: []u8, name: []u8, mut dst: []mut u8) -> usize {
+    if c_eq(name, b".") {
+        if base.len == 0 {
+            dst[0] = 47u8
+            return 1
+        }
+        return c_copy(dst, base)
+    }
+    if c_eq(name, b"..") {
+        var last = 0usize
+        for i in 0usize..base.len {
+            if base[i] == 47u8 { last = i }
+        }
+        if last == 0 {
+            dst[0] = 47u8
+            return 1
+        }
+        return c_copy(dst, base[0..last])
+    }
+    var p = 0usize
+    if base.len == 0 || (base.len == 1 && base[0] == 47u8) {
+        if p < dst.len { dst[p] = 47u8; p = p + 1 }
+    } else {
+        p = c_copy(dst, base)
+        if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    }
+    p = p + c_copy(dst[p..dst.len], name)
+    return p
+}
+
+func p9_artifact_short_name(run_id: []u8, full_key: []u8) -> []u8 {
+    if run_id.len > 0 && full_key.len > run_id.len + 1 {
+        if c_eq(full_key[0..run_id.len], run_id) {
+            let sep = full_key[run_id.len]
+            if sep == 47u8 || sep == 58u8 {
+                return full_key[run_id.len + 1..full_key.len]
+            }
+        }
+    }
+    return full_key
+}
+
+func p9_has_artifact_run(t: &Tables, run_id: []u8) -> bool {
+    if !t.Ready || run_id.len == 0 { return false }
+    let cnt = storage.TblSelectEq(t.Artifacts, 1, run_id, g_p9_scan[0..256])
+    return cnt > 0u32
+}
+
+func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
+    if c_eq(s0, b"ctl") { return P9N_CTL }
+    if c_eq(s0, b"status") { return P9N_STATUS }
+    if c_eq(s0, b"events") { return P9N_EVENTS }
+    if c_eq(s0, b"nodes") { return P9N_NODES_DIR }
+    if c_eq(s0, b"actors") { return P9N_ACTORS_DIR }
+    if c_eq(s0, b"jobs") { return P9N_JOBS_DIR }
+    if c_eq(s0, b"artifacts") { return P9N_ARTIFACTS_DIR }
+    if c_eq(s0, b"secrets") { return P9N_SECRETS }
+    if c_eq(s0, b"registry") { return P9N_REGISTRY }
+    if c_eq(s0, b"factotum") { return P9N_FACTOTUM_DIR }
+    return 0u8
+}
+
+func p9_resolve_two(t: &Tables, s0: []u8, s1: []u8) -> u8 {
+    if c_eq(s0, b"nodes") && t.Ready && FindRowByKey(t.Nodes, s1) >= 0 {
+        return P9N_NODE_DIR
+    }
+    if c_eq(s0, b"actors") && t.Ready && FindRowByKey(t.Actors, s1) >= 0 {
+        return P9N_ACTOR_DIR
+    }
+    if c_eq(s0, b"jobs") && c_eq(s1, b"clone") {
+        return P9N_JOBS_CLONE
+    }
+    if c_eq(s0, b"jobs") {
+        let slot = p9_parse_slot_id(s1)
+        if slot >= 0 && g_p9_jobs[slot as usize].Used {
+            return P9N_JOB_DIR
+        }
+        return 0u8
+    }
+    if c_eq(s0, b"artifacts") && p9_has_artifact_run(t, s1) {
+        return P9N_ARTIFACT_RUN_DIR
+    }
+    if c_eq(s0, b"factotum") && c_eq(s1, b"sign") {
+        return P9N_FACTOTUM_SIGN_DIR
+    }
+    return 0u8
+}
+
+func p9_resolve_three(t: &Tables, s0: []u8, s1: []u8, s2: []u8) -> u8 {
+    if c_eq(s0, b"nodes") && t.Ready && FindRowByKey(t.Nodes, s1) >= 0 {
+        if c_eq(s2, b"status") { return P9N_NODE_STATUS }
+        if c_eq(s2, b"ctl") { return P9N_NODE_CTL }
+        return 0u8
+    }
+    if c_eq(s0, b"actors") && t.Ready && FindRowByKey(t.Actors, s1) >= 0 {
+        if c_eq(s2, b"status") { return P9N_ACTOR_STATUS }
+        if c_eq(s2, b"ctl") { return P9N_ACTOR_CTL }
+        return 0u8
+    }
+    if c_eq(s0, b"jobs") {
+        let slot = p9_parse_slot_id(s1)
+        if slot < 0 || !g_p9_jobs[slot as usize].Used { return 0u8 }
+        if c_eq(s2, b"ctl") { return P9N_JOB_CTL }
+        if c_eq(s2, b"status") { return P9N_JOB_STATUS }
+        if c_eq(s2, b"stdout") { return P9N_JOB_STDOUT }
+        return 0u8
+    }
+    if c_eq(s0, b"artifacts") && t.Ready {
+        var key_b: [256]u8
+        if FindArtifactKeyByRunAndName(t, s1, s2, key_b[0..256]) > 0 {
+            return P9N_ARTIFACT_FILE
+        }
+        return 0u8
+    }
+    if c_eq(s0, b"factotum") && c_eq(s1, b"sign") && t.Ready {
+        if FindRowByKey(t.Secrets, s2) >= 0 {
+            return P9N_FACTOTUM_SIGN_FILE
+        }
+        return 0u8
+    }
+    return 0u8
+}
+
+func p9_resolve(t: &Tables, path: []u8, mut qid_out: &mut p9.P9Qid, mut kind_out: &mut u8) -> bool {
+    let n = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
+    if n < 0 { return false }
+    var kind = 0u8
+    if n == 0 { kind = P9N_ROOT }
+    if n == 1 { kind = p9_resolve_one(t, g_p9_segs[0][0..g_p9_seg_lens[0]]) }
+    if n == 2 {
+        kind = p9_resolve_two(
+            t,
+            g_p9_segs[0][0..g_p9_seg_lens[0]],
+            g_p9_segs[1][0..g_p9_seg_lens[1]],
+        )
+    }
+    if n == 3 {
+        kind = p9_resolve_three(
+            t,
+            g_p9_segs[0][0..g_p9_seg_lens[0]],
+            g_p9_segs[1][0..g_p9_seg_lens[1]],
+            g_p9_segs[2][0..g_p9_seg_lens[2]],
+        )
+    }
+    if kind == 0u8 { return false }
+    *kind_out = kind
+    *qid_out = p9_make_qid(kind, path)
+    return true
+}
+
+func p9_row_json(tid: i32, row: i32, mut dst: []mut u8) -> usize {
+    if tid < 0 || row < 0 { return 0 }
+    var col_cnt = 0i32
+    while col_cnt < 16 {
+        let cn = storage.TblColumnName(tid, col_cnt)
+        if cn.len == 0 { break }
+        col_cnt = col_cnt + 1
+    }
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    for c in 0i32..col_cnt {
+        let cname = storage.TblColumnName(tid, c)
+        json.Key(&mut w, dst, cname)
+        let vn = storage.TblGetCell(row, c, g_p9_cell[0..512])
+        if storage.TblColPgOid(tid, c) == 20 {
+            json.I64Val(&mut w, dst, parse_i64(g_p9_cell[0..vn]))
+        } else {
+            json.StrVal(&mut w, dst, g_p9_cell[0..vn])
+        }
+    }
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func p9_factotum_find(name: []u8) -> i32 {
+    for i in 0usize..P9_FACTOTUM_SLOTS {
+        if g_p9_factotum[i].Used && c_eq(g_p9_factotum[i].Name[0..g_p9_factotum[i].NameLen], name) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func p9_factotum_store(name: []u8, sig64: []u8) {
+    var idx_i = p9_factotum_find(name)
+    if idx_i < 0 {
+        for i in 0usize..P9_FACTOTUM_SLOTS {
+            if !g_p9_factotum[i].Used { idx_i = i as i32; break }
+        }
+    }
+    if idx_i < 0 {
+        idx_i = (g_p9_factotum_next % P9_FACTOTUM_SLOTS) as i32
+        g_p9_factotum_next = (g_p9_factotum_next + 1usize) % P9_FACTOTUM_SLOTS
+    }
+    let idx = idx_i as usize
+    g_p9_factotum[idx].Used = true
+    g_p9_factotum[idx].NameLen = c_copy(g_p9_factotum[idx].Name[0..128], name)
+    var sp = c_copy(g_p9_factotum[idx].Sig[0..65], sig64)
+    if sp < 65 { g_p9_factotum[idx].Sig[sp] = 10u8; sp = sp + 1 }
+    g_p9_factotum[idx].SigLen = sp
+}
+
+func p9_alloc_job_slot() -> usize {
+    let idx = g_p9_job_next % P9_JOB_SLOTS
+    g_p9_job_next = (g_p9_job_next + 1usize) % P9_JOB_SLOTS
+    g_p9_jobs[idx].Used = true
+    g_p9_jobs[idx].Submitted = false
+    g_p9_jobs[idx].InputLen = 0
+    g_p9_jobs[idx].StatusLen = c_copy(g_p9_jobs[idx].Status[0..16384], b"{\"status\":\"new\"}\n")
+    g_p9_jobs[idx].StdoutLen = 0
+    return idx
+}
+
+func p9_read_file_content(
+    cluster_dir: str,
+    t: &Tables,
+    kind: u8,
+    path: []u8,
+    fid_node_id: &mut u64,
+    mut dst: []mut u8,
+) -> i64 uses /fs:ro {
+    if kind == P9N_STATUS {
+        let n = WriteStatusJSON(t, dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_EVENTS {
+        var last_id = 0u64
+        let n = WriteClusterEventsJSON(0u64, CLUSTER_EVENT_CAP, dst, &mut last_id)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_SECRETS {
+        let n = WriteSecretsMetadataJSON(t, dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_REGISTRY {
+        let n = WriteResourceJSON(t, "registry", dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_CTL {
+        return c_copy(dst, b"reconcile\ngc\n") as i64
+    }
+    if kind == P9N_NODE_CTL {
+        return c_copy(dst, b"cordon\nuncordon\ndrain\n") as i64
+    }
+    if kind == P9N_ACTOR_CTL {
+        return c_copy(dst, b"suspend\nfork <new_id>\n") as i64
+    }
+    if kind == P9N_JOBS_CLONE {
+        var slot: usize = 0
+        if *fid_node_id == 0u64 {
+            slot = p9_alloc_job_slot()
+            *fid_node_id = (slot + 1) as u64
+        } else {
+            slot = (*fid_node_id - 1u64) as usize
+        }
+        var nb: [32]u8
+        let sb = fmt_u64(slot as u64, nb[0..32])
+        var p = c_copy(dst, sb)
+        if p < dst.len { dst[p] = 10u8; p = p + 1 }
+        return p as i64
+    }
+    let nseg = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
+    if kind == P9N_NODE_STATUS && nseg == 3 {
+        let row = FindRowByKey(t.Nodes, g_p9_segs[1][0..g_p9_seg_lens[1]])
+        if row < 0 { return -2 }
+        let n = p9_row_json(t.Nodes, row, dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_ACTOR_STATUS && nseg == 3 {
+        let row = FindRowByKey(t.Actors, g_p9_segs[1][0..g_p9_seg_lens[1]])
+        if row < 0 { return -2 }
+        let n = p9_row_json(t.Actors, row, dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_JOB_STATUS && nseg == 3 {
+        let slot = p9_parse_slot_id(g_p9_segs[1][0..g_p9_seg_lens[1]])
+        if slot < 0 || !g_p9_jobs[slot as usize].Used { return -2 }
+        let s = slot as usize
+        return c_copy(dst, g_p9_jobs[s].Status[0..g_p9_jobs[s].StatusLen]) as i64
+    }
+    if kind == P9N_JOB_STDOUT && nseg == 3 {
+        let slot = p9_parse_slot_id(g_p9_segs[1][0..g_p9_seg_lens[1]])
+        if slot < 0 || !g_p9_jobs[slot as usize].Used { return -2 }
+        let s = slot as usize
+        return c_copy(dst, g_p9_jobs[s].Stdout[0..g_p9_jobs[s].StdoutLen]) as i64
+    }
+    if kind == P9N_JOB_CTL && nseg == 3 {
+        let slot = p9_parse_slot_id(g_p9_segs[1][0..g_p9_seg_lens[1]])
+        if slot < 0 || !g_p9_jobs[slot as usize].Used { return -2 }
+        let s = slot as usize
+        return c_copy(dst, g_p9_jobs[s].Input[0..g_p9_jobs[s].InputLen]) as i64
+    }
+    if kind == P9N_ARTIFACT_FILE && nseg == 3 {
+        var key_b: [256]u8
+        let kn = FindArtifactKeyByRunAndName(
+            t,
+            g_p9_segs[1][0..g_p9_seg_lens[1]],
+            g_p9_segs[2][0..g_p9_seg_lens[2]],
+            key_b[0..256],
+        )
+        if kn == 0 { return -2 }
+        var ct_n = 0usize
+        var dig_n = 0usize
+        let bn = GetArtifactBlob(cluster_dir, t, key_b[0..kn], g_p9_ct[0..128], &mut ct_n, g_p9_dig[0..64], &mut dig_n, dst)
+        if bn < 0 { return -2 }
+        return bn
+    }
+    if kind == P9N_FACTOTUM_SIGN_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        let idx = p9_factotum_find(sname)
+        if idx < 0 { return 0 }
+        return c_copy(dst, g_p9_factotum[idx as usize].Sig[0..g_p9_factotum[idx as usize].SigLen]) as i64
+    }
+    return -1
+}
+
+func p9_append_entry(
+    mut dst: []mut u8,
+    mut pos: &mut usize,
+    idx: usize,
+    start_off: u64,
+    max_bytes: usize,
+    child_kind: u8,
+    parent_path: []u8,
+    name: []u8,
+) -> bool {
+    if (idx as u64) < start_off { return true }
+    var cpath: [256]u8
+    let cp = p9_build_child_path(parent_path, name, cpath[0..256])
+    let qid = p9_make_qid(child_kind, cpath[0..cp])
+    var dtype = p9.P9_DT_REG
+    if p9_is_dir_kind(child_kind) { dtype = p9.P9_DT_DIR }
+    let entry_len = 24usize + name.len
+    if *pos + entry_len > max_bytes || *pos + entry_len > dst.len {
+        return false
+    }
+    let next_r = p9.AppendDirent(dst, *pos, qid, (idx + 1) as u64, dtype, name)
+    if next_r.err != 0 { return false }
+    *pos = next_r.val
+    return true
+}
+
+func p9_fill_dirents(
+    t: &Tables,
+    kind: u8,
+    path: []u8,
+    start_off: u64,
+    max_bytes: usize,
+    mut dst: []mut u8,
+) -> usize {
+    var pos = 0usize
+    var idx = 0usize
+    if kind == P9N_ROOT {
+        var names: [10]str
+        var kinds: [10]u8
+        names[0] = "ctl"; kinds[0] = P9N_CTL
+        names[1] = "status"; kinds[1] = P9N_STATUS
+        names[2] = "events"; kinds[2] = P9N_EVENTS
+        names[3] = "nodes"; kinds[3] = P9N_NODES_DIR
+        names[4] = "actors"; kinds[4] = P9N_ACTORS_DIR
+        names[5] = "jobs"; kinds[5] = P9N_JOBS_DIR
+        names[6] = "artifacts"; kinds[6] = P9N_ARTIFACTS_DIR
+        names[7] = "secrets"; kinds[7] = P9N_SECRETS
+        names[8] = "registry"; kinds[8] = P9N_REGISTRY
+        names[9] = "factotum"; kinds[9] = P9N_FACTOTUM_DIR
+        for i in 0usize..10 {
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, kinds[i], path, names[i].as_bytes()) {
+                return pos
+            }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_NODES_DIR && t.Ready {
+        let n = storage.TblScan(t.Nodes, g_p9_scan[0..256])
+        for i in 0usize..n {
+            let kn = storage.TblGetCell(g_p9_scan[i] as i32, 0, g_p9_cell[0..512])
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NODE_DIR, path, g_p9_cell[0..kn]) {
+                return pos
+            }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_NODE_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NODE_STATUS, path, b"status") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NODE_CTL, path, b"ctl")
+        return pos
+    }
+    if kind == P9N_ACTORS_DIR && t.Ready {
+        let n = storage.TblScan(t.Actors, g_p9_scan[0..256])
+        for i in 0usize..n {
+            let kn = storage.TblGetCell(g_p9_scan[i] as i32, 0, g_p9_cell[0..512])
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_DIR, path, g_p9_cell[0..kn]) {
+                return pos
+            }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_ACTOR_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_STATUS, path, b"status") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ACTOR_CTL, path, b"ctl")
+        return pos
+    }
+    if kind == P9N_JOBS_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_JOBS_CLONE, path, b"clone") { return pos }
+        idx = idx + 1
+        for s in 0usize..P9_JOB_SLOTS {
+            if !g_p9_jobs[s].Used { continue }
+            var nb: [32]u8
+            let sb = fmt_u64(s as u64, nb[0..32])
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_JOB_DIR, path, sb) { return pos }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_JOB_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_JOB_CTL, path, b"ctl") { return pos }
+        idx = idx + 1
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_JOB_STATUS, path, b"status") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_JOB_STDOUT, path, b"stdout")
+        return pos
+    }
+    if kind == P9N_ARTIFACTS_DIR && t.Ready {
+        let n = storage.TblScan(t.Artifacts, g_p9_scan[0..256])
+        var seen_cnt = 0usize
+        for i in 0usize..n {
+            let rn = storage.TblGetCell(g_p9_scan[i] as i32, 1, g_p9_cell[0..512])
+            if rn == 0 { continue }
+            let rid = g_p9_cell[0..rn]
+            var dup = false
+            for j in 0usize..seen_cnt {
+                if c_eq(g_p9_run_seen[j][0..g_p9_run_seen_lens[j]], rid) { dup = true; break }
+            }
+            if dup { continue }
+            if seen_cnt < 64 {
+                g_p9_run_seen_lens[seen_cnt] = c_copy(g_p9_run_seen[seen_cnt][0..128], rid)
+                seen_cnt = seen_cnt + 1
+            }
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ARTIFACT_RUN_DIR, path, rid) {
+                return pos
+            }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_ARTIFACT_RUN_DIR && t.Ready {
+        let nseg = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
+        if nseg != 2 { return 0 }
+        let rid = g_p9_segs[1][0..g_p9_seg_lens[1]]
+        let cnt = storage.TblSelectEq(t.Artifacts, 1, rid, g_p9_scan[0..256])
+        for i in 0u32..cnt {
+            let kn = storage.TblGetCell(g_p9_scan[i as usize] as i32, 0, g_p9_cell[0..512])
+            let short_nm = p9_artifact_short_name(rid, g_p9_cell[0..kn])
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_ARTIFACT_FILE, path, short_nm) {
+                return pos
+            }
+            idx = idx + 1
+        }
+        return pos
+    }
+    if kind == P9N_FACTOTUM_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_SIGN_DIR, path, b"sign")
+        return pos
+    }
+    if kind == P9N_FACTOTUM_SIGN_DIR && t.Ready {
+        let n = storage.TblScan(t.Secrets, g_p9_scan[0..256])
+        for i in 0usize..n {
+            let kn = storage.TblGetCell(g_p9_scan[i] as i32, 0, g_p9_cell[0..512])
+            if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FACTOTUM_SIGN_FILE, path, g_p9_cell[0..kn]) {
+                return pos
+            }
+            idx = idx + 1
+        }
+        return pos
+    }
+    return 0
+}
+
+func p9_exec_ctl_write(
+    cluster_dir: str,
+    t: &mut Tables,
+    cmd_raw: []u8,
+    now_ms: i64,
+    mut mutated_out: &mut bool,
+) -> u32 uses /fs:rw, /proc:exec {
+    let cmd = p9_trim_ws(cmd_raw)
+    if c_eq(cmd, b"reconcile") {
+        var stats: ReconcileStats
+        let _ = ReconcileOnce(cluster_dir, t, now_ms, 30000i64, &mut stats)
+        *mutated_out = true
+        return 0u32
+    }
+    if c_eq(cmd, b"gc") {
+        var gc_out: [1024]u8
+        let gn = GarbageCollectRegistry(cluster_dir, t, false, gc_out[0..1024])
+        let _ = EmitClusterEvent(now_ms, b"image.gc", b"registry", gc_out[0..gn])
+        *mutated_out = true
+        return 0u32
+    }
+    return p9.P9_EINVAL
+}
+
+func p9_exec_node_ctl(
+    cluster_dir: str,
+    t: &mut Tables,
+    node_id: []u8,
+    cmd_raw: []u8,
+    now_ms: i64,
+    mut mutated_out: &mut bool,
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+    let cmd = p9_trim_ws(cmd_raw)
+    if c_eq(cmd, b"cordon") {
+        if !CordonNode(t, node_id) { return p9.P9_ENOENT }
+        *mutated_out = true
+        return 0u32
+    }
+    if c_eq(cmd, b"uncordon") {
+        if !UncordonNode(t, node_id) { return p9.P9_ENOENT }
+        *mutated_out = true
+        return 0u32
+    }
+    if c_eq(cmd, b"drain") {
+        let _ = DrainNode(cluster_dir, t, node_id, now_ms)
+        *mutated_out = true
+        return 0u32
+    }
+    return p9.P9_EINVAL
+}
+
+func p9_exec_actor_ctl(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    cmd_raw: []u8,
+    now_ms: i64,
+    mut mutated_out: &mut bool,
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+    let cmd = p9_trim_ws(cmd_raw)
+    if c_eq(cmd, b"suspend") {
+        var dig: [64]u8
+        let dn = SuspendActor(cluster_dir, t, actor_id, now_ms, dig[0..64])
+        if dn == 0 { return p9.P9_ENOENT }
+        *mutated_out = true
+        return 0u32
+    }
+    if cmd.len > 5 && c_eq(cmd[0..5], b"fork ") {
+        let child = p9_trim_ws(cmd[5..cmd.len])
+        if child.len == 0 { return p9.P9_EINVAL }
+        var ckpt: [64]u8
+        let rc = ForkActor(cluster_dir, t, actor_id, child, now_ms, ckpt[0..64])
+        if rc != 0 { return p9.P9_EIO }
+        *mutated_out = true
+        return 0u32
+    }
+    return p9.P9_EINVAL
+}
+
+func p9_exec_job_write(
+    cluster_dir: str,
+    t: &mut Tables,
+    slot: usize,
+    offset: u64,
+    data: []u8,
+    now_ms: i64,
+    mut mutated_out: &mut bool,
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if !g_p9_jobs[slot].Used { return p9.P9_ENOENT }
+    let off = offset as usize
+    if off == 0 {
+        g_p9_jobs[slot].InputLen = 0
+        g_p9_jobs[slot].Submitted = false
+    }
+    if off > g_p9_jobs[slot].Input.len || data.len > g_p9_jobs[slot].Input.len - off {
+        return p9.P9_EINVAL
+    }
+    for i in 0usize..data.len {
+        g_p9_jobs[slot].Input[off + i] = data[i]
+    }
+    if off + data.len > g_p9_jobs[slot].InputLen {
+        g_p9_jobs[slot].InputLen = off + data.len
+    }
+    let trimmed = p9_trim_ws(g_p9_jobs[slot].Input[0..g_p9_jobs[slot].InputLen])
+    if trimmed.len >= 2 && trimmed[0] == 123u8 && trimmed[trimmed.len - 1] == 125u8 {
+        g_p9_job_resp[0] = 0u8
+        let _ = SubmitJobJSON(cluster_dir, t, trimmed, now_ms, g_p9_job_resp[0..g_p9_job_resp.len])
+        let rlen = cstr_len(g_p9_job_resp[0..g_p9_job_resp.len])
+        var sp = c_copy(g_p9_jobs[slot].Status[0..16384], g_p9_job_resp[0..rlen])
+        if sp < 16384 { g_p9_jobs[slot].Status[sp] = 10u8; sp = sp + 1 }
+        g_p9_jobs[slot].StatusLen = sp
+        let raw_out = j_str(g_p9_job_resp[0..rlen], b"stdout")
+        let ulen = json_unescape_copy(raw_out, g_p9_job_tmp[0..g_p9_job_tmp.len])
+        g_p9_jobs[slot].StdoutLen = c_copy(g_p9_jobs[slot].Stdout[0..65536], g_p9_job_tmp[0..ulen])
+        g_p9_jobs[slot].Submitted = true
+        *mutated_out = true
+    }
+    return 0u32
+}
+
+func p9_handle_write(
+    cluster_dir: str,
+    t: &mut Tables,
+    kind: u8,
+    path: []u8,
+    offset: u64,
+    data: []u8,
+    now_ms: i64,
+    mut mutated_out: &mut bool,
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if !p9_is_writable_kind(kind) { return p9.P9_EROFS }
+    if kind == P9N_CTL {
+        return p9_exec_ctl_write(cluster_dir, t, data, now_ms, mutated_out)
+    }
+    let nseg = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
+    if kind == P9N_NODE_CTL && nseg == 3 {
+        return p9_exec_node_ctl(cluster_dir, t, g_p9_segs[1][0..g_p9_seg_lens[1]], data, now_ms, mutated_out)
+    }
+    if kind == P9N_ACTOR_CTL && nseg == 3 {
+        return p9_exec_actor_ctl(cluster_dir, t, g_p9_segs[1][0..g_p9_seg_lens[1]], data, now_ms, mutated_out)
+    }
+    if kind == P9N_JOB_CTL && nseg == 3 {
+        let slot = p9_parse_slot_id(g_p9_segs[1][0..g_p9_seg_lens[1]])
+        if slot < 0 { return p9.P9_ENOENT }
+        return p9_exec_job_write(cluster_dir, t, slot as usize, offset, data, now_ms, mutated_out)
+    }
+    if kind == P9N_FACTOTUM_SIGN_FILE && nseg == 3 {
+        let sname = g_p9_segs[2][0..g_p9_seg_lens[2]]
+        var sig_hex: [64]u8
+        let hn = FactotumSignHMAC(t, sname, b"default", data, sig_hex[0..64])
+        if hn != 64 { return p9.P9_ENOENT }
+        p9_factotum_store(sname, sig_hex[0..64])
+        let _ = EmitClusterEvent(now_ms, b"factotum.signed", sname, b"default")
+        return 0u32
+    }
+    return p9.P9_EROFS
+}
+
+func p9_err(mut resp: []mut u8, tag: u16, ecode: u32) -> usize {
+    return p9.EncodeRlerror(resp, tag, ecode) ?? 0usize
+}
+
+// P9DispatchFrame processes one complete 9P2000.L request frame against live
+// DeltaDB `Tables` and returns the encoded response frame length inside `resp`.
+func P9DispatchFrame(
+    cluster_dir: str,
+    t: &mut Tables,
+    tbl: &mut p9.FidTable,
+    msize: &mut u32,
+    now_ms: i64,
+    req: []u8,
+    mut resp: []mut u8,
+    mut mutated_out: &mut bool,
+) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *mutated_out = false
+    let hdr_r = p9.ParseHeader(req)
+    if hdr_r.err != 0 { return 0 }
+    let hdr = hdr_r.val
+    let tag = hdr.tag
+
+    if hdr.msg_type == p9.P9_TVERSION {
+        let vr = p9.DecodeVersion(req)
+        if vr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        var negotiated = vr.val.msize
+        if negotiated > p9.P9_DEFAULT_MSIZE { negotiated = p9.P9_DEFAULT_MSIZE }
+        if negotiated > (resp.len as u32) { negotiated = resp.len as u32 }
+        if negotiated < 256u32 { negotiated = 256u32 }
+        *msize = negotiated
+        p9.FidInit(tbl)
+        return p9.EncodeRversion(resp, tag, negotiated, p9.P9_PROTO_9P2000L.as_bytes()) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TATTACH {
+        let ar = p9.DecodeTattach(req)
+        if ar.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let root_qid = p9_make_qid(P9N_ROOT, b"/")
+        let ins = p9.FidInsert(tbl, ar.val.fid, root_qid, P9N_ROOT, 0u64, b"/")
+        if ins.err != 0 { return p9_err(resp, tag, p9.P9_EEXIST) }
+        return p9.EncodeRattach(resp, tag, root_qid) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TFLUSH {
+        let fr = p9.DecodeTflush(req)
+        if fr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        return p9.EncodeRflush(resp, tag) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TCLUNK {
+        let cr = p9.DecodeTclunk(req)
+        if cr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let _ = p9.FidRemove(tbl, cr.val)
+        return p9.EncodeRclunk(resp, tag) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TWALK {
+        let wr = p9.DecodeTwalk(req)
+        if wr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let wreq = wr.val
+        let src_slot = p9.FidFind(tbl, wreq.fid) ?? p9.P9_FID_SLOTS
+        if src_slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        if wreq.nwname == 0 {
+            if wreq.newfid != wreq.fid {
+                let cl = p9.FidClone(tbl, wreq.fid, wreq.newfid)
+                if cl.err != 0 { return p9_err(resp, tag, p9.P9_EEXIST) }
+            }
+            var empty_qids: [1]p9.P9Qid
+            return p9.EncodeRwalk(resp, tag, empty_qids[0..0]) ?? 0usize
+        }
+        var cur_path: [256]u8
+        let src_p = p9.FidPath(tbl, src_slot)
+        var cur_len = c_copy(cur_path[0..256], src_p)
+        var cur_qid = tbl.Slots[src_slot].Qid
+        var cur_kind = tbl.Slots[src_slot].Kind
+        var qids: [16]p9.P9Qid
+        var nwqid = 0usize
+        for i in 0usize..wreq.nwname {
+            if !p9_is_dir_kind(cur_kind) {
+                if i == 0 { return p9_err(resp, tag, p9.P9_ENOTDIR) }
+                break
+            }
+            let name = p9.WalkName(req, &wreq, i)
+            var next_path: [256]u8
+            let np = p9_build_child_path(cur_path[0..cur_len], name, next_path[0..256])
+            var next_qid = p9.P9Qid.{}
+            var next_kind = 0u8
+            if !p9_resolve(t, next_path[0..np], &mut next_qid, &mut next_kind) {
+                break
+            }
+            cur_len = c_copy(cur_path[0..256], next_path[0..np])
+            cur_qid = next_qid
+            cur_kind = next_kind
+            qids[nwqid] = next_qid
+            nwqid = nwqid + 1
+        }
+        if nwqid == 0 { return p9_err(resp, tag, p9.P9_ENOENT) }
+        if nwqid == wreq.nwname {
+            if wreq.newfid == wreq.fid {
+                let _ = p9.FidRemove(tbl, wreq.fid)
+            }
+            let ins = p9.FidInsert(tbl, wreq.newfid, cur_qid, cur_kind, 0u64, cur_path[0..cur_len])
+            if ins.err != 0 { return p9_err(resp, tag, p9.P9_EEXIST) }
+        }
+        return p9.EncodeRwalk(resp, tag, qids[0..nwqid]) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TLOPEN {
+        let lr = p9.DecodeTlopen(req)
+        if lr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let slot = p9.FidFind(tbl, lr.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        let kind = tbl.Slots[slot].Kind
+        let acc = lr.val.flags & 3u32
+        if p9_is_dir_kind(kind) && acc != p9.P9_DOTL_RDONLY {
+            return p9_err(resp, tag, p9.P9_EISDIR)
+        }
+        if (acc == p9.P9_DOTL_WRONLY || acc == p9.P9_DOTL_RDWR) && !p9_is_writable_kind(kind) {
+            return p9_err(resp, tag, p9.P9_EROFS)
+        }
+        tbl.Slots[slot].Open = true
+        tbl.Slots[slot].Mode = lr.val.flags
+        var iounit = *msize - 24u32
+        if iounit > 16384u32 { iounit = 16384u32 }
+        return p9.EncodeRlopen(resp, tag, tbl.Slots[slot].Qid, iounit) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TGETATTR {
+        let gr = p9.DecodeTgetattr(req)
+        if gr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let slot = p9.FidFind(tbl, gr.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        let kind = tbl.Slots[slot].Kind
+        var mode = p9.P9_S_IFREG | 0o444u32
+        var nlink = 1u64
+        var size = 0u64
+        if p9_is_dir_kind(kind) {
+            mode = p9.P9_S_IFDIR | 0o555u32
+            nlink = 2u64
+        } else {
+            if p9_is_writable_kind(kind) { mode = p9.P9_S_IFREG | 0o644u32 }
+            if kind != P9N_JOBS_CLONE {
+                let fp = p9.FidPath(tbl, slot)
+                var dummy_id = tbl.Slots[slot].NodeId
+                let bn = p9_read_file_content(cluster_dir, t, kind, fp, &mut dummy_id, g_p9_data[0..g_p9_data.len])
+                if bn > 0 { size = bn as u64 }
+            }
+        }
+        let attr = p9.Attr.{
+            valid: p9.P9_GETATTR_BASIC,
+            qid: tbl.Slots[slot].Qid,
+            mode: mode,
+            uid: 0u32,
+            gid: 0u32,
+            nlink: nlink,
+            rdev: 0u64,
+            size: size,
+            blksize: 4096u64,
+            blocks: (size + 511u64) / 512u64,
+            atime_sec: (now_ms / 1000i64) as u64,
+            mtime_sec: (now_ms / 1000i64) as u64,
+            ctime_sec: (now_ms / 1000i64) as u64,
+        }
+        return p9.EncodeRgetattr(resp, tag, &attr) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TREADDIR {
+        let rr = p9.DecodeTreaddir(req)
+        if rr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let slot = p9.FidFind(tbl, rr.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        if !p9_is_dir_kind(tbl.Slots[slot].Kind) { return p9_err(resp, tag, p9.P9_ENOTDIR) }
+        var max_bytes = rr.val.count as usize
+        if max_bytes > g_p9_dir_out.len { max_bytes = g_p9_dir_out.len }
+        if resp.len > 11 && max_bytes > resp.len - 11 { max_bytes = resp.len - 11 }
+        let fp = p9.FidPath(tbl, slot)
+        let dn = p9_fill_dirents(t, tbl.Slots[slot].Kind, fp, rr.val.offset, max_bytes, g_p9_dir_out[0..g_p9_dir_out.len])
+        return p9.EncodeRreaddir(resp, tag, g_p9_dir_out[0..dn]) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TREAD {
+        let rr = p9.DecodeTread(req)
+        if rr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let slot = p9.FidFind(tbl, rr.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        if p9_is_dir_kind(tbl.Slots[slot].Kind) { return p9_err(resp, tag, p9.P9_EISDIR) }
+        var node_id = tbl.Slots[slot].NodeId
+        var fp_b: [256]u8
+        let fp_len = c_copy(fp_b[0..256], p9.FidPath(tbl, slot))
+        let bn = p9_read_file_content(cluster_dir, t, tbl.Slots[slot].Kind, fp_b[0..fp_len], &mut node_id, g_p9_data[0..g_p9_data.len])
+        tbl.Slots[slot].NodeId = node_id
+        if bn == -2 { return p9_err(resp, tag, p9.P9_ENOENT) }
+        if bn < 0 { return p9_err(resp, tag, p9.P9_EIO) }
+        let total = bn as usize
+        let off = rr.val.offset as usize
+        if off >= total {
+            return p9.EncodeRread(resp, tag, b"") ?? 0usize
+        }
+        var take = rr.val.count as usize
+        if take > total - off { take = total - off }
+        if resp.len > 11 && take > resp.len - 11 { take = resp.len - 11 }
+        return p9.EncodeRread(resp, tag, g_p9_data[off..off + take]) ?? 0usize
+    }
+
+    if hdr.msg_type == p9.P9_TWRITE {
+        let wr = p9.DecodeTwrite(req)
+        if wr.err != 0 { return p9_err(resp, tag, p9.P9_EINVAL) }
+        let slot = p9.FidFind(tbl, wr.val.fid) ?? p9.P9_FID_SLOTS
+        if slot >= p9.P9_FID_SLOTS { return p9_err(resp, tag, p9.P9_EBADF) }
+        if p9_is_dir_kind(tbl.Slots[slot].Kind) { return p9_err(resp, tag, p9.P9_EISDIR) }
+        let data = p9.WriteData(req, &wr.val)
+        var fp_b: [256]u8
+        let fp_len = c_copy(fp_b[0..256], p9.FidPath(tbl, slot))
+        let ecode = p9_handle_write(cluster_dir, t, tbl.Slots[slot].Kind, fp_b[0..fp_len], wr.val.offset, data, now_ms, mutated_out)
+        if ecode != 0u32 { return p9_err(resp, tag, ecode) }
+        return p9.EncodeRwrite(resp, tag, data.len as u32) ?? 0usize
+    }
+
+    return p9_err(resp, tag, p9.P9_ENOSYS)
+}
+
+func P9ServerAddr() -> str {
+    return str.from_bytes(g_p9_addr[0..g_p9_addr_len])
+}
+
+func P9ServerStart(addr: str) -> bool uses /fs:rw, /net:rw {
+    p9_ensure_conns_init()
+    if addr.len == 0 { return false }
+    if str.starts_with(addr, "unix:") {
+        let sp = str.slice(addr, 5, addr.len)
+        if sp.len == 0 || sp.len >= 104 { return false }
+        fs.unlink(sp)
+    }
+    let lr = net.listen(addr)
+    if lr.err != 0 || lr.val < 0 { return false }
+    g_p9_listen_fd = lr.val
+    g_p9_addr_len = c_copy(g_p9_addr[0..160], addr.as_bytes())
+    return true
+}
+
+func P9ServerStop() uses /fs:rw, /net:rw {
+    if g_p9_conns_init {
+        for i in 0usize..P9_MAX_CONNS {
+            if g_p9_conns[i].Fd >= 0 {
+                net.close(g_p9_conns[i].Fd)
+                g_p9_conns[i].Fd = -1i32
+                g_p9_conns[i].RxLen = 0
+                p9.FidInit(&mut g_p9_conns[i].Fids)
+            }
+        }
+    }
+    if g_p9_listen_fd >= 0 {
+        net.close(g_p9_listen_fd)
+        g_p9_listen_fd = -1i32
+    }
+    if g_p9_addr_len > 5 && c_eq(g_p9_addr[0..5], b"unix:") {
+        let sp = str.from_bytes(g_p9_addr[5..g_p9_addr_len])
+        fs.unlink(sp)
+    }
+    g_p9_addr_len = 0
+}
+
+func p9_close_conn(idx: usize) uses /net:rw {
+    if g_p9_conns[idx].Fd >= 0 {
+        net.close(g_p9_conns[idx].Fd)
+        g_p9_conns[idx].Fd = -1i32
+    }
+    g_p9_conns[idx].RxLen = 0
+    g_p9_conns[idx].Msize = p9.P9_DEFAULT_MSIZE
+    p9.FidInit(&mut g_p9_conns[idx].Fids)
+}
+
+func p9_service_conn(
+    idx: usize,
+    cluster_dir: str,
+    t: &mut Tables,
+    now_ms: i64,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    let fd = g_p9_conns[idx].Fd
+    if fd < 0 { return false }
+    var did_work = false
+    for _ in 0usize..16 {
+        let rx_len = g_p9_conns[idx].RxLen
+        if rx_len < P9_RX_BUF_CAP {
+            let rr = net.try_read(fd, g_p9_conns[idx].RxBuf[rx_len..P9_RX_BUF_CAP])
+            if rr.err == 0 {
+                if rr.val == 0 {
+                    p9_close_conn(idx)
+                    return did_work
+                }
+                g_p9_conns[idx].RxLen = rx_len + rr.val
+            } else if rr.err != 11 {
+                p9_close_conn(idx)
+                return did_work
+            }
+        }
+        let avail = g_p9_conns[idx].RxLen
+        if avail < 4 { break }
+        var pos: usize = 0
+        let fsize_r = p9.GetU32(g_p9_conns[idx].RxBuf[0..avail], 0, &mut pos)
+        if fsize_r.err != 0 {
+            p9_close_conn(idx)
+            return did_work
+        }
+        let fsize = fsize_r.val as usize
+        if fsize < p9.P9_HDR_SIZE || fsize > P9_RX_BUF_CAP {
+            p9_close_conn(idx)
+            return did_work
+        }
+        if avail < fsize { break }
+        var mutated = false
+        let rn = P9DispatchFrame(
+            cluster_dir,
+            t,
+            &mut g_p9_conns[idx].Fids,
+            &mut g_p9_conns[idx].Msize,
+            now_ms,
+            g_p9_conns[idx].RxBuf[0..fsize],
+            g_p9_resp[0..P9_TX_BUF_CAP],
+            &mut mutated,
+        )
+        let rem = avail - fsize
+        for k in 0usize..rem {
+            g_p9_conns[idx].RxBuf[k] = g_p9_conns[idx].RxBuf[fsize + k]
+        }
+        g_p9_conns[idx].RxLen = rem
+        if mutated {
+            let _ = Save(cluster_dir)
+        }
+        if rn > 0 {
+            let wr = p9.WriteFrame(fd, g_p9_resp[0..rn], 5000u32)
+            if wr.err != 0 {
+                p9_close_conn(idx)
+                return true
+            }
+        }
+        did_work = true
+    }
+    return did_work
+}
+
+// P9ServerStep performs a single non-blocking accept + frame dispatch pass.
+func P9ServerStep(
+    cluster_dir: str,
+    t: &mut Tables,
+    now_ms: i64,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if g_p9_listen_fd < 0 { return false }
+    p9_ensure_conns_init()
+    var did_work = false
+    for _ in 0usize..4 {
+        let cfd = net.accept_timeout(g_p9_listen_fd, 0u32) ?? -1i32
+        if cfd < 0 { break }
+        var slot = -1i32
+        for i in 0usize..P9_MAX_CONNS {
+            if g_p9_conns[i].Fd < 0 { slot = i as i32; break }
+        }
+        if slot < 0 {
+            net.close(cfd)
+            break
+        }
+        let idx = slot as usize
+        g_p9_conns[idx].Fd = cfd
+        g_p9_conns[idx].Msize = p9.P9_DEFAULT_MSIZE
+        g_p9_conns[idx].RxLen = 0
+        p9.FidInit(&mut g_p9_conns[idx].Fids)
+        did_work = true
+    }
+    for i in 0usize..P9_MAX_CONNS {
+        if g_p9_conns[i].Fd >= 0 {
+            if p9_service_conn(i, cluster_dir, t, now_ms) {
+                did_work = true
+            }
+        }
+    }
+    return did_work
+}

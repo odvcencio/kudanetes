@@ -2,8 +2,8 @@ apiVersion: v2
 name: kudanetes
 description: Tiny, zero-GC, agent-native sandbox and job orchestrator (k8d) backed by DeltaDB, Raft, rootless OCI/gVisor, CoW fork, and MCP.
 type: application
-version: 0.13.0
-appVersion: "0.13.0"
+version: 0.14.0
+appVersion: "0.14.0"
 home: https://github.com/odvcencio/kudanetes
 sources:
   - https://github.com/odvcencio/kudanetes

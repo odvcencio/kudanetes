@@ -88,6 +88,8 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     json.BoolVal(&mut w, dst, criu_ok)
     json.Key(&mut w, dst, b"cells_runtime")
     json.BoolVal(&mut w, dst, has_cells)
+    json.Key(&mut w, dst, b"sealed_runtime")
+    json.BoolVal(&mut w, dst, true)
     json.Key(&mut w, dst, b"landlock_abi")
     json.I64Val(&mut w, dst, landlock_abi as i64)
     json.Key(&mut w, dst, b"user_namespaces")

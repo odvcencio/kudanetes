@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.13.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.14.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.13.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.14.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.13.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.14.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2148,6 +2148,180 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     mc_del_args[0] = "cron"; mc_del_args[1] = "delete"; mc_del_args[2] = "mcp-e2e-cron"
     mc_del_args[3] = "--server"; mc_del_args[4] = a_cp; mc_del_args[5] = "--token"; mc_del_args[6] = "mn-pull-tok"
     let _ = run_bin(k8d, mc_del_args[0..7], 10000u32, &mut out_n)
+
+    // 27. v0.14.0: Live 9P2000.L cluster FS, factotum HMAC-SHA256 signing,
+    //     compiler-sealed sandbox tier (isolation: "sealed"), and Eusocia "namespace" step binds.
+    let p9_dir = "/tmp/k8d_e2e_p9"
+    let p9_sock = "/tmp/k8d_e2e_p9.sock"
+    let p9_addr = "unix:/tmp/k8d_e2e_p9.sock"
+    let p9_http = "127.0.0.1:19489"
+    fs.unlink(p9_sock)
+    let _ = fs.mkdir_all(p9_dir)
+    var p9_srv_args: [10]str
+    p9_srv_args[0] = k8d; p9_srv_args[1] = "server"; p9_srv_args[2] = "--dir"; p9_srv_args[3] = p9_dir
+    p9_srv_args[4] = "--listen"; p9_srv_args[5] = p9_http
+    p9_srv_args[6] = "--p9"; p9_srv_args[7] = p9_addr
+    p9_srv_args[8] = "--token"; p9_srv_args[9] = "p9-e2e-tok"
+    if !spawn_bg("/tmp/k8d_e2e_p9.pid", p9_srv_args[0..10]) || !wait_http(p9_http, b"/healthz", 8000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: p9 server failed to start"); return 300
+    }
+    // Seed secret + artifact via HTTP
+    if http_post(p9_http, b"/api/v1/secrets", b"p9-e2e-tok", b"", b"{\"name\":\"SIGN_KEY\",\"namespace\":\"default\",\"value\":\"super-factotum-secret-99\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: seed SIGN_KEY: {}", str.from_bytes(g_e2e_body[0..out_n])); return 301
+    }
+    if http_post(p9_http, b"/api/v1/artifacts?key=r1%2Fnote.txt&run_id=r1&content_type=text/plain", b"p9-e2e-tok", b"", b"artifact-9p-ok", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: seed artifact: {}", str.from_bytes(g_e2e_body[0..out_n])); return 302
+    }
+    // Wait briefly for unix socket
+    var sock_ready = false
+    for _ in 0usize..30 {
+        if fs.exists(p9_sock) { sock_ready = true; break }
+        clock.sleep_ms(50u32)
+    }
+    if !sock_ready {
+        kill_all_bg(); eprintln("FAIL: 9P unix socket not created"); return 303
+    }
+
+    // k8d 9p ls /
+    var p9_ls: [5]str
+    p9_ls[0] = "9p"; p9_ls[1] = "ls"; p9_ls[2] = "/"; p9_ls[3] = "--p9"; p9_ls[4] = p9_addr
+    if run_bin(k8d, p9_ls[0..5], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d 9p ls /: {}", str.from_bytes(g_e2e_out[0..out_n])); return 304
+    }
+    let ls_out = g_e2e_out[0..out_n]
+    if !b_has(ls_out, b"ctl") || !b_has(ls_out, b"status") || !b_has(ls_out, b"events") ||
+       !b_has(ls_out, b"nodes") || !b_has(ls_out, b"actors") || !b_has(ls_out, b"jobs") ||
+       !b_has(ls_out, b"artifacts") || !b_has(ls_out, b"secrets") || !b_has(ls_out, b"registry") ||
+       !b_has(ls_out, b"factotum") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p ls / missing entry: {}", str.from_bytes(ls_out)); return 305
+    }
+
+    // k8d 9p cat /status, /events, /secrets (metadata only, NO raw secret leak!)
+    var p9_cat: [5]str
+    p9_cat[0] = "9p"; p9_cat[1] = "cat"; p9_cat[2] = "/status"; p9_cat[3] = "--p9"; p9_cat[4] = p9_addr
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"deltadb-v0.6.0") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p cat /status"); return 306
+    }
+    p9_cat[2] = "/events"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"events\"") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p cat /events"); return 307
+    }
+    p9_cat[2] = "/secrets"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"SIGN_KEY") || b_has(g_e2e_out[0..out_n], b"super-factotum-secret-99") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p cat /secrets leaked or missing"); return 308
+    }
+
+    // k8d 9p write /ctl reconcile (bootstraps local-0 immediately)
+    var p9_wr: [6]str
+    p9_wr[0] = "9p"; p9_wr[1] = "write"; p9_wr[2] = "/ctl"; p9_wr[3] = "reconcile"; p9_wr[4] = "--p9"; p9_wr[5] = p9_addr
+    if run_bin(k8d, p9_wr[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d 9p /ctl reconcile: {}", str.from_bytes(g_e2e_out[0..out_n])); return 309
+    }
+
+    // k8d 9p write /nodes/local-0/ctl cordon + uncordon
+    p9_wr[2] = "/nodes/local-0/ctl"; p9_wr[3] = "cordon"
+    if run_bin(k8d, p9_wr[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d 9p cordon: {}", str.from_bytes(g_e2e_out[0..out_n])); return 309
+    }
+    p9_cat[2] = "/nodes/local-0/status"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"Cordoned") {
+        kill_all_bg(); eprintln("FAIL: node not Cordoned via 9P"); return 310
+    }
+    p9_wr[3] = "uncordon"
+    if run_bin(k8d, p9_wr[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d 9p uncordon"); return 311
+    }
+
+    // k8d 9p submit via /jobs/clone -> /jobs/<id>/ctl -> /jobs/<id>/stdout
+    let p9_jpath = "/tmp/k8d_e2e_p9_job.json"
+    let _ = fs.write_file(p9_jpath, b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"p9-submit\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"hello-from-9p-job\"]}]}")
+    var p9_sub: [5]str
+    p9_sub[0] = "9p"; p9_sub[1] = "submit"; p9_sub[2] = p9_jpath; p9_sub[3] = "--p9"; p9_sub[4] = p9_addr
+    if run_bin(k8d, p9_sub[0..5], 15000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"hello-from-9p-job") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p submit: {}", str.from_bytes(g_e2e_out[0..out_n])); return 312
+    }
+
+    // k8d 9p cat /artifacts/r1/note.txt
+    p9_cat[2] = "/artifacts/r1/note.txt"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"artifact-9p-ok") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p cat /artifacts/r1/note.txt: {}", str.from_bytes(g_e2e_out[0..out_n])); return 313
+    }
+
+    // Factotum HMAC-SHA256 signing via BOTH 9P and HTTP (never leaks raw secret!)
+    var exp_sig: [64]u8
+    let exp_n = crypto.HmacSha256Hex(b"super-factotum-secret-99", b"hello-payload", exp_sig[0..64]) ?? 0usize
+    if exp_n != 64 { kill_all_bg(); return 314 }
+    p9_wr[2] = "/factotum/sign/SIGN_KEY"
+    p9_wr[3] = "hello-payload"
+    if run_bin(k8d, p9_wr[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 9P factotum write: {}", str.from_bytes(g_e2e_out[0..out_n])); return 315
+    }
+    p9_cat[2] = "/factotum/sign/SIGN_KEY"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], exp_sig[0..64]) || b_has(g_e2e_out[0..out_n], b"super-factotum-secret-99") {
+        kill_all_bg(); eprintln("FAIL: 9P factotum read mismatch: {}", str.from_bytes(g_e2e_out[0..out_n])); return 316
+    }
+    if http_post(p9_http, b"/api/v1/factotum/sign", b"", b"", b"{\"secret\":\"SIGN_KEY\",\"payload\":\"hello-payload\"}", &mut out_n) != 401 {
+        kill_all_bg(); eprintln("FAIL: unauth factotum sign should be 401"); return 317
+    }
+    if http_post(p9_http, b"/api/v1/factotum/sign", b"p9-e2e-tok", b"", b"{\"secret\":\"MISSING\",\"payload\":\"hello-payload\"}", &mut out_n) != 404 {
+        kill_all_bg(); eprintln("FAIL: missing secret factotum sign should be 404"); return 318
+    }
+    if http_post(p9_http, b"/api/v1/factotum/sign", b"p9-e2e-tok", b"", b"{\"secret\":\"SIGN_KEY\",\"payload\":\"hello-payload\"}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], exp_sig[0..64]) || b_has(g_e2e_body[0..out_n], b"super-factotum-secret-99") {
+        kill_all_bg(); eprintln("FAIL: HTTP factotum sign mismatch: {}", str.from_bytes(g_e2e_body[0..out_n])); return 319
+    }
+
+    // Eusocia "namespace" step binding materialization E2E
+    let ns_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"ns-bind-job\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo hello-from-s1 > out/msg.txt\"],\"namespace\":{\"out\":\"/out\"}},{\"id\":\"s2\",\"after\":[\"s1\"],\"argv\":[\"/bin/cat\",\"in/s1/msg.txt\"],\"namespace\":{\"binds\":[{\"from\":\"s1\",\"target\":\"/in/s1\",\"mode\":\"ro\"}]}}]}"
+    if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", ns_job, &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"hello-from-s1") {
+        kill_all_bg(); eprintln("FAIL: namespace step bind job: {}", str.from_bytes(g_e2e_body[0..out_n])); return 320
+    }
+
+    // Live isolation: "sealed" E2E using `kuda build --seal`
+    let seal_dir = "/tmp/k8d_e2e_seal"
+    let _ = fs.mkdir_all(seal_dir)
+    let ok_src = "/tmp/k8d_e2e_seal/ok.kd"
+    let ok_bin = "/tmp/k8d_e2e_seal/ok"
+    let bad_bin = "/tmp/k8d_e2e_seal/ok_tampered"
+    let net_src = "/tmp/k8d_e2e_seal/net.kd"
+    let net_bin = "/tmp/k8d_e2e_seal/net"
+    let _ = fs.write_file(ok_src, b"pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"sealed-ok\")\n    return 0\n}\n")
+    let _ = fs.write_file(net_src, b"pkg main\nfunc main() -> i32 uses /net:rw, /io/stdout:wo {\n    println(\"net-ok\")\n    return 0\n}\n")
+    var kba1: [6]str
+    kba1[0] = "kuda"; kba1[1] = "build"; kba1[2] = "--seal"; kba1[3] = "-o"; kba1[4] = ok_bin; kba1[5] = ok_src
+    var kba2: [6]str
+    kba2[0] = "kuda"; kba2[1] = "build"; kba2[2] = "--seal"; kba2[3] = "-o"; kba2[4] = net_bin; kba2[5] = net_src
+    if run_bin("/usr/bin/env", kba1[0..6], 30000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: kuda build --seal ok.kd: {}", str.from_bytes(g_e2e_out[0..out_n])); return 320
+    }
+    if run_bin("/usr/bin/env", kba2[0..6], 30000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: kuda build --seal net.kd: {}", str.from_bytes(g_e2e_out[0..out_n])); return 320
+    }
+    let s_ok_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"seal-ok\",\"isolation\":\"sealed\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/tmp/k8d_e2e_seal/ok\"]}]}"
+    if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", s_ok_job, &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"sealed-ok") || !b_has(g_e2e_body[0..out_n], b"\"status\":\"ok\"") {
+        kill_all_bg(); eprintln("FAIL: sealed valid binary: {}", str.from_bytes(g_e2e_body[0..out_n])); return 321
+    }
+    // Flip 1 byte in a copy of ok_bin (inside load region, byte 200) -> must fail with exit 71
+    let ok_fd = fs.open_ro(ok_bin) ?? -1i32
+    if ok_fd >= 0 {
+        let fsz = fs.fsize(ok_fd) ?? 0u64
+        if fsz > 256u64 && fsz <= 262144u64 {
+            let got = fs.pread(ok_fd, 0u64, g_e2e_req[0..fsz as usize]) ?? 0usize
+            if got == (fsz as usize) {
+                g_e2e_req[200] = g_e2e_req[200] ^ 0x5au8
+                fs.unlink(bad_bin)
+                let _ = fs.create_executable(bad_bin, g_e2e_req[0..got])
+            }
+        }
+        fs.close(ok_fd)
+    }
+    let s_bad_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"seal-bad\",\"isolation\":\"sealed\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/tmp/k8d_e2e_seal/ok_tampered\"]}]}"
+    if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", s_bad_job, &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"sealed binary verification failed") {
+        kill_all_bg(); eprintln("FAIL: tampered sealed binary not rejected: {}", str.from_bytes(g_e2e_body[0..out_n])); return 322
+    }
+    let s_net_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"seal-net\",\"isolation\":\"sealed\",\"allowlist\":\"example.com\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/tmp/k8d_e2e_seal/net\"]}]}"
+    if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", s_net_job, &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"requires /net") {
+        kill_all_bg(); eprintln("FAIL: /net sealed binary not rejected on airgapped gateway: {}", str.from_bytes(g_e2e_body[0..out_n])); return 323
+    }
 
     kill_all_bg()
     println("ALL KUDANETES E2E TESTS PASSED")
