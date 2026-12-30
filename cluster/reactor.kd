@@ -431,7 +431,7 @@ func ReactorParkLogStream(
     return true
 }
 
-func reactor_cancel_stream(slot: usize) uses /fs:rw, /proc:exec {
+func reactor_cancel_stream(slot: usize) uses /fs:rw, /proc:exec, /clock:ro {
     if g_parked_stream[slot].OutFd >= 0 {
         fs.close(g_parked_stream[slot].OutFd)
         g_parked_stream[slot].OutFd = -1i32

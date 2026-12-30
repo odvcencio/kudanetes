@@ -303,7 +303,7 @@ func dp_read_exact(fd: i32, mut dst: []mut u8) -> bool uses /fs:ro {
     return true
 }
 
-func dp_zygote_alive() -> bool uses /proc:exec {
+func dp_zygote_alive() -> bool uses /proc:exec, /fs:ro {
     if g_zygote_pid <= 0 || g_zygote_in_fd < 0 || g_zygote_out_fd < 0 {
         return false
     }
@@ -423,7 +423,7 @@ func CellsZygoteShutdown() uses /fs:rw, /proc:exec, /clock:ro {
     }
 }
 
-func dp_zygote_drain(wait_ms: u32) -> bool uses /fs:rw, /proc:exec, /net:rw {
+func dp_zygote_drain(wait_ms: u32) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     if g_zygote_out_fd < 0 { return false }
     var cur_ms = wait_ms
     while true {
@@ -494,7 +494,7 @@ func dp_find_zjob(req_id: u64) -> i32 {
 }
 
 // CellsZygoteWarmup ensures a persistent zero-alloc cells-zygote process is running.
-func CellsZygoteWarmup() -> bool uses /fs:rw, /env:ro, /proc:exec {
+func CellsZygoteWarmup() -> bool uses /fs:rw, /env:ro, /proc:exec, /clock:ro {
     if dp_zygote_alive() { return true }
     let zbin = FindCellsZygoteBin(g_dp_zbin[0..512])
     if zbin.len == 0 { return false }
@@ -726,7 +726,7 @@ func CellsZygotePollAsync(
     mut dur_ns_out: &mut u64,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> bool uses /fs:rw, /proc:exec, /net:rw {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     *done_out = false
     *rc_out = 0i32
     *dur_ns_out = 0u64

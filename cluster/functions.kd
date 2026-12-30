@@ -1347,7 +1347,7 @@ func FnStartAsync(
     return 0
 }
 
-func FnCancelAsync(meta: &mut ParkedFnMeta) uses /fs:rw, /proc:exec, /net:rw {
+func FnCancelAsync(meta: &mut ParkedFnMeta) uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
     if meta.UsesZygote && meta.ZygoteReqID > 0u64 {
         let _ = CellsZygoteCancelAsync(meta.ZygoteReqID)
         meta.ZygoteReqID = 0u64
