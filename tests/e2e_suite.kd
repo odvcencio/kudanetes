@@ -4108,6 +4108,231 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         }
     }
 
+    // 35x. Concurrent sync cells jobs + concurrent sync /fn/* parked on Reactor (no ?async=1).
+    let rx_dir = "/tmp/k8d_e2e_reactor_slice"
+    let rx_ep = "127.0.0.1:19585"
+    let _ = stdfs.RemoveAll(rx_dir)
+    let _ = fs.mkdir_all(rx_dir)
+    var rx_up: [8]str = ["up", "--detach", "--dir", rx_dir, "--listen", rx_ep, "--no-mtls", "--no-auth"]
+    if run_bin(k8d, rx_up[0..8], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 35x up failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 579
+    }
+    var rx_dn: [3]str = ["down", "--dir", rx_dir]
+    var rx_zbin_b: [512]u8
+    let rx_has_z = cluster.FindCellsZygoteBin(rx_zbin_b[0..512]).len > 0
+    if rx_has_z {
+        // Launch 4 concurrent sync cells jobs (sleep 0.4) over raw TCP sockets without ?async=1.
+        let jbody = b"{\"name\":\"rx-cells\",\"isolation\":\"cells\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"sleep 0.4 && echo RX_CELL_OK\"]}]}"
+        var jf_fds: [4]i32 = [-1i32, -1i32, -1i32, -1i32]
+        var req_hdr_b: [512]u8
+        var nb_rx: [32]u8
+        var rh = b_copy(req_hdr_b[0..512], b"POST /api/v1/jobs/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ")
+        rh = rh + b_copy(req_hdr_b[rh..512], cluster.fmt_u64(jbody.len as u64, nb_rx[0..32]))
+        rh = rh + b_copy(req_hdr_b[rh..512], b"\r\n\r\n")
+        let tj0 = clock.mono_ns()
+        for k in 0usize..4 {
+            jf_fds[k] = net.dial_timeout(rx_ep, 2000u32) ?? -1i32
+            if jf_fds[k] < 0 {
+                let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+                kill_all_bg(); eprintln("FAIL: 35x connect job {}", k); return 580
+            }
+            let _ = net.write_timeout(jf_fds[k], req_hdr_b[0..rh], 3000u32)
+            let _ = net.write_timeout(jf_fds[k], jbody, 3000u32)
+        }
+        clock.sleep_ms(50u64)
+        let hz_t0 = clock.mono_ns()
+        let hz_st = http_get_st(rx_ep, b"/healthz", &mut out_n)
+        let hz_ms = (clock.mono_ns() - hz_t0) / 1000000u64
+        if hz_st != 200 || hz_ms >= 200u64 {
+            for k in 0usize..4 { if jf_fds[k] >= 0 { net.close(jf_fds[k]) } }
+            let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 35x /healthz blocked during sync cells jobs: st={} ms={}", hz_st, hz_ms); return 581
+        }
+        var rx_resp: [8192]u8
+        for k in 0usize..4 {
+            var got: usize = 0
+            while got < rx_resp.len {
+                let rr = net.read_timeout(jf_fds[k], rx_resp[got..rx_resp.len], 8000u32)
+                if rr.err != 0 || rr.val == 0 { break }
+                got = got + rr.val
+            }
+            net.close(jf_fds[k])
+            if !b_has(rx_resp[0..got], b"RX_CELL_OK") {
+                let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+                kill_all_bg(); eprintln("FAIL: 35x job {} missing RX_CELL_OK: {}", k, str.from_bytes(rx_resp[0..got])); return 582
+            }
+        }
+        let jobs_ms = (clock.mono_ns() - tj0) / 1000000u64
+        if jobs_ms >= 1300u64 {
+            let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 35x 4 sync cells jobs ran serially: {}ms", jobs_ms); return 583
+        }
+
+        // Deploy a cells Cloud Function (sleep 0.4) and invoke 4 concurrent sync /fn/ calls.
+        let fdep_st = http_post(rx_ep, b"/api/v1/functions", b"", b"", b"{\"name\":\"rx-fn\",\"isolation\":\"cells\",\"argv\":[\"/bin/sh\",\"-c\",\"sleep 0.4 && echo RX_FN_OK\"]}", &mut out_n)
+        if fdep_st != 201 {
+            let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 35x fn deploy got {}", fdep_st); return 584
+        }
+        let fn_req = b"POST /fn/rx-fn HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        var ff_fds: [4]i32 = [-1i32, -1i32, -1i32, -1i32]
+        let tf0 = clock.mono_ns()
+        for k in 0usize..4 {
+            ff_fds[k] = net.dial_timeout(rx_ep, 2000u32) ?? -1i32
+            if ff_fds[k] < 0 {
+                let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+                kill_all_bg(); eprintln("FAIL: 35x connect fn {}", k); return 585
+            }
+            let _ = net.write_timeout(ff_fds[k], fn_req, 3000u32)
+        }
+        clock.sleep_ms(50u64)
+        let fhz_t0 = clock.mono_ns()
+        let fhz_st = http_get_st(rx_ep, b"/healthz", &mut out_n)
+        let fhz_ms = (clock.mono_ns() - fhz_t0) / 1000000u64
+        if fhz_st != 200 || fhz_ms >= 200u64 {
+            for k in 0usize..4 { if ff_fds[k] >= 0 { net.close(ff_fds[k]) } }
+            let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 35x /healthz blocked during sync /fn calls: st={} ms={}", fhz_st, fhz_ms); return 586
+        }
+        for k in 0usize..4 {
+            var got: usize = 0
+            while got < rx_resp.len {
+                let rr = net.read_timeout(ff_fds[k], rx_resp[got..rx_resp.len], 8000u32)
+                if rr.err != 0 || rr.val == 0 { break }
+                got = got + rr.val
+            }
+            net.close(ff_fds[k])
+            if !b_has(rx_resp[0..got], b"RX_FN_OK") {
+                let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+                kill_all_bg(); eprintln("FAIL: 35x fn {} missing RX_FN_OK: {}", k, str.from_bytes(rx_resp[0..got])); return 587
+            }
+        }
+        let fn_ms = (clock.mono_ns() - tf0) / 1000000u64
+        if fn_ms >= 1300u64 {
+            let _ = run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 35x 4 sync /fn calls ran serially: {}ms", fn_ms); return 588
+        }
+    }
+
+    // 35z. Graceful shutdown via k8d down (server.log confirms clean exit + no leftover mounts).
+    if run_bin(k8d, rx_dn[0..3], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"gracefully") {
+        kill_all_bg(); eprintln("FAIL: 35z expected graceful shutdown, got: {}", str.from_bytes(g_e2e_out[0..out_n])); return 589
+    }
+    let rx_log_fd = fs.open_ro("/tmp/k8d_e2e_reactor_slice/.k8d/server.log") ?? -1i32
+    if rx_log_fd >= 0 {
+        var log_b: [8192]u8
+        let log_n = fs.pread(rx_log_fd, 0u64, log_b[0..8192]) ?? 0usize
+        fs.close(rx_log_fd)
+        if !b_has(log_b[0..log_n], b"graceful shutdown complete") {
+            kill_all_bg(); eprintln("FAIL: 35z server.log missing graceful shutdown complete: {}", str.from_bytes(log_b[0..log_n])); return 590
+        }
+    }
+
+    // 35z-rbac. Worker token MUST be rejected with 403 on POST /api/v1/shutdown.
+    let rb_dir = "/tmp/k8d_e2e_shutdown_rbac"
+    let rb_ep = "127.0.0.1:19586"
+    let rb_tok = "master-shut-tok-e2e"
+    let _ = stdfs.RemoveAll(rb_dir)
+    let _ = fs.mkdir_all(rb_dir)
+    var rb_up: [9]str = ["up", "--detach", "--dir", rb_dir, "--listen", rb_ep, "--no-mtls", "--token", rb_tok]
+    if run_bin(k8d, rb_up[0..9], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 35z-rbac up failed"); return 591
+    }
+    var mint_cmd: [7]str = ["token-mint", "--token", rb_tok, "--role", "worker", "--subject", "w1"]
+    var rb_dn: [5]str = ["down", "--dir", rb_dir, "--token", rb_tok]
+    if run_bin(k8d, mint_cmd[0..7], 10000u32, &mut out_n) != 0 {
+        let _ = run_bin(k8d, rb_dn[0..5], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 35z-rbac token-mint failed"); return 592
+    }
+    var wtok_b: [256]u8
+    var wtok_n: usize = 0
+    for i in 0usize..out_n {
+        let ch = g_e2e_out[i]
+        if ch == 10u8 || ch == 13u8 { break }
+        if wtok_n < 256 { wtok_b[wtok_n] = ch; wtok_n = wtok_n + 1 }
+    }
+    let wshut_st = http_post(rb_ep, b"/api/v1/shutdown", wtok_b[0..wtok_n], b"", b"{}", &mut out_n)
+    if wshut_st != 403 {
+        let _ = run_bin(k8d, rb_dn[0..5], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 35z-rbac worker shutdown expected 403, got {}", wshut_st); return 593
+    }
+    if run_bin(k8d, rb_dn[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"gracefully") {
+        kill_all_bg(); eprintln("FAIL: 35z-rbac admin graceful down failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 594
+    }
+
+    // 35y. GPU-aware federated spillover: Cluster A (0 GPUs) spills gpu:1 job to Cluster B (K8D_SIMULATED_GPUS=2).
+    let ga_dir = "/tmp/k8d_e2e_gpu_fed_a"
+    let gb_dir = "/tmp/k8d_e2e_gpu_fed_b"
+    let ga_addr = "127.0.0.1:19587"
+    let gb_addr = "127.0.0.1:19588"
+    let ga_ep = "https://127.0.0.1:19587"
+    let gb_ep = "https://127.0.0.1:19588"
+    let _ = stdfs.RemoveAll(ga_dir)
+    let _ = stdfs.RemoveAll(gb_dir)
+    let _ = fs.mkdir_all(ga_dir)
+    let _ = fs.mkdir_all(gb_dir)
+    var ga_args: [15]str = ["up", "--dir", ga_dir, "--listen", ga_addr, "--mtls-only", "--no-auth", "--cluster-id", "galpha", "--region", "us-west", "--tier", "cpu", "--isolation", "local"]
+    var gb_args: [15]str = ["up", "--dir", gb_dir, "--listen", gb_addr, "--mtls-only", "--no-auth", "--cluster-id", "gbeta", "--region", "us-west", "--tier", "gpu", "--isolation", "local"]
+    var ga_env: [1]str = ["PATH=/usr/local/bin:/usr/bin:/bin"]
+    var gb_env: [2]str = ["PATH=/usr/local/bin:/usr/bin:/bin", "K8D_SIMULATED_GPUS=2"]
+    let ga_p = proc.start(k8d, ga_args[0..15], ga_env[0..1], ".", "/dev/null", "/tmp/k8d_e2e_gpu_a.log", "/tmp/k8d_e2e_gpu_a.log")
+    let gb_p = proc.start(k8d, gb_args[0..15], gb_env[0..2], ".", "/dev/null", "/tmp/k8d_e2e_gpu_b.log", "/tmp/k8d_e2e_gpu_b.log")
+    if ga_p.err != 0 || gb_p.err != 0 {
+        kill_all_bg(); eprintln("FAIL: 35y start gpu fed clusters"); return 595
+    }
+    var g_up = false
+    for _ in 0usize..60 {
+        if fs.exists("/tmp/k8d_e2e_gpu_fed_a/.k8d/pki/ca.pem") && fs.exists("/tmp/k8d_e2e_gpu_fed_b/.k8d/pki/ca.pem") {
+            g_up = true
+            break
+        }
+        clock.sleep_ms(100u64)
+    }
+    if !g_up {
+        let _ = proc.kill(ga_p.val, 9i32)
+        let _ = proc.kill(gb_p.val, 9i32)
+        kill_all_bg(); eprintln("FAIL: 35y PKI init timeout"); return 596
+    }
+    clock.sleep_ms(250u64)
+    var gfp: [16]str = ["fed", "peer", "--dir", ga_dir, "--id", "gbeta", "--endpoint", gb_ep, "--ca-file", "/tmp/k8d_e2e_gpu_fed_b/.k8d/pki/ca.pem", "--region", "us-west", "--tier", "gpu", "--cost-micros", "100"]
+    var gfp_r: [14]str = ["fed", "peer", "--dir", gb_dir, "--id", "galpha", "--endpoint", ga_ep, "--ca-file", "/tmp/k8d_e2e_gpu_fed_a/.k8d/pki/ca.pem", "--region", "us-west", "--tier", "cpu"]
+    if run_bin(k8d, gfp[0..16], 10000u32, &mut out_n) != 0 || run_bin(k8d, gfp_r[0..14], 10000u32, &mut out_n) != 0 {
+        let _ = proc.kill(ga_p.val, 9i32)
+        let _ = proc.kill(gb_p.val, 9i32)
+        kill_all_bg(); eprintln("FAIL: 35y fed peer failed"); return 597
+    }
+    var gprobe: [4]str = ["fed", "probe", "--dir", ga_dir]
+    if run_bin(k8d, gprobe[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"healthy\":1") {
+        let _ = proc.kill(ga_p.val, 9i32)
+        let _ = proc.kill(gb_p.val, 9i32)
+        kill_all_bg(); eprintln("FAIL: 35y fed probe failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 598
+    }
+    var gpeers: [4]str = ["fed", "peers", "--dir", ga_dir]
+    if run_bin(k8d, gpeers[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"total_gpus\":2") || !b_has(g_e2e_out[0..out_n], b"\"free_gpus\":2") {
+        let _ = proc.kill(ga_p.val, 9i32)
+        let _ = proc.kill(gb_p.val, 9i32)
+        kill_all_bg(); eprintln("FAIL: 35y fed peers missing total_gpus/free_gpus=2: {}", str.from_bytes(g_e2e_out[0..out_n])); return 599
+    }
+    let gpu_job_path = "/tmp/k8d_e2e_gpu_fed_a/gpu_spill.json"
+    let _ = fs.write_file(gpu_job_path, b"{\"name\":\"gpu-spill-e2e\",\"gpu\":1,\"federation\":{\"spillover\":true,\"regions\":[\"us-west\"]},\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"GPU_SPILLED_OK\"]}]}")
+    var gdisp: [5]str = ["fed", "dispatch", gpu_job_path, "--dir", ga_dir]
+    if run_bin(k8d, gdisp[0..5], 20000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"executed_on\":\"gbeta\"") || !b_has(g_e2e_out[0..out_n], b"GPU_SPILLED_OK") {
+        let _ = proc.kill(ga_p.val, 9i32)
+        let _ = proc.kill(gb_p.val, 9i32)
+        kill_all_bg(); eprintln("FAIL: 35y GPU spillover failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 600
+    }
+    let _ = proc.kill(ga_p.val, 15i32)
+    let _ = proc.kill(gb_p.val, 15i32)
+    var g_ec: i32 = 0
+    for _ in 0usize..40 {
+        let w1 = proc.wait_nb(ga_p.val, &mut g_ec)
+        let w2 = proc.wait_nb(gb_p.val, &mut g_ec)
+        if (w1.err != 0 || w1.val) && (w2.err != 0 || w2.val) { break }
+        clock.sleep_ms(25u64)
+    }
+    let _ = proc.kill(ga_p.val, 9i32)
+    let _ = proc.kill(gb_p.val, 9i32)
+
     kill_all_bg()
     unmount_e2e_overlays("/tmp/k8d_e2e_")
     clean_e2e_prefix_in_tmp()

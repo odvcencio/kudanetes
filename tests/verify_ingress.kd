@@ -230,6 +230,21 @@ verify "gpu_lease_exclusivity_gate"(total: u16, leased: u16, want: u16) {
     }
 }
 
+// (m) Federated GPU placement gate matches production FedGpuPlacementGate exactly.
+verify "fed_gpu_placement_gate"(healthy: bool, data_strict: bool, peer_free_gpus: u16, need_gpus: u16) {
+    rfork(1) {
+        let fg: u64 = peer_free_gpus as u64
+        let ng: u64 = need_gpus as u64
+        let need_pos: bool = ng > 0
+        let gpu_ok: bool = !need_pos || fg >= ng
+        let admitted: bool = healthy && !data_strict && gpu_ok
+        verify.invariant(!admitted || healthy, "unhealthy peer never admitted for GPU dispatch")
+        verify.invariant(!admitted || !data_strict, "strict data locality blocks remote GPU dispatch")
+        verify.invariant(!admitted || !need_pos || fg >= ng, "admitted GPU peer has free_gpus >= need_gpus")
+        verify.invariant(!(need_pos && fg < ng) || !admitted, "insufficient peer GPUs reject dispatch fail-closed")
+    }
+}
+
 func main() -> i32 {
     return 0
 }

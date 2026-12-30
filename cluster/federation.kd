@@ -26,6 +26,8 @@ struct FedPeer {
     CostMicrosPerSec: i64,
     FreeSlots: i64,
     TotalSlots: i64,
+    FreeGpus: i64,
+    TotalGpus: i64,
     MaxIsolationRank: i32,
     CaCn: [256]u8,
     CaCnLen: usize,
@@ -88,6 +90,17 @@ func FedPlacementGate(
     return true
 }
 
+// FedGpuPlacementGate is mirrored verbatim in tests/verify_ingress.kd block 13.
+func FedGpuPlacementGate(peer_healthy: bool, data_strict: bool, peer_free_gpus: i64, need_gpus: i64) -> bool {
+    if !peer_healthy || data_strict {
+        return false
+    }
+    if need_gpus > 0i64 && peer_free_gpus < need_gpus {
+        return false
+    }
+    return true
+}
+
 // FedEscrowGate is mirrored verbatim in tests/verify_ingress.kd block 7.
 func FedEscrowGate(budget_micros: i64, escrow_micros: i64, actual_cost_micros: i64) -> bool {
     if escrow_micros < 0i64 || actual_cost_micros < 0i64 || actual_cost_micros > escrow_micros {
@@ -109,6 +122,8 @@ func FedResetPeers() {
         g_fed_peers[i].CostMicrosPerSec = 0i64
         g_fed_peers[i].FreeSlots = 0i64
         g_fed_peers[i].TotalSlots = 0i64
+        g_fed_peers[i].FreeGpus = 0i64
+        g_fed_peers[i].TotalGpus = 0i64
         g_fed_peers[i].MaxIsolationRank = 0i32
         g_fed_peers[i].CaCnLen = 0
         g_fed_peers[i].CaPemLen = 0
@@ -230,6 +245,10 @@ func FedPeersJSON(mut dst: []mut u8) -> usize {
         json.I64Val(&mut w, dst, g_fed_peers[i].FreeSlots)
         json.Key(&mut w, dst, b"total_slots")
         json.I64Val(&mut w, dst, g_fed_peers[i].TotalSlots)
+        json.Key(&mut w, dst, b"free_gpus")
+        json.I64Val(&mut w, dst, g_fed_peers[i].FreeGpus)
+        json.Key(&mut w, dst, b"total_gpus")
+        json.I64Val(&mut w, dst, g_fed_peers[i].TotalGpus)
         json.Key(&mut w, dst, b"max_isolation_rank")
         json.I64Val(&mut w, dst, g_fed_peers[i].MaxIsolationRank as i64)
         json.Key(&mut w, dst, b"ca_cn")
@@ -280,6 +299,12 @@ func FedSetPeerHealth(idx: usize, healthy: bool, free_slots: i64, total_slots: i
     g_fed_peers[idx].FreeSlots = free_slots
     g_fed_peers[idx].TotalSlots = total_slots
     g_fed_peers[idx].MaxIsolationRank = max_iso_rank
+}
+
+func FedSetPeerGpus(idx: usize, free_gpus: i64, total_gpus: i64) {
+    if idx >= FED_MAX_PEERS || !g_fed_peers[idx].Used { return }
+    g_fed_peers[idx].FreeGpus = free_gpus
+    g_fed_peers[idx].TotalGpus = total_gpus
 }
 
 // FedAddPeer validates and registers a federated peer cluster using its public CA PEM.
@@ -360,6 +385,8 @@ func FedAddPeer(
         g_fed_peers[idx].Healthy = false
         g_fed_peers[idx].FreeSlots = 0i64
         g_fed_peers[idx].TotalSlots = 0i64
+        g_fed_peers[idx].FreeGpus = 0i64
+        g_fed_peers[idx].TotalGpus = 0i64
         g_fed_peers[idx].MaxIsolationRank = 0i32
         g_fed_peers[idx].LastProbeMs = 0i64
         g_fed_peers[idx].DispatchesOk = 0u64
@@ -439,6 +466,8 @@ func LoadFedPeers(cluster_dir: str) -> usize uses /fs:ro {
         g_fed_peers[idx].CostMicrosPerSec = j_i64(obj, b"cost_micros_per_sec", 0i64)
         g_fed_peers[idx].FreeSlots = j_i64(obj, b"free_slots", 0i64)
         g_fed_peers[idx].TotalSlots = j_i64(obj, b"total_slots", 0i64)
+        g_fed_peers[idx].FreeGpus = j_i64(obj, b"free_gpus", 0i64)
+        g_fed_peers[idx].TotalGpus = j_i64(obj, b"total_gpus", 0i64)
         g_fed_peers[idx].MaxIsolationRank = j_i64(obj, b"max_isolation_rank", 0i64) as i32
         g_fed_peers[idx].CaCnLen = c_copy(g_fed_peers[idx].CaCn[0..256], cn_b[0..cn_n])
         g_fed_peers[idx].CaPemLen = c_copy(g_fed_peers[idx].CaPem[0..4096], g_fed_pem_tmp[0..pem_n])
@@ -521,6 +550,10 @@ func FedCapacityJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.I64Val(&mut w, dst, tot)
     json.Key(&mut w, dst, b"free_slots")
     json.I64Val(&mut w, dst, free)
+    json.Key(&mut w, dst, b"total_gpus")
+    json.I64Val(&mut w, dst, GpuTotalCount() as i64)
+    json.Key(&mut w, dst, b"free_gpus")
+    json.I64Val(&mut w, dst, GpuFreeCount() as i64)
     json.Key(&mut w, dst, b"max_isolation_rank")
     json.I64Val(&mut w, dst, max_iso as i64)
     json.ObjEnd(&mut w, dst)
@@ -555,6 +588,8 @@ func FedProbePeer(idx: usize, now_ms: i64) -> bool uses /net:rw, /clock:ro, /ran
     g_fed_peers[idx].Healthy = true
     g_fed_peers[idx].TotalSlots = j_i64(body, b"total_slots", g_fed_peers[idx].TotalSlots)
     g_fed_peers[idx].FreeSlots = j_i64(body, b"free_slots", g_fed_peers[idx].FreeSlots)
+    g_fed_peers[idx].TotalGpus = j_i64(body, b"total_gpus", g_fed_peers[idx].TotalGpus)
+    g_fed_peers[idx].FreeGpus = j_i64(body, b"free_gpus", g_fed_peers[idx].FreeGpus)
     g_fed_peers[idx].MaxIsolationRank = j_i64(body, b"max_isolation_rank", g_fed_peers[idx].MaxIsolationRank as i64) as i32
     let reg = j_str(body, b"region")
     if reg.len > 0 { g_fed_peers[idx].RegionLen = json_unescape_copy(reg, g_fed_peers[idx].Region[0..64]) }
@@ -596,6 +631,7 @@ func FedLocalMatchesJob(t: &Tables, job: &JobSpec) -> bool {
     if !fed_region_matches(job, ClusterIdentityRegion()) { return false }
     if !fed_tier_matches(job, ClusterIdentityTier()) { return false }
     if job.FedSpillover && !FedLocalHasCapacity(t) { return false }
+    if job.FedSpillover && job.GpuCount > 0 && GpuFreeCount() < job.GpuCount { return false }
     return true
 }
 
@@ -616,7 +652,9 @@ func FedSelectPeer(job: &JobSpec) -> i32 {
     }
     var best = -1i32
     var best_cost = 0i64
+    var best_free_gpus = -1i64
     var best_free = -1i64
+    let need_gpus = job.GpuCount as i64
     for i in 0usize..FED_MAX_PEERS {
         if !g_fed_peers[i].Used { continue }
         if !fed_region_matches(job, g_fed_peers[i].Region[0..g_fed_peers[i].RegionLen]) { continue }
@@ -632,11 +670,21 @@ func FedSelectPeer(job: &JobSpec) -> i32 {
         ) {
             continue
         }
+        if !FedGpuPlacementGate(g_fed_peers[i].Healthy, job.FedDataStrict, g_fed_peers[i].FreeGpus, need_gpus) {
+            continue
+        }
+        let better_tie = if need_gpus > 0i64 {
+            g_fed_peers[i].FreeGpus > best_free_gpus ||
+                (g_fed_peers[i].FreeGpus == best_free_gpus && g_fed_peers[i].FreeSlots > best_free)
+        } else {
+            g_fed_peers[i].FreeSlots > best_free
+        }
         if best < 0 ||
             g_fed_peers[i].CostMicrosPerSec < best_cost ||
-            (g_fed_peers[i].CostMicrosPerSec == best_cost && g_fed_peers[i].FreeSlots > best_free) {
+            (g_fed_peers[i].CostMicrosPerSec == best_cost && better_tie) {
             best = i as i32
             best_cost = g_fed_peers[i].CostMicrosPerSec
+            best_free_gpus = g_fed_peers[i].FreeGpus
             best_free = g_fed_peers[i].FreeSlots
         }
     }
@@ -649,9 +697,11 @@ func fed_has_over_budget_peer(job: &JobSpec) -> bool {
     if job.FedIsolationMinLen > 0 {
         min_iso = IsolationRank(job.FedIsolationMin[0..job.FedIsolationMinLen])
     }
+    let need_gpus = job.GpuCount as i64
     for i in 0usize..FED_MAX_PEERS {
         if !g_fed_peers[i].Used || !g_fed_peers[i].Healthy { continue }
         if g_fed_peers[i].FreeSlots <= 0i64 || g_fed_peers[i].MaxIsolationRank < min_iso { continue }
+        if need_gpus > 0i64 && g_fed_peers[i].FreeGpus < need_gpus { continue }
         if !fed_region_matches(job, g_fed_peers[i].Region[0..g_fed_peers[i].RegionLen]) { continue }
         if !fed_tier_matches(job, g_fed_peers[i].Tier[0..g_fed_peers[i].TierLen]) { continue }
         if g_fed_peers[i].CostMicrosPerSec > job.FedMaxCostMicros {

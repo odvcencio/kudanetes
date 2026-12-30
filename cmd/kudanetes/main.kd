@@ -674,7 +674,7 @@ func run_up_detached(
     return 0
 }
 
-func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func run_down_cmd(dir: str, token: str, no_mtls: bool) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /env:ro, /io/stdout:wo, /io/stderr:wo {
     var cdbuf: [512]u8
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
     var pid_path_b: [512]u8
@@ -692,21 +692,49 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
         println("k8d down: no running server found in {}", dir)
         return 0
     }
+    var graceful = false
     if pid_alive(pid) {
-        let _ = proc.kill(pid, 15i32)
-        var stopped = false
-        for _ in 0usize..40 {
-            if !pid_alive(pid) {
-                stopped = true
-                break
+        var ep_b: [128]u8
+        let elen = try_discover_local_endpoint(dir, ep_b[0..128])
+        if elen > 0 {
+            var tok_b: [256]u8
+            var eff_tok = token.as_bytes()
+            if eff_tok.len == 0 {
+                let tlen = try_load_local_token(dir, tok_b[0..256])
+                if tlen > 0 { eff_tok = tok_b[0..tlen] }
             }
-            clock.sleep_ms(50u32)
+            if !no_mtls {
+                let _ = cluster.SetClientMtlsDir(dir)
+            }
+            var st = 0i32
+            let ep = str.from_bytes(ep_b[0..elen])
+            let _ = cluster.HttpCallWithHeadersTimeout(ep, b"POST", b"/api/v1/shutdown", eff_tok, b"application/json", b"", b"{}", g_out[0..4096], &mut st, 3000u32)
+            if st == 200 {
+                for _ in 0usize..40 {
+                    if !pid_alive(pid) {
+                        graceful = true
+                        break
+                    }
+                    clock.sleep_ms(50u32)
+                }
+            }
         }
-        if !stopped {
-            let _ = proc.kill(pid, 9i32)
-            for _ in 0usize..10 {
-                if !pid_alive(pid) { break }
+        if !graceful && pid_alive(pid) {
+            let _ = proc.kill(pid, 15i32)
+            var stopped = false
+            for _ in 0usize..40 {
+                if !pid_alive(pid) {
+                    stopped = true
+                    break
+                }
                 clock.sleep_ms(50u32)
+            }
+            if !stopped {
+                let _ = proc.kill(pid, 9i32)
+                for _ in 0usize..10 {
+                    if !pid_alive(pid) { break }
+                    clock.sleep_ms(50u32)
+                }
             }
         }
     }
@@ -722,7 +750,11 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     if ovl_unmounted > 0 {
         println("k8d down: unmounted {} cluster overlay(s)", ovl_unmounted)
     }
-    println("stopped k8d server (pid={})", pid)
+    if graceful {
+        println("stopped k8d server gracefully (pid={})", pid)
+    } else {
+        println("stopped k8d server (pid={})", pid)
+    }
     return 0
 }
 
@@ -3859,7 +3891,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
 
     if sub == "down" {
-        return run_down_cmd(dir)
+        return run_down_cmd(dir, token, no_mtls_flag)
     }
 
     if sub == "backup" {

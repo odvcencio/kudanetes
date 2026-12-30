@@ -91,10 +91,13 @@ func StartLocalAsync(
     let out_path = par_path(base, ".job.out", g_par_p2[0..512])
     let pid_path = par_path(base, ".job.pid", g_par_p3[0..512])
     let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])
+    var zreq_b: [512]u8
+    let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
     fs.unlink(rc_path)
     fs.unlink(out_path)
     fs.unlink(pid_path)
     fs.unlink(cid_path)
+    fs.unlink(zreq_path)
 
     var ws_b: [512]u8
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
@@ -150,7 +153,73 @@ func StartLocalAsync(
         return rc == 0
     }
 
-    // Non-OCI local/namespace/cell native async launch (zero /bin/sh, zero /usr/bin/env).
+    if isolation == "cells" || isolation == "cell" {
+        var zreq_id = 0u64
+        if CellsZygoteSubmitAsync(cluster_dir, actor_id, ws, argv, extra_env, airgap, &mut zreq_id) {
+            var zb: [32]u8
+            let _ = fs.write_file(zreq_path, fmt_u64(zreq_id, zb[0..32]))
+            return true
+        }
+        // Fall through to cells CLI or crun if cells-zygote is unavailable.
+        var cbin_b: [512]u8
+        let cbin = FindCellsCliBin(cbin_b[0..512])
+        if cbin.len > 0 {
+            var abs_out_b: [1024]u8
+            var eff_out = out_path
+            if eff_out.len > 0 && eff_out.as_bytes()[0] != 47u8 {
+                var cwd_b: [512]u8
+                let cwd_s = proc.cell_here(cwd_b[0..512])
+                if cwd_s.len > 0 {
+                    var op = c_copy(abs_out_b[0..1024], cwd_s.as_bytes())
+                    if op > 0 && abs_out_b[op - 1] != 47u8 && op < 1024 {
+                        abs_out_b[op] = 47u8
+                        op = op + 1
+                    }
+                    op = op + c_copy(abs_out_b[op..1024], eff_out.as_bytes())
+                    eff_out = str.from_bytes(abs_out_b[0..op])
+                }
+            }
+            var cargs: [36]str
+            var ac = 0usize
+            cargs[ac] = "run"; ac = ac + 1
+            cargs[ac] = "--tier=1"; ac = ac + 1
+            if airgap { cargs[ac] = "--net=none"; ac = ac + 1 }
+            cargs[ac] = "--"; ac = ac + 1
+            for i in 0usize..argv.len {
+                if ac < 36 { cargs[ac] = argv[i]; ac = ac + 1 }
+            }
+            var empty_env: [0]str
+            let pr = proc.start(cbin, cargs[0..ac], empty_env[0..0], ws, "", eff_out, eff_out)
+            if pr.err == 0 && pr.val > 0 {
+                var pb: [32]u8
+                let _ = fs.write_file(pid_path, fmt_u64(pr.val as u64, pb[0..32]))
+                return true
+            }
+        }
+        if fs.exists("/usr/bin/crun") {
+            let rf_n = ResolveTemplateRootfs(cluster_dir, image, g_par_rf[0..512])
+            var od_n = 0usize
+            var cid_n = 0usize
+            if PrepareCrunBundle(cluster_dir, actor_id, ws, g_par_rf[0..rf_n], argv, extra_env, airgap, g_par_p5[0..512], &mut od_n, g_par_cid[0..128], &mut cid_n) {
+                let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
+                var launch: [8]str
+                launch[0] = "-c"
+                launch[1] = "(/usr/bin/crun run -b \"$1\" \"$2\" >\"$3\" 2>&1 || /usr/bin/crun --cgroup-manager=disabled run -b \"$1\" \"$2-ncg\" >\"$3\" 2>&1; printf \"%d\" $? >\"$4.tmp\" && (/usr/bin/mv \"$4.tmp\" \"$4\" 2>/dev/null || /bin/mv \"$4.tmp\" \"$4\")) </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$5\""
+                launch[2] = "_"
+                launch[3] = str.from_bytes(g_par_p5[0..od_n])
+                launch[4] = str.from_bytes(g_par_cid[0..cid_n])
+                launch[5] = out_path
+                launch[6] = rc_path
+                launch[7] = pid_path
+                var n = 0usize
+                let rc = proc.run("/bin/sh", launch[0..8], b"", g_par_out[0..4096], &mut n, 5000) ?? -1i32
+                return rc == 0
+            }
+        }
+        return false
+    }
+
+    // Non-OCI local/namespace native async launch (zero /bin/sh, zero /usr/bin/env).
     var scrub_env: [24]str
     var sec_ec = 0usize
     var home_b: [544]u8
@@ -228,7 +297,7 @@ func PollLocalAsync(
     mut rc_out: &mut i32,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> bool uses /fs:rw, /proc:exec {
+) -> bool uses /fs:rw, /proc:exec, /net:rw {
     *done_out = false
     *rc_out = 0
     *out_len = 0
@@ -236,6 +305,31 @@ func PollLocalAsync(
     let rc_path = par_path(base, ".job.rc", g_par_p1[0..512])
     let out_path = par_path(base, ".job.out", g_par_p2[0..512])
     let pid_path = par_path(base, ".job.pid", g_par_p3[0..512])
+    var zreq_b: [512]u8
+    let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
+    if fs.exists(zreq_path) {
+        var zb: [32]u8
+        let zn = read_file_bytes(zreq_path, zb[0..32])
+        if zn > 0 {
+            let zreq_id = parse_i64(zb[0..zn as usize]) as u64
+            if zreq_id > 0u64 {
+                var dur_ns = 0u64
+                if !CellsZygotePollAsync(zreq_id, done_out, rc_out, &mut dur_ns, out_buf, out_len) {
+                    fs.unlink(zreq_path)
+                    return false
+                }
+                if *done_out {
+                    fs.unlink(zreq_path)
+                    var rb: [32]u8
+                    let _ = fs.write_file(rc_path, fmt_i64(*rc_out as i64, rb[0..32]))
+                    return true
+                }
+                return true
+            }
+        }
+        fs.unlink(zreq_path)
+        return false
+    }
     if fs.exists(rc_path) {
         var rb: [32]u8
         let rn = read_file_bytes(rc_path, rb[0..32])
@@ -283,6 +377,20 @@ func KillLocalAsync(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec, /
     let base = actor_base_dir(cluster_dir, actor_id, g_par_p6[0..512])
     let pid_path = par_path(base, ".job.pid", g_par_p3[0..512])
     let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])
+    var zreq_b: [512]u8
+    let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
+
+    if fs.exists(zreq_path) {
+        var zb: [32]u8
+        let zn = read_file_bytes(zreq_path, zb[0..32])
+        if zn > 0 {
+            let zreq_id = parse_i64(zb[0..zn as usize]) as u64
+            if zreq_id > 0u64 {
+                let _ = CellsZygoteCancelAsync(zreq_id)
+            }
+        }
+        fs.unlink(zreq_path)
+    }
 
     if fs.exists(cid_path) {
         var cb: [144]u8

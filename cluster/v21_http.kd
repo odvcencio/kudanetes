@@ -12,6 +12,7 @@ import (
 var g_v21_out: [131072]u8
 var g_v21_hdr: [512]u8
 var g_v21_blob: [2097152]u8
+var g_v21_fn_meta: ParkedFnMeta
 
 func v21_split_after_prefix(ps: str, prefix: str, mut seg1: []mut u8, mut seg1_len: &mut usize, mut rest: []mut u8, mut rest_len: &mut usize) {
     *seg1_len = 0
@@ -40,6 +41,7 @@ func v21_handle_functions(
     req: &http.Request,
     ps: str,
     now_ms: i64,
+    mut parked_out: &mut bool,
 ) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     if ps == "/api/v1/functions" && req.method == http.Method.Get {
         let n = FnWriteListJSON(g_http_resp[0..g_http_resp.len])
@@ -127,6 +129,33 @@ func v21_handle_functions(
         var cold = false
         var dur_ms = 0i64
         var out_len = 0usize
+        if ReactorActiveCount() < MAX_PARKED_CONNS {
+            let arc = FnStartAsync(
+                cluster_dir, t, name_b[0..name_n], meth, path_b[0..path_n],
+                ce_type, ce_src, ce_id, req.body, now_ms,
+                rev_b[0..48], &mut rev_n, &mut g_v21_fn_meta,
+                g_v21_out[0..g_v21_out.len], &mut out_len,
+            )
+            if arc == 0 {
+                if ReactorParkFn(conn, g_srv_is_tls, &g_srv_tls, &g_v21_fn_meta, now_ms, 60000i64) {
+                    *parked_out = true
+                    return true
+                }
+                FnCancelAsync(&mut g_v21_fn_meta)
+            } else if arc < 0 {
+                let hp = fn_format_headers(name_b[0..name_n], rev_b[0..rev_n], false, 0i64, 0u64, 0u64, g_v21_hdr[0..512])
+                if arc == -1 {
+                    let _ = gw_send_json(conn, 404, g_v21_hdr[0..hp], b"{\"error\":\"function not found\"}")
+                } else if arc == -4 {
+                    let _ = gw_send_json(conn, 403, g_v21_hdr[0..hp], b"{\"error\":\"forbidden: service mesh bind denied\"}")
+                } else if arc == -3 || arc == -5 {
+                    let _ = gw_send_json(conn, 503, g_v21_hdr[0..hp], g_v21_out[0..out_len])
+                } else {
+                    let _ = gw_send_bytes(conn, 500, b"text/plain; charset=utf-8", g_v21_hdr[0..hp], g_v21_out[0..out_len])
+                }
+                return true
+            }
+        }
         let rc = FnInvoke(
             cluster_dir, t, name_b[0..name_n], meth, path_b[0..path_n],
             ce_type, ce_src, ce_id, req.body, now_ms,
@@ -505,8 +534,10 @@ func gw_handle_v21_routes(
     ps: str,
     now_ms: i64,
     is_admin: bool,
+    mut parked_out: &mut bool,
 ) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
-    if v21_handle_functions(conn, cluster_dir, t, req_buf, req, ps, now_ms) { return true }
+    *parked_out = false
+    if v21_handle_functions(conn, cluster_dir, t, req_buf, req, ps, now_ms, parked_out) { return true }
     if v21_handle_volumes(conn, cluster_dir, req, ps, now_ms, is_admin) { return true }
     if v21_handle_mesh_gpu_import(conn, cluster_dir, t, req, ps, now_ms, is_admin) { return true }
     return false
