@@ -12,7 +12,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.15.0"
+const K8D_VERSION: str = "0.16.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -408,7 +408,8 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
         sub == "backup" || sub == "restore" || sub == "exec" ||
-        sub == "cron" || sub == "artifacts" || sub == "secret"
+        sub == "cron" || sub == "artifacts" || sub == "secret" ||
+        sub == "vault" || sub == "rollout"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -2035,16 +2036,217 @@ func print_secrets_table(doc: []u8) {
     }
 }
 
+func j_str_cli(doc: []u8, key: []u8) -> []u8 {
+    let f = json.Field(doc, key)
+    if f.err != 0 || f.val.start >= doc.len { return b"" }
+    var s = f.val.start
+    var e = f.val.end
+    if e > doc.len { e = doc.len }
+    if e - s >= 2 && doc[s] == 34u8 && doc[e - 1] == 34u8 {
+        s = s + 1
+        e = e - 1
+    }
+    return doc[s..e]
+}
+
+func j_i64_cli(doc: []u8, key: []u8, def_val: i64) -> i64 {
+    let raw = j_str_cli(doc, key)
+    if raw.len == 0 { return def_val }
+    return text.ParseInt(raw) ?? def_val
+}
+
+func run_vault_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    shares_arg: i64,
+    threshold_arg: i64,
+    as_json: bool,
+    pos_args: []str,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /net:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var action = "status"
+    if pos_args.len > 0 { action = pos_args[0] }
+    if action == "status" {
+        if server_addr.len > 0 {
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/vault/status", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d vault status: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if as_json {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                let raw = g_out[0..rn]
+                let init_s = str.from_bytes(j_str_cli(raw, b"initialized"))
+                let seal_s = str.from_bytes(j_str_cli(raw, b"sealed"))
+                let thr = j_i64_cli(raw, b"threshold", 0i64)
+                let sh = j_i64_cli(raw, b"shares", 0i64)
+                let prog = j_i64_cli(raw, b"progress", 0i64)
+                println("initialized={} sealed={} threshold={}/{} progress={}", init_s, seal_s, thr, sh, prog)
+            }
+            return 0
+        }
+        let _ = cluster.LoadVaultConfig(cdir)
+        let vn = cluster.WriteVaultStatusJSON(g_out[0..g_out.len])
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..vn]))
+        } else {
+            let raw = g_out[0..vn]
+            let init_s = str.from_bytes(j_str_cli(raw, b"initialized"))
+            let seal_s = str.from_bytes(j_str_cli(raw, b"sealed"))
+            let thr = j_i64_cli(raw, b"threshold", 0i64)
+            let sh = j_i64_cli(raw, b"shares", 0i64)
+            println("initialized={} sealed={} threshold={}/{} progress=0", init_s, seal_s, thr, sh)
+        }
+        return 0
+    }
+    if action == "init" {
+        var shares = shares_arg
+        var threshold = threshold_arg
+        if shares <= 0 { shares = 5 }
+        if threshold <= 0 { threshold = 3 }
+        if server_addr.len > 0 {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_req_buf[0..256])
+            json.Key(&mut w, g_req_buf[0..256], b"shares")
+            json.I64Val(&mut w, g_req_buf[0..256], shares)
+            json.Key(&mut w, g_req_buf[0..256], b"threshold")
+            json.I64Val(&mut w, g_req_buf[0..256], threshold)
+            json.ObjEnd(&mut w, g_req_buf[0..256])
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/vault/init", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d vault init: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            println("{}", str.from_bytes(g_out[0..rn]))
+            return 0
+        }
+        var t_v: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_v) {
+            eprintln("k8d vault init: failed to open state in {}", cdir)
+            return 1
+        }
+        let _ = cluster.LoadVaultConfig(cdir)
+        let _ = cluster.LoadSecretVersions(cdir)
+        var vlen = 0usize
+        let vst = cluster.VaultInit(cdir, &mut t_v, shares, threshold, now_ms, g_out[0..g_out.len], &mut vlen)
+        if vst != 200 {
+            eprintln("k8d vault init: failed status={} {}", vst, str.from_bytes(g_out[0..vlen]))
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..vlen]))
+        return 0
+    }
+    if action == "unseal" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d vault unseal <share_hex> [--server <addr>] [--token <tok>] [--json]")
+            return 2
+        }
+        if server_addr.len == 0 {
+            eprintln("k8d vault unseal: requires running server (--server or .k8d/endpoint)")
+            return 1
+        }
+        var w = json.JsonInit(512)
+        json.ObjBegin(&mut w, g_req_buf[0..512])
+        json.Key(&mut w, g_req_buf[0..512], b"share")
+        json.StrVal(&mut w, g_req_buf[0..512], pos_args[1].as_bytes())
+        json.ObjEnd(&mut w, g_req_buf[0..512])
+        var st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/vault/unseal", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("k8d vault unseal: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..rn]))
+        return 0
+    }
+    if action == "seal" {
+        if server_addr.len == 0 {
+            eprintln("k8d vault seal: requires running server (--server or .k8d/endpoint)")
+            return 1
+        }
+        var st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/vault/seal", token.as_bytes(), b"application/json", b"{}", g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("k8d vault seal: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        println("{}", str.from_bytes(g_out[0..rn]))
+        return 0
+    }
+    eprintln("usage: k8d vault <init|unseal|seal|status> [args...]")
+    return 2
+}
+
+func run_rollout_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    image_arg: str,
+    as_json: bool,
+    pos_args: []str,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /net:rw, /io/stdout:wo, /io/stderr:wo {
+    if pos_args.len < 1 || image_arg.len == 0 {
+        eprintln("usage: k8d rollout <service> --image <img_ref> [--dir <dir>] [--server <addr>] [--token <tok>] [--json]")
+        return 2
+    }
+    let svc = pos_args[0]
+    if server_addr.len > 0 {
+        var w = json.JsonInit(1024)
+        json.ObjBegin(&mut w, g_req_buf[0..1024])
+        json.Key(&mut w, g_req_buf[0..1024], b"name")
+        json.StrVal(&mut w, g_req_buf[0..1024], svc.as_bytes())
+        json.Key(&mut w, g_req_buf[0..1024], b"image")
+        json.StrVal(&mut w, g_req_buf[0..1024], image_arg.as_bytes())
+        json.ObjEnd(&mut w, g_req_buf[0..1024])
+        var st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/services/rollout", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("k8d rollout: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else {
+            let replaced = j_i64_cli(g_out[0..rn], b"replaced", 0i64)
+            println("rolled out {} -> {} (replaced={})", svc, image_arg, replaced)
+        }
+        return 0
+    }
+    var t_r: cluster.Tables
+    if !cluster.LoadOrInit(cdir, &mut t_r) {
+        eprintln("k8d rollout: failed to open state in {}", cdir)
+        return 1
+    }
+    let rc = cluster.ServiceRollout(cdir, &mut t_r, svc.as_bytes(), image_arg.as_bytes(), now_ms)
+    if rc < 0 {
+        eprintln("k8d rollout: failed rc={} for service {}", rc, svc)
+        return 1
+    }
+    let _ = cluster.Save(cdir)
+    if as_json {
+        println("{\"ok\":true,\"service\":\"{}\",\"image\":\"{}\",\"replaced\":{}}", svc, image_arg, rc)
+    } else {
+        println("rolled out {} -> {} (replaced={})", svc, image_arg, rc)
+    }
+    return 0
+}
+
 func run_secret_cmd(
     cdir: str,
     server_addr: str,
     token: str,
     from_env_arg: str,
     ns_arg: str,
+    aad_arg: str,
     as_json: bool,
     pos_args: []str,
     now_ms: i64,
-) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var action = "list"
     if pos_args.len > 0 { action = pos_args[0] }
     if action == "list" || action == "ls" {
@@ -2184,7 +2386,117 @@ func run_secret_cmd(
         }
         return 0
     }
-    eprintln("usage: k8d secret <set|list|delete> [args...]")
+    if action == "rotate" {
+        if pos_args.len < 3 {
+            eprintln("usage: k8d secret rotate <name> <val> [--ns <ns>] [--dir <dir>] [--server <addr>] [--token <tok>] [--json]")
+            return 2
+        }
+        let sname = pos_args[1]
+        let sval = pos_args[2]
+        var eff_ns = ns_arg
+        if eff_ns.len == 0 { eff_ns = "default" }
+        var w = json.JsonInit(g_req_buf.len)
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"name")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], sname.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"namespace")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"value")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], sval.as_bytes())
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        if server_addr.len > 0 {
+            var st = 0i32
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/secrets/rotate", token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+            if st < 200 || st >= 300 {
+                eprintln("k8d secret rotate: failed status={} {}", st, str.from_bytes(g_out[0..rn]))
+                return 1
+            }
+            if as_json {
+                println("{}", str.from_bytes(g_out[0..rn]))
+            } else {
+                let ver = j_i64_cli(g_out[0..rn], b"version", 0i64)
+                println("rotated secret {} (namespace={}, version={})", sname, eff_ns, ver)
+            }
+            return 0
+        }
+        var t_s: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_s) {
+            eprintln("k8d secret rotate: failed to open state in {}", cdir)
+            return 1
+        }
+        let _ = cluster.LoadVaultConfig(cdir)
+        let _ = cluster.LoadSecretVersions(cdir)
+        let nv = cluster.RotateSecret(cdir, &mut t_s, sname.as_bytes(), eff_ns.as_bytes(), sval.as_bytes(), now_ms)
+        if nv <= 0 {
+            eprintln("k8d secret rotate: failed rc={}", nv)
+            return 1
+        }
+        let _ = cluster.Save(cdir)
+        if as_json {
+            println("{\"ok\":true,\"name\":\"{}\",\"namespace\":\"{}\",\"version\":{}}", sname, eff_ns, nv)
+        } else {
+            println("rotated secret {} (namespace={}, version={})", sname, eff_ns, nv)
+        }
+        return 0
+    }
+    if action == "transit" {
+        if pos_args.len < 4 {
+            eprintln("usage: k8d secret transit <encrypt|decrypt|rewrap> <name> <data> [--aad <aad>] [--ns <ns>] [--server <addr>] [--token <tok>] [--json]")
+            return 2
+        }
+        let op = pos_args[1]
+        let sname = pos_args[2]
+        let data = pos_args[3]
+        var eff_ns = ns_arg
+        if eff_ns.len == 0 { eff_ns = "default" }
+        var route: []u8 = b""
+        var field: []u8 = b""
+        if op == "encrypt" {
+            route = b"/api/v1/factotum/transit/encrypt"
+            field = b"plaintext"
+        } else if op == "decrypt" {
+            route = b"/api/v1/factotum/transit/decrypt"
+            field = b"token"
+        } else if op == "rewrap" {
+            route = b"/api/v1/factotum/transit/rewrap"
+            field = b"token"
+        } else {
+            eprintln("k8d secret transit: op must be encrypt, decrypt, or rewrap")
+            return 2
+        }
+        if server_addr.len == 0 {
+            eprintln("k8d secret transit: requires running server (--server or .k8d/endpoint)")
+            return 1
+        }
+        var w = json.JsonInit(g_req_buf.len)
+        json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"name")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], sname.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"namespace")
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_ns.as_bytes())
+        json.Key(&mut w, g_req_buf[0..g_req_buf.len], field)
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], data.as_bytes())
+        if aad_arg.len > 0 {
+            json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"aad")
+            json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], aad_arg.as_bytes())
+        }
+        json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+        var st = 0i32
+        let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", route, token.as_bytes(), b"application/json", g_req_buf[0..w.pos], g_out[0..g_out.len], &mut st)
+        if st < 200 || st >= 300 {
+            eprintln("k8d secret transit {}: failed status={} {}", op, st, str.from_bytes(g_out[0..rn]))
+            return 1
+        }
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..rn]))
+        } else if op == "decrypt" {
+            println("{}", str.from_bytes(j_str_cli(g_out[0..rn], b"plaintext")))
+        } else {
+            println("{}", str.from_bytes(j_str_cli(g_out[0..rn], b"token")))
+        }
+        return 0
+    }
+    eprintln("usage: k8d secret <set|list|delete|rotate|transit> [args...]")
     return 2
 }
 
@@ -2755,6 +3067,9 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_path = ""
     var from_env_arg = ""
     var ns_arg = "default"
+    var aad_arg = ""
+    var shares_arg = 5i64
+    var threshold_arg = 3i64
     var mount_dir_arg = ""
     var rw_flag = false
     var saw_dashdash = false
@@ -2843,6 +3158,27 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             i = i + 1
             if i >= argc { return 2 }
             ns_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--aad" {
+            i = i + 1
+            if i >= argc { return 2 }
+            aad_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--shares" {
+            i = i + 1
+            if i >= argc { return 2 }
+            shares_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 5i64
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--threshold" {
+            i = i + 1
+            if i >= argc { return 2 }
+            threshold_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 3i64
             i = i + 1
             continue
         }
@@ -3253,9 +3589,19 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         return run_logs_follow(cdir, server_addr, token, pos_args[0], step_arg)
     }
 
+    if sub == "vault" {
+        let v_ms = (clock.wall_ns() / 1000000u64) as i64
+        return run_vault_cmd(cdir, server_addr, token, shares_arg, threshold_arg, format == "json", pos_args[0..pos_cnt], v_ms)
+    }
+
+    if sub == "rollout" {
+        let r_ms = (clock.wall_ns() / 1000000u64) as i64
+        return run_rollout_cmd(cdir, server_addr, token, image_arg, format == "json", pos_args[0..pos_cnt], r_ms)
+    }
+
     if sub == "secret" {
         let sec_ms = (clock.wall_ns() / 1000000u64) as i64
-        return run_secret_cmd(cdir, server_addr, token, from_env_arg, ns_arg, format == "json", pos_args[0..pos_cnt], sec_ms)
+        return run_secret_cmd(cdir, server_addr, token, from_env_arg, ns_arg, aad_arg, format == "json", pos_args[0..pos_cnt], sec_ms)
     }
 
     if sub == "cron" {

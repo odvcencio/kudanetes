@@ -10,12 +10,27 @@ import (
 
 const (
     FACT_MAX_CONNS: usize = 8
+    FACT_MAX_LEASES: usize = 16
     FACT_RX_CAP: usize = 32768
     FACT_TX_CAP: usize = 32768
 )
 
 struct FactotumConn {
     Fd: i32,
+    RxLen: usize,
+    RxBuf: [32768]u8,
+    State: factotum.ServerState,
+}
+
+struct FactotumLease {
+    InUse: bool,
+    ActorID: [128]u8,
+    ActorIDLen: usize,
+    Scope: factotum.PolicyScope,
+    SockPath: [512]u8,
+    SockPathLen: usize,
+    ListenFd: i32,
+    ConnFd: i32,
     RxLen: usize,
     RxBuf: [32768]u8,
     State: factotum.ServerState,
@@ -28,12 +43,30 @@ var g_fact_cfg_path: [512]u8
 var g_fact_cfg_path_len: usize = 0
 var g_fact_conns: [8]FactotumConn
 var g_fact_conns_init: bool = false
+var g_fact_leases: [16]FactotumLease
+var g_fact_leases_init: bool = false
 var g_fact_resp: [32768]u8
 var g_fact_req_vault: factotum.Vault
 var g_fact_req_aead_vault: factotum.Vault
 var g_fact_active_vault: factotum.Vault
 var g_fact_active_aead_vault: factotum.Vault
 var g_fact_active_loaded: bool = false
+var g_fact_audit_buf: [256]u8
+
+func fact_ensure_leases_init() {
+    if g_fact_leases_init { return }
+    for i in 0usize..FACT_MAX_LEASES {
+        g_fact_leases[i].InUse = false
+        g_fact_leases[i].ActorIDLen = 0
+        g_fact_leases[i].SockPathLen = 0
+        g_fact_leases[i].ListenFd = -1i32
+        g_fact_leases[i].ConnFd = -1i32
+        g_fact_leases[i].RxLen = 0
+        factotum.PolicyInit(&mut g_fact_leases[i].Scope)
+        factotum.ServerInit(&mut g_fact_leases[i].State)
+    }
+    g_fact_leases_init = true
+}
 
 func fact_ensure_conns_init() {
     if g_fact_conns_init { return }
@@ -147,6 +180,163 @@ func fact_close_conn(idx: usize) uses /net:rw {
     factotum.ServerInit(&mut g_fact_conns[idx].State)
 }
 
+func fact_emit_audit(now_ms: i64, actor_id: []u8, op: []u8, secret: []u8, outcome: []u8) {
+    var ap = c_copy(g_fact_audit_buf[0..256], op)
+    if ap < 256 { g_fact_audit_buf[ap] = 58u8; ap = ap + 1 }
+    ap = ap + c_copy(g_fact_audit_buf[ap..256], secret)
+    if ap < 256 { g_fact_audit_buf[ap] = 58u8; ap = ap + 1 }
+    ap = ap + c_copy(g_fact_audit_buf[ap..256], outcome)
+    let _ = EmitClusterEvent(now_ms, b"factotum.audit", actor_id, g_fact_audit_buf[0..ap])
+}
+
+func fact_audit_from_frame(
+    now_ms: i64,
+    actor_id: []u8,
+    st_before: &factotum.ServerState,
+    frame: []u8,
+    resp: []u8,
+) {
+    let req_hr = p9.ParseHeader(frame)
+    if req_hr.err != 0 { return }
+    let mtype = req_hr.val.msg_type
+    var denied = false
+    if resp.len >= p9.P9_HDR_SIZE {
+        let rh = p9.ParseHeader(resp)
+        if rh.err == 0 && rh.val.msg_type == p9.P9_RLERROR {
+            denied = true
+        }
+    }
+    var outcome: []u8 = b"ok"
+    if denied { outcome = b"denied" }
+
+    if mtype == p9.P9_TWALK {
+        let twr = p9.DecodeTwalk(frame)
+        if twr.err == 0 && twr.val.nwname > 0 {
+            let op = p9.WalkName(frame, &twr.val, 0)
+            var sec: []u8 = b"*"
+            if twr.val.nwname >= 2 {
+                sec = p9.WalkName(frame, &twr.val, 1)
+            }
+            if c_eq(op, b"sign") || c_eq(op, b"verify") || c_eq(op, b"seal") || c_eq(op, b"open") || c_eq(op, b"keys") || c_eq(op, b"ctl") {
+                fact_emit_audit(now_ms, actor_id, op, sec, outcome)
+            }
+        }
+        return
+    }
+    if mtype == p9.P9_TWRITE && frame.len >= 11 {
+        var pos: usize = 7
+        let fid_r = p9.GetU32(frame, pos, &mut pos)
+        if fid_r.err == 0 {
+            let slot = p9.FidFind(&st_before.Fids, fid_r.val) ?? p9.P9_FID_SLOTS
+            if slot < p9.P9_FID_SLOTS {
+                let kind = st_before.Fids.Slots[slot].Kind
+                let sec = p9.FidPath(&st_before.Fids, slot)
+                var op: []u8 = b"write"
+                if kind == factotum.NODE_OP_SIGN { op = b"sign" }
+                else if kind == factotum.NODE_OP_VERIFY { op = b"verify" }
+                else if kind == factotum.NODE_OP_SEAL { op = b"seal" }
+                else if kind == factotum.NODE_OP_OPEN { op = b"open" }
+                else if kind == factotum.NODE_CTL { op = b"ctl" }
+                fact_emit_audit(now_ms, actor_id, op, sec, outcome)
+            }
+        }
+    }
+}
+
+func fact_handle_frame_pair(
+    v_hmac: &mut factotum.Vault,
+    v_aead: &mut factotum.Vault,
+    st: &mut factotum.ServerState,
+    scope: &factotum.PolicyScope,
+    scoped: bool,
+    now_ms: i64,
+    actor_id: []u8,
+    frame: []u8,
+    mut resp: []mut u8,
+) -> usize {
+    let req_hr = p9.ParseHeader(frame)
+    if VaultIsSealed() {
+        var tag: u16 = 0u16
+        if req_hr.err == 0 { tag = req_hr.val.tag }
+        let lr = p9.EncodeRlerror(resp, tag, p9.P9_EACCES)
+        var rlen = 0usize
+        if lr.err == 0 { rlen = lr.val }
+        if scoped {
+            fact_audit_from_frame(now_ms, actor_id, st, frame, resp[0..rlen])
+        }
+        return rlen
+    }
+    let saved_st = *st
+    var req_nwname: u16 = 0u16
+    var is_walk = false
+    if req_hr.err == 0 && req_hr.val.msg_type == p9.P9_TWALK {
+        let twr = p9.DecodeTwalk(frame)
+        if twr.err == 0 {
+            is_walk = true
+            req_nwname = twr.val.nwname as u16
+        }
+    }
+    var hr: !usize = factotum.HandleFrameScoped(v_hmac, st, scope, now_ms, frame, resp)
+    if !scoped {
+        *st = saved_st
+        hr = factotum.HandleFrame(v_hmac, st, frame, resp)
+    }
+    // If HMAC vault rejected the frame with ENOENT (NOT EACCES!) OR returned a
+    // partial walk (e.g. /seal/<name> or /open/<name> missing in the KEY_HMAC view),
+    // retry against the KEY_AEAD view of the same DeltaDB secrets snapshot.
+    var try_aead = hr.err != 0
+    var hmac_qids: u16 = 0u16
+    if !try_aead && hr.val >= p9.P9_HDR_SIZE {
+        let rh = p9.ParseHeader(resp[0..hr.val])
+        if rh.err == 0 && rh.val.msg_type == p9.P9_RLERROR {
+            try_aead = true
+        } else if is_walk && rh.err == 0 && rh.val.msg_type == p9.P9_RWALK && hr.val >= 9 {
+            hmac_qids = (resp[7] as u16) | ((resp[8] as u16) << 8)
+            if hmac_qids < req_nwname {
+                try_aead = true
+            }
+        }
+    }
+    if try_aead {
+        var aead_st = saved_st
+        var hr2 = factotum.HandleFrame(v_aead, &mut aead_st, frame, resp)
+        if scoped {
+            aead_st = saved_st
+            hr2 = factotum.HandleFrameScoped(v_aead, &mut aead_st, scope, now_ms, frame, resp)
+        }
+        if hr2.err == 0 {
+            let rh2 = p9.ParseHeader(resp[0..hr2.val])
+            var use_aead = false
+            if rh2.err == 0 && rh2.val.msg_type != p9.P9_RLERROR {
+                if is_walk && rh2.val.msg_type == p9.P9_RWALK && hr2.val >= 9 {
+                    let aead_qids = (resp[7] as u16) | ((resp[8] as u16) << 8)
+                    if hmac_qids > 0 && aead_qids > hmac_qids { use_aead = true }
+                    else if hmac_qids == 0 && aead_qids == req_nwname { use_aead = true }
+                } else {
+                    use_aead = true
+                }
+            }
+            if use_aead {
+                *st = aead_st
+                hr = hr2
+            } else {
+                *st = saved_st
+                if scoped {
+                    hr = factotum.HandleFrameScoped(v_hmac, st, scope, now_ms, frame, resp)
+                } else {
+                    hr = factotum.HandleFrame(v_hmac, st, frame, resp)
+                }
+            }
+        }
+    }
+    var rlen = 0usize
+    if hr.err == 0 { rlen = hr.val }
+    if scoped {
+        fact_audit_from_frame(now_ms, actor_id, &saved_st, frame, resp[0..rlen])
+    }
+    return rlen
+}
+
 func fact_service_conn_with_vaults(
     idx: usize,
     v_hmac: &mut factotum.Vault,
@@ -154,6 +344,8 @@ func fact_service_conn_with_vaults(
 ) -> bool uses /net:rw, /clock:ro {
     let fd = g_fact_conns[idx].Fd
     if fd < 0 { return false }
+    var dummy_scope: factotum.PolicyScope
+    factotum.PolicyInit(&mut dummy_scope)
     var did_work = false
     for _ in 0usize..16 {
         let rx_len = g_fact_conns[idx].RxLen
@@ -184,81 +376,25 @@ func fact_service_conn_with_vaults(
             return did_work
         }
         if avail < fsize { break }
-        let saved_st = g_fact_conns[idx].State
         let frame = g_fact_conns[idx].RxBuf[0..fsize]
-        var req_nwname: u16 = 0u16
-        var is_walk = false
-        let req_hr = p9.ParseHeader(frame)
-        if req_hr.err == 0 && req_hr.val.msg_type == p9.P9_TWALK {
-            let twr = p9.DecodeTwalk(frame)
-            if twr.err == 0 {
-                is_walk = true
-                req_nwname = twr.val.nwname as u16
-            }
-        }
-        var hr = factotum.HandleFrame(
+        let rlen = fact_handle_frame_pair(
             v_hmac,
+            v_aead,
             &mut g_fact_conns[idx].State,
+            &dummy_scope,
+            false,
+            0i64,
+            b"cluster",
             frame,
             g_fact_resp[0..FACT_TX_CAP],
         )
-        // If HMAC vault rejected the frame OR returned a partial walk (e.g.
-        // /seal/<name> or /open/<name> missing in the KEY_HMAC view), retry
-        // against the KEY_AEAD view of the same DeltaDB secrets snapshot.
-        var try_aead = hr.err != 0
-        var hmac_qids: u16 = 0u16
-        if !try_aead && hr.val >= p9.P9_HDR_SIZE {
-            let rh = p9.ParseHeader(g_fact_resp[0..hr.val])
-            if rh.err == 0 && rh.val.msg_type == p9.P9_RLERROR {
-                try_aead = true
-            } else if is_walk && rh.err == 0 && rh.val.msg_type == p9.P9_RWALK && hr.val >= 9 {
-                hmac_qids = (g_fact_resp[7] as u16) | ((g_fact_resp[8] as u16) << 8)
-                if hmac_qids < req_nwname {
-                    try_aead = true
-                }
-            }
-        }
-        if try_aead {
-            var aead_st = saved_st
-            let hr2 = factotum.HandleFrame(
-                v_aead,
-                &mut aead_st,
-                frame,
-                g_fact_resp[0..FACT_TX_CAP],
-            )
-            if hr2.err == 0 {
-                let rh2 = p9.ParseHeader(g_fact_resp[0..hr2.val])
-                var use_aead = false
-                if rh2.err == 0 && rh2.val.msg_type != p9.P9_RLERROR {
-                    if is_walk && rh2.val.msg_type == p9.P9_RWALK && hr2.val >= 9 {
-                        let aead_qids = (g_fact_resp[7] as u16) | ((g_fact_resp[8] as u16) << 8)
-                        if aead_qids > hmac_qids { use_aead = true }
-                    } else {
-                        use_aead = true
-                    }
-                }
-                if use_aead {
-                    g_fact_conns[idx].State = aead_st
-                    hr = hr2
-                } else {
-                    // Re-run hmac to restore g_fact_resp if aead didn't improve it.
-                    g_fact_conns[idx].State = saved_st
-                    hr = factotum.HandleFrame(
-                        v_hmac,
-                        &mut g_fact_conns[idx].State,
-                        frame,
-                        g_fact_resp[0..FACT_TX_CAP],
-                    )
-                }
-            }
-        }
         let rem = avail - fsize
         for k in 0usize..rem {
             g_fact_conns[idx].RxBuf[k] = g_fact_conns[idx].RxBuf[fsize + k]
         }
         g_fact_conns[idx].RxLen = rem
-        if hr.err == 0 && hr.val > 0 {
-            let wr = p9.WriteFrame(fd, g_fact_resp[0..hr.val], 5000u32)
+        if rlen > 0 {
+            let wr = p9.WriteFrame(fd, g_fact_resp[0..rlen], 5000u32)
             if wr.err != 0 {
                 fact_close_conn(idx)
                 return true
@@ -325,6 +461,249 @@ func FactotumServerPumpActive() -> bool uses /net:rw, /clock:ro {
     for i in 0usize..FACT_MAX_CONNS {
         if g_fact_conns[i].Fd >= 0 {
             if fact_service_conn_with_vaults(i, &mut g_fact_active_vault, &mut g_fact_active_aead_vault) {
+                did_work = true
+            }
+        }
+    }
+    return did_work
+}
+
+// --- Per-Actor Scoped Factotum Leases (16 fixed slots) ---
+
+func find_lease_idx(actor_id: []u8) -> i32 {
+    fact_ensure_leases_init()
+    for i in 0usize..FACT_MAX_LEASES {
+        if g_fact_leases[i].InUse && c_eq(g_fact_leases[i].ActorID[0..g_fact_leases[i].ActorIDLen], actor_id) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func LeaseSockPath(actor_id: []u8) -> str {
+    let idx = find_lease_idx(actor_id)
+    if idx < 0 { return "" }
+    let i = idx as usize
+    return str.from_bytes(g_fact_leases[i].SockPath[0..g_fact_leases[i].SockPathLen])
+}
+
+func LeaseHandleFrame(
+    idx: usize,
+    v_hmac: &mut factotum.Vault,
+    v_aead: &mut factotum.Vault,
+    now_ms: i64,
+    frame: []u8,
+    mut resp: []mut u8,
+) -> usize {
+    if idx >= FACT_MAX_LEASES || !g_fact_leases[idx].InUse { return 0 }
+    return fact_handle_frame_pair(
+        v_hmac,
+        v_aead,
+        &mut g_fact_leases[idx].State,
+        &g_fact_leases[idx].Scope,
+        true,
+        now_ms,
+        g_fact_leases[idx].ActorID[0..g_fact_leases[idx].ActorIDLen],
+        frame,
+        resp,
+    )
+}
+
+func LeaseRevoke(actor_id: []u8) uses /fs:rw, /net:rw {
+    let idx = find_lease_idx(actor_id)
+    if idx < 0 { return }
+    let i = idx as usize
+    if g_fact_leases[i].ConnFd >= 0 {
+        net.close(g_fact_leases[i].ConnFd)
+        g_fact_leases[i].ConnFd = -1i32
+    }
+    if g_fact_leases[i].ListenFd >= 0 {
+        net.close(g_fact_leases[i].ListenFd)
+        g_fact_leases[i].ListenFd = -1i32
+    }
+    if g_fact_leases[i].SockPathLen > 0 {
+        fs.unlink(str.from_bytes(g_fact_leases[i].SockPath[0..g_fact_leases[i].SockPathLen]))
+    }
+    g_fact_leases[i].InUse = false
+    g_fact_leases[i].ActorIDLen = 0
+    g_fact_leases[i].SockPathLen = 0
+    g_fact_leases[i].RxLen = 0
+    factotum.PolicyInit(&mut g_fact_leases[i].Scope)
+    factotum.ServerInit(&mut g_fact_leases[i].State)
+}
+
+func LeaseCreate(
+    cluster_dir: str,
+    actor_id: []u8,
+    allowed_names: []str,
+    ttl_ms: i64,
+    now_ms: i64,
+) -> str uses /fs:rw, /net:rw {
+    fact_ensure_leases_init()
+    if actor_id.len == 0 { return "" }
+    LeaseRevoke(actor_id)
+    var slot = -1i32
+    for i in 0usize..FACT_MAX_LEASES {
+        if !g_fact_leases[i].InUse { slot = i as i32; break }
+    }
+    if slot < 0 { return "" }
+    let i = slot as usize
+
+    var base_b: [512]u8
+    let base = actor_base_dir(cluster_dir, actor_id, base_b[0..512])
+    let _ = fs.mkdir_all(base)
+    var sock_b: [512]u8
+    let sock_p = c_join(base, "factotum.sock", sock_b[0..512])
+    if sock_p.len == 0 || sock_p.len >= 104 { return "" }
+
+    fs.unlink(sock_p)
+    var uaddr: [128]u8
+    var up = c_copy(uaddr[0..128], b"unix:")
+    up = up + c_copy(uaddr[up..128], sock_p.as_bytes())
+    let lr = net.listen(str.from_bytes(uaddr[0..up]))
+    if lr.err != 0 || lr.val < 0 { return "" }
+
+    g_fact_leases[i].InUse = true
+    g_fact_leases[i].ActorIDLen = c_copy(g_fact_leases[i].ActorID[0..128], actor_id)
+    g_fact_leases[i].SockPathLen = c_copy(g_fact_leases[i].SockPath[0..512], sock_p.as_bytes())
+    g_fact_leases[i].ListenFd = lr.val
+    g_fact_leases[i].ConnFd = -1i32
+    g_fact_leases[i].RxLen = 0
+    factotum.ServerInit(&mut g_fact_leases[i].State)
+    factotum.PolicyInit(&mut g_fact_leases[i].Scope)
+    for k in 0usize..allowed_names.len {
+        if allowed_names[k].len > 0 {
+            let _ = factotum.PolicyAllowName(&mut g_fact_leases[i].Scope, allowed_names[k].as_bytes())
+        }
+    }
+    if ttl_ms > 0 {
+        g_fact_leases[i].Scope.ExpiresMs = now_ms + ttl_ms
+    }
+    return str.from_bytes(g_fact_leases[i].SockPath[0..g_fact_leases[i].SockPathLen])
+}
+
+func lease_service_idx(
+    idx: usize,
+    v_hmac: &mut factotum.Vault,
+    v_aead: &mut factotum.Vault,
+    now_ms: i64,
+) -> bool uses /net:rw, /clock:ro {
+    let fd = g_fact_leases[idx].ConnFd
+    if fd < 0 { return false }
+    var did_work = false
+    for _ in 0usize..16 {
+        let rx_len = g_fact_leases[idx].RxLen
+        if rx_len < FACT_RX_CAP {
+            let rr = net.try_read(fd, g_fact_leases[idx].RxBuf[rx_len..FACT_RX_CAP])
+            if rr.err == 0 {
+                if rr.val == 0 {
+                    net.close(fd)
+                    g_fact_leases[idx].ConnFd = -1i32
+                    g_fact_leases[idx].RxLen = 0
+                    factotum.ServerInit(&mut g_fact_leases[idx].State)
+                    return did_work
+                }
+                g_fact_leases[idx].RxLen = rx_len + rr.val
+            } else if rr.err != 11 {
+                net.close(fd)
+                g_fact_leases[idx].ConnFd = -1i32
+                g_fact_leases[idx].RxLen = 0
+                factotum.ServerInit(&mut g_fact_leases[idx].State)
+                return did_work
+            }
+        }
+        let avail = g_fact_leases[idx].RxLen
+        if avail < 4 { break }
+        var pos: usize = 0
+        let fsize_r = p9.GetU32(g_fact_leases[idx].RxBuf[0..avail], 0, &mut pos)
+        if fsize_r.err != 0 {
+            net.close(fd)
+            g_fact_leases[idx].ConnFd = -1i32
+            g_fact_leases[idx].RxLen = 0
+            return did_work
+        }
+        let fsize = fsize_r.val as usize
+        if fsize < p9.P9_HDR_SIZE || fsize > FACT_RX_CAP {
+            net.close(fd)
+            g_fact_leases[idx].ConnFd = -1i32
+            g_fact_leases[idx].RxLen = 0
+            return did_work
+        }
+        if avail < fsize { break }
+        let frame = g_fact_leases[idx].RxBuf[0..fsize]
+        let rlen = LeaseHandleFrame(idx, v_hmac, v_aead, now_ms, frame, g_fact_resp[0..FACT_TX_CAP])
+        let rem = avail - fsize
+        for k in 0usize..rem {
+            g_fact_leases[idx].RxBuf[k] = g_fact_leases[idx].RxBuf[fsize + k]
+        }
+        g_fact_leases[idx].RxLen = rem
+        if rlen > 0 {
+            let wr = p9.WriteFrame(fd, g_fact_resp[0..rlen], 5000u32)
+            if wr.err != 0 {
+                net.close(fd)
+                g_fact_leases[idx].ConnFd = -1i32
+                g_fact_leases[idx].RxLen = 0
+                return true
+            }
+        }
+        did_work = true
+    }
+    return did_work
+}
+
+func lease_accept_all() -> bool uses /net:rw {
+    if !g_fact_leases_init { return false }
+    var any_conn = false
+    for i in 0usize..FACT_MAX_LEASES {
+        if !g_fact_leases[i].InUse || g_fact_leases[i].ListenFd < 0 { continue }
+        if g_fact_leases[i].ConnFd < 0 {
+            let cfd = net.accept_timeout(g_fact_leases[i].ListenFd, 0u32) ?? -1i32
+            if cfd >= 0 {
+                g_fact_leases[i].ConnFd = cfd
+                g_fact_leases[i].RxLen = 0
+                factotum.ServerInit(&mut g_fact_leases[i].State)
+            }
+        }
+        if g_fact_leases[i].ConnFd >= 0 { any_conn = true }
+    }
+    return any_conn
+}
+
+func LeaseHasActive() -> bool {
+    if !g_fact_leases_init { return false }
+    for i in 0usize..FACT_MAX_LEASES {
+        if g_fact_leases[i].InUse { return true }
+    }
+    return false
+}
+
+// LeasePumpAll accepts & services all scoped per-actor factotum.sock leases
+// using a freshly synced vault snapshot from DeltaDB, wiped immediately after.
+func LeasePumpAll(t: &Tables, now_ms: i64) -> bool uses /net:rw, /clock:ro {
+    if !lease_accept_all() { return false }
+    let _ = SyncFactotumVaultKind(t, &mut g_fact_req_vault, factotum.KEY_HMAC)
+    let _ = SyncFactotumVaultKind(t, &mut g_fact_req_aead_vault, factotum.KEY_AEAD)
+    var did_work = false
+    for i in 0usize..FACT_MAX_LEASES {
+        if g_fact_leases[i].InUse && g_fact_leases[i].ConnFd >= 0 {
+            if lease_service_idx(i, &mut g_fact_req_vault, &mut g_fact_req_aead_vault, now_ms) {
+                did_work = true
+            }
+        }
+    }
+    factotum.VaultWipe(&mut g_fact_req_vault)
+    factotum.VaultWipe(&mut g_fact_req_aead_vault)
+    return did_work
+}
+
+// LeasePumpAllActive services active leases using the pre-loaded vault snapshot
+// (for ExecViaNativeCell which has no &Tables parameter).
+func LeasePumpAllActive(now_ms: i64) -> bool uses /net:rw, /clock:ro {
+    if !g_fact_active_loaded || !lease_accept_all() { return false }
+    var did_work = false
+    for i in 0usize..FACT_MAX_LEASES {
+        if g_fact_leases[i].InUse && g_fact_leases[i].ConnFd >= 0 {
+            if lease_service_idx(i, &mut g_fact_active_vault, &mut g_fact_active_aead_vault, now_ms) {
                 did_work = true
             }
         }

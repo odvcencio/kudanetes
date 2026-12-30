@@ -1286,7 +1286,7 @@ func WriteResourceText(t: &Tables, kind: str, mut dst: []mut u8) -> usize {
 // SelfCheck verifies all 8 DeltaDB tables, TBS1 snapshot encode/decode round-trip,
 // secondary indexes, warm pool reconciliation, SandboxClaim checkout, workspace
 // checkpoint/evict/wake-on-request, Gateway policy, and deltadb.vector QJL routing.
-func SelfCheck(mut dst: []mut u8) -> i32 {
+func SelfCheck(mut dst: []mut u8) -> i32 uses /rand:ro {
     var t: Tables
     if !Init(&mut t) { return 1 }
     if UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready") < 0 { return 2 }

@@ -253,7 +253,10 @@ func ExecViaSealedCell(
     // Always wire KUDANETES_FACTOTUM_SOCK when the sealed binary declares /factotum:ctl,
     // even under airgap == true and seal.Network == false and seal.EnvRead == false.
     if seal.Factotum && ec < 38 {
-        var fsock = FactotumSockPath()
+        var fsock = LeaseSockPath(actor_id)
+        if fsock.len == 0 {
+            fsock = FactotumSockPath()
+        }
         var derived_b: [512]u8
         if fsock.len == 0 {
             fsock = DeriveFactotumSockFromClusterDir(cluster_dir, derived_b[0..512])
@@ -335,8 +338,10 @@ func ExecViaNativeCell(
                     fs.unlink(out_path)
                     return exit_code
                 }
-                if FactotumIsActive() {
+                if FactotumIsActive() || LeaseHasActive() {
+                    let now_p = (clock.wall_ns() / 1000000u64) as i64
                     let _ = FactotumServerPumpActive()
+                    let _ = LeasePumpAllActive(now_p)
                     clock.sleep_ms(2u32)
                 } else {
                     clock.sleep_ms(10u32)
