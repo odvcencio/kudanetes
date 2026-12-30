@@ -4405,7 +4405,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     // 36c. Live Tier-2 KVM microVM job (isolation: "vm") when host supports it.
     let doc_st = http_get_st(s36_ep, b"/api/v1/doctor", &mut out_n)
-    if doc_st == 200 && b_has(g_e2e_body[0..out_n], b"\"tier2_kvm\":true") {
+    let has_t2_kvm = doc_st == 200 && b_has(g_e2e_body[0..out_n], b"\"tier2_kvm\":true")
+    if has_t2_kvm {
         let vm_st = http_post(s36_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"vm-e2e\",\"isolation\":\"vm\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test ! -f /etc/os-release && echo K8D_VM_E2E_OK && id\"]}]}", &mut out_n)
         if vm_st != 200 || !b_has(g_e2e_body[0..out_n], b"K8D_VM_E2E_OK") || !b_has(g_e2e_body[0..out_n], b"uid=0") {
             let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
@@ -4426,6 +4427,39 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
         kill_all_bg(); eprintln("FAIL: 36d /ui/federation missing total_gpus"); return 610
     }
+
+    // 36e. Volume-backed Kuda build & execute inside live Tier-2 KVM microVM (virtio-9p RW + write-back).
+    let e2e_home = os.env("HOME") ?? ""
+    var e2e_kb: [512]u8
+    var e2e_has_kuda = fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda")
+    if !e2e_has_kuda && e2e_home.len > 0 {
+        let kp = format(e2e_kb[0..512], "{}/.local/bin/kuda", e2e_home).unwrap_or("")
+        if kp.len > 0 && fs.exists(kp) { e2e_has_kuda = true }
+    }
+    if has_t2_kvm && e2e_has_kuda {
+        var kv_c: [5]str = ["vol", "create", "kuda-vm-vol", "--server", s36_ep]
+        if run_bin(k8d, kv_c[0..5], 10000u32, &mut out_n) != 0 {
+            let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 36e vol create failed"); return 612
+        }
+        var kv_p: [7]str = ["vol", "put", "kuda-vm-vol", "main.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"K8D_VM_VOL_KUDA_OK\")\n    return 0\n}\n", "--server", s36_ep]
+        if run_bin(k8d, kv_p[0..7], 10000u32, &mut out_n) != 0 {
+            let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 36e vol put main.kd failed"); return 613
+        }
+        let kv_job = b"{\"name\":\"vm-kuda-vol\",\"isolation\":\"vm\",\"volumes\":[{\"name\":\"kuda-vm-vol\",\"mount\":\"proj\",\"read_only\":false}],\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test ! -f /etc/os-release && kuda build -o /workspace/proj/outbin /workspace/proj/main.kd 2>&1 && /workspace/proj/outbin && echo VM_VOL_DONE > /workspace/proj/result.txt\"]}]}"
+        let kv_st = http_post(s36_ep, b"/api/v1/jobs/submit", b"", b"", kv_job, &mut out_n)
+        if kv_st != 200 || !b_has(g_e2e_body[0..out_n], b"K8D_VM_VOL_KUDA_OK") {
+            let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 36e vm kuda vol job got {} body={}", kv_st, str.from_bytes(g_e2e_body[0..out_n])); return 614
+        }
+        var kv_g: [6]str = ["vol", "get", "kuda-vm-vol", "result.txt", "--server", s36_ep]
+        if run_bin(k8d, kv_g[0..6], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"VM_VOL_DONE") {
+            let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 36e vol get result.txt failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 615
+        }
+    }
+
     if run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"gracefully") {
         kill_all_bg(); eprintln("FAIL: 36 graceful down failed"); return 611
     }
