@@ -406,7 +406,7 @@ func ExecViaCellsVM(
 }
 
 // CellsZygoteShutdown terminates the persistent warm cells-zygote worker.
-func CellsZygoteShutdown() uses /fs:rw, /proc:exec {
+func CellsZygoteShutdown() uses /fs:rw, /proc:exec, /clock:ro {
     dp_zygote_fail_all_inflight()
     if g_zygote_in_fd >= 0 { fs.close(g_zygote_in_fd); g_zygote_in_fd = -1 }
     if g_zygote_out_fd >= 0 { fs.close(g_zygote_out_fd); g_zygote_out_fd = -1 }

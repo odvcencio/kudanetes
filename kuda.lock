@@ -112,7 +112,7 @@ version = "0.21.0"
 source = "root"
 commit = ""
 manifest_sha256 = "0bb5be3b80b2627876e6aede98022d4a2ef25259b8a960f4686c41002e11e24d"
-tree_sha256 = "196a3a237fd19fc04fa3eb11549d03e40c93eaddc10d4dddf382044d33641b8e"
+tree_sha256 = "0850145b8fb9673d8448e1120cb0ec3eb25da11a21f0990695a68e318d4286ff"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
@@ -135,7 +135,7 @@ unsafe_rows = []
 "cluster/k8s_import.kd" = "72e8191d6edee0310a441c565677aa281367946fc56daaa16f006b15964b137d"
 "cluster/kudlet.kd" = "874076cb95f8c3609e50c8cf4ed478f14664f1a117439f988d1b2d6e84faaa15"
 "cluster/manifests.kd" = "8e375ca96416d0eafecb50e7a9d929419a0b104ed8c4c0dd64bc7257eca0e26c"
-"cluster/mcp.kd" = "306706a72f66258c4127dfe748765b691fa7a72d290df779fca48880a9256a97"
+"cluster/mcp.kd" = "a55e7b7cb238a11bdaaea4c1cee0f9301eca2664f574b37b0d69846389bcb6df"
 "cluster/mesh.kd" = "4c90fa0e6cceb7c9a3b1654873b1ec973b8ce17434cf8ad07d10a9df2e1796d1"
 "cluster/metrics.kd" = "a64647a4901b1cfe4bb9baeaa845ad7d00f1a4cff5e2a6f1ee792f6757089cf2"
 "cluster/oci.kd" = "168539e5f62d736103fd8a2c848e033f482cdb4aeefc64ddb243a9a48a708c53"
@@ -152,15 +152,15 @@ unsafe_rows = []
 "cluster/svc_mesh.kd" = "05d6ed181f13eeaaf5c0cd6c389cf61a52efaf5df5ece89f524add74e6ba94e8"
 "cluster/tar_pack.kd" = "622e1b8454cb903afabc8b171b3e5aa735dc2e8ee7145c78674c308a4d68bc93"
 "cluster/tokens.kd" = "0a091cac4d8a73d16666b7cf19571e09b83a41e0ecbc1d362ffb2c7215407eed"
-"cluster/ui_view.kd" = "4588c631ba0342970a1b4a99a8007fb7e1a115dbe3a4abd70bbe20dcb4cdd191"
+"cluster/ui_view.kd" = "baab276aba523d03c2ba0c6f22d07320a82a168a1c2782ec1cf54a8f505dd2d3"
 "cluster/v21_http.kd" = "09654126f26e3fa240ae16078b83a4da142967ff2ae7f936b3359a732a59e89b"
 "cluster/vault.kd" = "6e1cbad4957ff5323e2efe1e5b72a20c13a44e51b6590b2ee7f7dfd186157224"
 "cluster/volumes.kd" = "a8b9a296c3c92c7b5014bb8486d7954190d126e344f8aa034908135cf0694474"
 "cluster/webhooks.kd" = "b4ca911368787ea153b6a30d16ee2c995164e9ef0b44cd52bad2b3ecf6c91880"
 "cmd/kudanetes/main.kd" = "f4c33ddf324ad4af7d3d9d62b74838791b20fcb6369204f01be87f391556f218"
 "cmd/kudanetes/v21_cli.kd" = "f35dff9727f920b0c016e5e915a0b6dca4164c0f1309189e3efe1ee16e42985d"
-"tests/e2e_suite.kd" = "7c4c7a2c36b4a0e091416ec7c4a1664ad40815a82ff2d66af01a48d54293553a"
-"tests/unit_suite.kd" = "1d7761935b943e501bf9543a3efc5f454889e1d9efc123223c74e0334a359744"
+"tests/e2e_suite.kd" = "83f3e5193bb238ad975e952810a11ce98e95944af6044852bab8980688f4ec3f"
+"tests/unit_suite.kd" = "c57fb812cde32e56ef5869bd83018d171cb82499ba897f0f236b183f5aeb574d"
 "tests/verify_ingress.kd" = "bdbe150b5af3c40c612e2838863ef89ca4fd8ca1300bf6b6beb8fdeebdf9ddcf"
 
 [[package]]
