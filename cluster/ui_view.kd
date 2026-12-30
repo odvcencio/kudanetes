@@ -1,14 +1,14 @@
 // Shimu-powered SSR + partial-navigation Web UI for standalone Kudanetes (k8d).
 // Supports full HTML documents and `X-Shimu-Nav: 1` partial fragments across
-// /ui, /ui/actors, /ui/jobs, /ui/registry, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via x.web.
+// /ui, /ui/actors, /ui/jobs, /ui/registry, /ui/gateways, /ui/mcp, and /ui/events with strict escaping via std.web.
 pkg cluster
 
 import (
     deltadb.storage
     shimu.web.nav
-    shimu.web.style
+    shimu.examples.facet.style
     std.json
-    x.web
+    std.web
 )
 
 var g_k8d_ui_css: [16384]u8
