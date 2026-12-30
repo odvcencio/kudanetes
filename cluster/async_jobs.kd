@@ -324,11 +324,13 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
     g_async_jobs[slot_idx].StepIsRem[si] = is_rem
     g_async_jobs[slot_idx].StepStartMs[si] = now_ms
 
-    var eff_iso = str.from_bytes(iso_b[0..iso_n])
+    let jiso = g_async_jobs[slot_idx].Job.Isolation[0..g_async_jobs[slot_idx].Job.IsolationLen]
+    var eff_iso = str.from_bytes(jiso)
     if eff_iso.len == 0 {
-        let jiso = g_async_jobs[slot_idx].Job.Isolation[0..g_async_jobs[slot_idx].Job.IsolationLen]
-        if jiso.len > 0 { eff_iso = str.from_bytes(jiso) }
-        else { eff_iso = "local" }
+        eff_iso = str.from_bytes(iso_b[0..iso_n])
+    }
+    if eff_iso.len == 0 {
+        eff_iso = "local"
     }
 
     var allow_copy: [256]u8

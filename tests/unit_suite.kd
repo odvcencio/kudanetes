@@ -1968,6 +1968,32 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_l")
     let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p0")
     let _ = stdfs.RemoveAll("/tmp/k8d_unit_gpu_ca_p1")
+
+    // 34. Tier-2 VM isolation rank, zygote poll fd helper, and Shimu /ui/functions + /ui/federation pages.
+    if cluster.IsolationRank(b"vm") != 6i32 || cluster.IsolationRank(b"tier2") != 6i32 {
+        return 1618
+    }
+    if cluster.IsolationRank(b"vm") <= cluster.IsolationRank(b"sealed") {
+        return 1619
+    }
+    if cluster.CellsZygoteOutFd() >= 0 {
+        return 1620
+    }
+    var ui_out: [32768]u8
+    var ui_hdr: [1024]u8
+    var ui_hlen: usize = 0
+    let ufn_n = cluster.RenderClusterShimuPage(b"GET /ui/functions HTTP/1.1\r\nHost: x\r\n\r\n", 28, "/ui/functions", &t, ui_out[0..32768], ui_hdr[0..1024], &mut ui_hlen)
+    if ufn_n == 0 || !cluster.BytesHasSub(ui_out[0..ufn_n], b"Cloud Functions") {
+        return 1621
+    }
+    let ufd_n = cluster.RenderClusterShimuPage(b"GET /ui/federation HTTP/1.1\r\nHost: x\r\n\r\n", 29, "/ui/federation", &t, ui_out[0..32768], ui_hdr[0..1024], &mut ui_hlen)
+    if ufd_n == 0 || !cluster.BytesHasSub(ui_out[0..ufd_n], b"Federation &amp; GPUs") {
+        return 1622
+    }
+    let uov_n = cluster.RenderClusterShimuPage(b"GET /ui HTTP/1.1\r\nHost: x\r\n\r\n", 18, "/ui", &t, ui_out[0..32768], ui_hdr[0..1024], &mut ui_hlen)
+    if uov_n == 0 || !cluster.BytesHasSub(ui_out[0..uov_n], b"cells-zygote:") || !cluster.BytesHasSub(ui_out[0..uov_n], b"Reactor:") {
+        return 1623
+    }
     return 0
 }
 
