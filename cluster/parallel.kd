@@ -153,6 +153,69 @@ func StartLocalAsync(
         return rc == 0
     }
 
+    if isolation == "vm" || isolation == "tier2" {
+        var cbin_b: [512]u8
+        let cbin = FindCellsCliBin(cbin_b[0..512])
+        if cbin.len == 0 { return false }
+        var abs_out_b: [1024]u8
+        var eff_out = out_path
+        if eff_out.len > 0 && eff_out.as_bytes()[0] != 47u8 {
+            var cwd_b: [512]u8
+            let cwd_s = proc.cell_here(cwd_b[0..512])
+            if cwd_s.len > 0 {
+                var op = c_copy(abs_out_b[0..1024], cwd_s.as_bytes())
+                if op > 0 && abs_out_b[op - 1] != 47u8 && op < 1024 {
+                    abs_out_b[op] = 47u8
+                    op = op + 1
+                }
+                op = op + c_copy(abs_out_b[op..1024], eff_out.as_bytes())
+                eff_out = str.from_bytes(abs_out_b[0..op])
+            }
+        }
+        var cargs: [40]str
+        var ac = 0usize
+        cargs[ac] = "run"; ac = ac + 1
+        cargs[ac] = "--tier=2"; ac = ac + 1
+        cargs[ac] = "--min-tier=2"; ac = ac + 1
+        if airgap { cargs[ac] = "--network=none"; ac = ac + 1 }
+        else { cargs[ac] = "--network=host"; ac = ac + 1 }
+        cargs[ac] = "--"; ac = ac + 1
+        for i in 0usize..argv.len {
+            if ac < 40 { cargs[ac] = argv[i]; ac = ac + 1 }
+        }
+        var vm_env: [4]str
+        var vm_ec: usize = 0
+        vm_env[vm_ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; vm_ec = vm_ec + 1
+        var vm_home_b: [512]u8
+        let vm_home = os.env("HOME") ?? ""
+        if vm_home.len > 0 {
+            var vp = c_copy(vm_home_b[0..512], b"HOME=")
+            vp = vp + c_copy(vm_home_b[vp..512], vm_home.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_home_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        var vm_k_b: [512]u8
+        let vm_k = os.env("CELLS_VM_KERNEL") ?? ""
+        if vm_k.len > 0 {
+            var vp = c_copy(vm_k_b[0..512], b"CELLS_VM_KERNEL=")
+            vp = vp + c_copy(vm_k_b[vp..512], vm_k.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_k_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        var vm_i_b: [512]u8
+        let vm_i = os.env("CELLS_GUEST_INIT_BIN") ?? ""
+        if vm_i.len > 0 {
+            var vp = c_copy(vm_i_b[0..512], b"CELLS_GUEST_INIT_BIN=")
+            vp = vp + c_copy(vm_i_b[vp..512], vm_i.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_i_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        let pr = proc.start(cbin, cargs[0..ac], vm_env[0..vm_ec], ws, "/dev/null", eff_out, eff_out)
+        if pr.err == 0 && pr.val > 0 {
+            var pb: [32]u8
+            let _ = fs.write_file(pid_path, fmt_u64(pr.val as u64, pb[0..32]))
+            return true
+        }
+        return false
+    }
+
     if isolation == "cells" || isolation == "cell" {
         var zreq_id = 0u64
         if CellsZygoteSubmitAsync(cluster_dir, actor_id, ws, argv, extra_env, airgap, &mut zreq_id) {
@@ -305,6 +368,7 @@ func PollLocalAsync(
     let rc_path = par_path(base, ".job.rc", g_par_p1[0..512])
     let out_path = par_path(base, ".job.out", g_par_p2[0..512])
     let pid_path = par_path(base, ".job.pid", g_par_p3[0..512])
+    let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])
     var zreq_b: [512]u8
     let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
     if fs.exists(zreq_path) {
@@ -342,7 +406,7 @@ func PollLocalAsync(
         *done_out = true
         return true
     }
-    if fs.exists(pid_path) {
+    if !fs.exists(cid_path) && fs.exists(pid_path) {
         var pb: [32]u8
         let pn = read_file_bytes(pid_path, pb[0..32])
         if pn > 0 {
@@ -416,7 +480,7 @@ func KillLocalAsync(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec, /
         }
         fs.unlink(cid_path)
     }
-    if fs.exists(pid_path) {
+    if !fs.exists(cid_path) && fs.exists(pid_path) {
         var pb: [32]u8
         let pn = read_file_bytes(pid_path, pb[0..32])
         if pn > 0 {

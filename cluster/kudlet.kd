@@ -1140,6 +1140,9 @@ func ExecInActorWithSecrets(
     } else if eff_iso == "cell" {
         ran_special = true
         eff_rc = ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+    } else if eff_iso == "vm" || eff_iso == "tier2" {
+        ran_special = true
+        eff_rc = ExecViaCellsVM(argv, extra_env[0..ec], airgap, out_buf, out_len)
     } else if eff_iso == "cells" {
         ran_special = true
         eff_rc = exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)

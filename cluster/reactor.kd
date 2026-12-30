@@ -13,6 +13,8 @@ import (
 const MAX_PARKED_CONNS: usize = 32
 const REACTOR_KIND_JOB: u8 = 0
 const REACTOR_KIND_FN: u8 = 1
+const REACTOR_KIND_STREAM: u8 = 2
+const REACTOR_KIND_LOG_STREAM: u8 = 3
 
 struct ParkedConnMeta {
     InUse: bool,
@@ -52,14 +54,36 @@ struct ParkedFnMeta {
     SecValCount: usize,
 }
 
+struct ParkedStreamMeta {
+    ChildPid: i32,
+    OutFd: i32,
+    FnIdx: usize,
+    RevIdx: usize,
+    StartNs: u64,
+    StartMs: i64,
+    WasCold: bool,
+    RunID: [64]u8,
+    RunIDLen: usize,
+    StepFilter: [128]u8,
+    StepFilterLen: usize,
+    LastHash: u64,
+}
+
 var g_parked: [32]ParkedConnMeta
 var g_parked_fn: [32]ParkedFnMeta
+var g_parked_stream: [32]ParkedStreamMeta
 var g_parked_tls: [32]tls.Conn
 var g_reactor_completed: u64 = 0u64
 var g_reactor_timeouts: u64 = 0u64
 var g_reactor_resp: [131072]u8
 var g_reactor_hdr: [1024]u8
 var g_reactor_fn_hdr: [512]u8
+var g_reactor_chunk: [16384]u8
+var g_reactor_sse_buf: [40960]u8
+var g_reactor_chdr: [32]u8
+var g_reactor_spfd: [1]i32
+var g_reactor_spev: [1]u16
+var g_reactor_spout: [1]u16
 
 // ReactorSlotGate verifies active parked slots remain strictly below max_slots.
 func ReactorSlotGate(active: u64, max_slots: u64) -> bool {
@@ -78,6 +102,27 @@ func ReactorStats(mut active_out: &mut u64, mut completed_out: &mut u64, mut tim
     *active_out = ReactorActiveCount() as u64
     *completed_out = g_reactor_completed
     *timeouts_out = g_reactor_timeouts
+}
+
+func ReactorCollectPollFds(mut fds: []mut i32, mut evs: []mut u16, mut nfds: &mut usize) {
+    for i in 0usize..MAX_PARKED_CONNS {
+        if *nfds >= fds.len || *nfds >= evs.len { break }
+        if g_parked[i].InUse && g_parked[i].Kind == REACTOR_KIND_STREAM && g_parked_stream[i].OutFd >= 0 {
+            fds[*nfds] = g_parked_stream[i].OutFd
+            evs[*nfds] = 1u16
+            *nfds = *nfds + 1
+        }
+    }
+}
+
+func ReactorNeedsFastTick() -> bool {
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { continue }
+        if g_parked[i].Kind == REACTOR_KIND_JOB { return true }
+        if g_parked[i].Kind == REACTOR_KIND_LOG_STREAM { return true }
+        if g_parked[i].Kind == REACTOR_KIND_FN && !g_parked_fn[i].UsesZygote { return true }
+    }
+    return false
 }
 
 func ReactorPark(
@@ -187,6 +232,226 @@ func reactor_write_bytes_and_close(slot: usize, status: usize, mime: []u8, extra
     g_parked[slot].RunIDLen = 0
 }
 
+func reactor_write_raw_conn(slot: usize, data: []u8) -> bool uses /net:rw, /clock:ro {
+    if data.len == 0 { return true }
+    let conn = g_parked[slot].Fd
+    if g_parked[slot].IsTls {
+        var off = 0usize
+        while off < data.len {
+            var end = off + 16384usize
+            if end > data.len { end = data.len }
+            let wr = tls.Write(&mut g_parked_tls[slot], conn, data[off..end])
+            if wr.err != 0 { return false }
+            off = end
+        }
+        return true
+    }
+    let wr = net.write_timeout(conn, data, 5000u32)
+    return wr.err == 0 && wr.val == data.len
+}
+
+func reactor_fmt_hex(val: usize, mut dst: []mut u8) -> usize {
+    let hex = b"0123456789abcdef"
+    if val == 0 {
+        dst[0] = 48u8
+        return 1
+    }
+    var tmp: [16]u8
+    var n = 0usize
+    var x = val
+    while x > 0 {
+        tmp[n] = hex[x & 15]
+        x = x >> 4
+        n = n + 1
+    }
+    var p = 0usize
+    while n > 0 {
+        n = n - 1
+        dst[p] = tmp[n]
+        p = p + 1
+    }
+    return p
+}
+
+func reactor_write_chunk(slot: usize, data: []u8) -> bool uses /net:rw, /clock:ro {
+    if data.len == 0 { return true }
+    var n = reactor_fmt_hex(data.len, g_reactor_chdr[0..32])
+    g_reactor_chdr[n] = 13u8; n = n + 1
+    g_reactor_chdr[n] = 10u8; n = n + 1
+    if !reactor_write_raw_conn(slot, g_reactor_chdr[0..n]) { return false }
+    if !reactor_write_raw_conn(slot, data) { return false }
+    return reactor_write_raw_conn(slot, b"\r\n")
+}
+
+func reactor_close_slot(slot: usize) uses /net:rw, /clock:ro {
+    let conn = g_parked[slot].Fd
+    if conn >= 0 {
+        if g_parked[slot].IsTls {
+            tls.Close(&mut g_parked_tls[slot], conn)
+        }
+        net.close(conn)
+    }
+    g_parked[slot].InUse = false
+    g_parked[slot].Fd = -1i32
+    g_parked[slot].IsTls = false
+    g_parked[slot].RunIDLen = 0
+}
+
+func reactor_finish_chunked(slot: usize) uses /net:rw, /clock:ro {
+    let _ = reactor_write_raw_conn(slot, b"0\r\n\r\n")
+    reactor_close_slot(slot)
+}
+
+func reactor_format_sse_event(event_name: []u8, payload: []u8, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, b"event: ")
+    p = p + c_copy(dst[p..dst.len], event_name)
+    p = p + c_copy(dst[p..dst.len], b"\n")
+    var i = 0usize
+    var ls = 0usize
+    while i <= payload.len && p + 8 < dst.len {
+        let at_end = i == payload.len
+        let is_nl = !at_end && payload[i] == 10u8
+        if is_nl || (at_end && i > ls) {
+            var le = i
+            if le > ls && payload[le - 1] == 13u8 { le = le - 1 }
+            p = p + c_copy(dst[p..dst.len], b"data: ")
+            p = p + c_copy(dst[p..dst.len], payload[ls..le])
+            p = p + c_copy(dst[p..dst.len], b"\n")
+            ls = i + 1
+        }
+        i = i + 1
+    }
+    if p < dst.len { dst[p] = 10u8; p = p + 1 }
+    return p
+}
+
+func reactor_fnv1a(data: []u8) -> u64 {
+    var h: u64 = 14695981039346656037u64
+    for i in 0usize..data.len {
+        h = (h ^ (data[i] as u64)) * 1099511628211u64
+    }
+    return h
+}
+
+func ReactorParkStream(
+    conn: i32,
+    is_tls: bool,
+    tls_src: &tls.Conn,
+    extra_hdrs: []u8,
+    child_pid: i32,
+    out_fd: i32,
+    fn_idx: usize,
+    rev_idx: usize,
+    was_cold: bool,
+    start_ns: u64,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> bool uses /net:rw, /clock:ro {
+    let active = ReactorActiveCount() as u64
+    if !ReactorSlotGate(active, MAX_PARKED_CONNS as u64) { return false }
+    var slot = -1i32
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { slot = i as i32; break }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_parked[idx].InUse = true
+    g_parked[idx].Fd = conn
+    g_parked[idx].IsTls = is_tls
+    if is_tls { g_parked_tls[idx] = *tls_src }
+    g_parked[idx].Kind = REACTOR_KIND_STREAM
+    g_parked[idx].RunIDLen = 0
+    g_parked[idx].StartMs = now_ms
+    var eff_to = timeout_ms
+    if eff_to <= 0i64 { eff_to = 60000i64 }
+    g_parked[idx].DeadlineMs = now_ms + eff_to
+    g_parked_stream[idx].ChildPid = child_pid
+    g_parked_stream[idx].OutFd = out_fd
+    g_parked_stream[idx].FnIdx = fn_idx
+    g_parked_stream[idx].RevIdx = rev_idx
+    g_parked_stream[idx].StartNs = start_ns
+    g_parked_stream[idx].StartMs = now_ms
+    g_parked_stream[idx].WasCold = was_cold
+    g_parked_stream[idx].RunIDLen = 0
+    g_parked_stream[idx].StepFilterLen = 0
+    g_parked_stream[idx].LastHash = 0u64
+
+    var n = http.Head(g_reactor_hdr[0..1024], 200usize, extra_hdrs)
+    n = n + c_copy(g_reactor_hdr[n..1024], b"Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    if !reactor_write_raw_conn(idx, g_reactor_hdr[0..n]) {
+        g_parked[idx].InUse = false
+        g_parked[idx].Fd = -1i32
+        g_parked[idx].IsTls = false
+        return false
+    }
+    return true
+}
+
+func ReactorParkLogStream(
+    conn: i32,
+    is_tls: bool,
+    tls_src: &tls.Conn,
+    run_id: []u8,
+    step_filter: []u8,
+    now_ms: i64,
+    timeout_ms: i64,
+) -> bool uses /net:rw, /clock:ro {
+    let active = ReactorActiveCount() as u64
+    if !ReactorSlotGate(active, MAX_PARKED_CONNS as u64) { return false }
+    var slot = -1i32
+    for i in 0usize..MAX_PARKED_CONNS {
+        if !g_parked[i].InUse { slot = i as i32; break }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_parked[idx].InUse = true
+    g_parked[idx].Fd = conn
+    g_parked[idx].IsTls = is_tls
+    if is_tls { g_parked_tls[idx] = *tls_src }
+    g_parked[idx].Kind = REACTOR_KIND_LOG_STREAM
+    g_parked[idx].RunIDLen = c_copy(g_parked[idx].RunID[0..64], run_id)
+    g_parked[idx].StartMs = now_ms
+    var eff_to = timeout_ms
+    if eff_to <= 0i64 { eff_to = 120000i64 }
+    g_parked[idx].DeadlineMs = now_ms + eff_to
+    g_parked_stream[idx].ChildPid = -1i32
+    g_parked_stream[idx].OutFd = -1i32
+    g_parked_stream[idx].RunIDLen = c_copy(g_parked_stream[idx].RunID[0..64], run_id)
+    g_parked_stream[idx].StepFilterLen = c_copy(g_parked_stream[idx].StepFilter[0..128], step_filter)
+    g_parked_stream[idx].LastHash = 0u64
+
+    var n = http.Head(g_reactor_hdr[0..1024], 200usize, b"")
+    n = n + c_copy(g_reactor_hdr[n..1024], b"Content-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+    if !reactor_write_raw_conn(idx, g_reactor_hdr[0..n]) {
+        g_parked[idx].InUse = false
+        g_parked[idx].Fd = -1i32
+        g_parked[idx].IsTls = false
+        return false
+    }
+    return true
+}
+
+func reactor_cancel_stream(slot: usize) uses /fs:rw, /proc:exec {
+    if g_parked_stream[slot].OutFd >= 0 {
+        fs.close(g_parked_stream[slot].OutFd)
+        g_parked_stream[slot].OutFd = -1i32
+    }
+    if g_parked_stream[slot].ChildPid > 0 {
+        let _ = proc.kill(g_parked_stream[slot].ChildPid, 9i32)
+        var ec = 0i32
+        for _ in 0usize..20 {
+            let wr = proc.wait_nb(g_parked_stream[slot].ChildPid, &mut ec)
+            if wr.err != 0 || wr.val { break }
+            clock.sleep_ms(1u32)
+        }
+        g_parked_stream[slot].ChildPid = -1i32
+    }
+    let idx = g_parked_stream[slot].FnIdx
+    if idx < MAX_FUNCTIONS && g_funcs[idx].ActiveConcurrency > 0 {
+        g_funcs[idx].ActiveConcurrency = g_funcs[idx].ActiveConcurrency - 1
+    }
+}
+
 func reactor_write_and_close(slot: usize, status: usize, body: []u8) uses /net:rw, /clock:ro {
     reactor_write_bytes_and_close(slot, status, b"application/json", b"", body)
 }
@@ -197,8 +462,15 @@ func ReactorShutdownAll() uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
         if !g_parked[i].InUse { continue }
         if g_parked[i].Kind == REACTOR_KIND_FN {
             FnCancelAsync(&mut g_parked_fn[i])
+            reactor_write_and_close(i, 503usize, b"{\"error\":\"server shutting down\"}")
+        } else if g_parked[i].Kind == REACTOR_KIND_STREAM {
+            reactor_cancel_stream(i)
+            reactor_finish_chunked(i)
+        } else if g_parked[i].Kind == REACTOR_KIND_LOG_STREAM {
+            reactor_finish_chunked(i)
+        } else {
+            reactor_write_and_close(i, 503usize, b"{\"error\":\"server shutting down\"}")
         }
-        reactor_write_and_close(i, 503usize, b"{\"error\":\"server shutting down\"}")
     }
 }
 
@@ -207,6 +479,125 @@ func ReactorPump(cluster_dir: str, t: &mut Tables, now_ms: i64) -> usize uses /f
     var flushed = 0usize
     for i in 0usize..MAX_PARKED_CONNS {
         if !g_parked[i].InUse { continue }
+        if g_parked[i].Kind == REACTOR_KIND_STREAM {
+            if now_ms >= g_parked[i].DeadlineMs {
+                reactor_cancel_stream(i)
+                let _ = reactor_write_chunk(i, b"event: error\ndata: {\"error\":\"stream timeout\"}\n\n")
+                reactor_finish_chunked(i)
+                g_reactor_timeouts = g_reactor_timeouts + 1u64
+                flushed = flushed + 1
+                continue
+            }
+            var client_ok = true
+            var eof = false
+            while g_parked_stream[i].OutFd >= 0 && client_ok {
+                g_reactor_spfd[0] = g_parked_stream[i].OutFd
+                g_reactor_spev[0] = 1u16
+                g_reactor_spout[0] = 0u16
+                let pr = net.poll(g_reactor_spfd[..], g_reactor_spev[..], g_reactor_spout[..], 0u32)
+                if pr.err != 0 || pr.val == 0 { break }
+                let rev = g_reactor_spout[0]
+                if (rev & 1u16) == 0u16 && (rev & 56u16) != 0u16 {
+                    fs.close(g_parked_stream[i].OutFd)
+                    g_parked_stream[i].OutFd = -1i32
+                    eof = true
+                    break
+                }
+                let rr = fs.read_fd(g_parked_stream[i].OutFd, g_reactor_chunk[0..g_reactor_chunk.len])
+                if rr.err != 0 || rr.val == 0 {
+                    fs.close(g_parked_stream[i].OutFd)
+                    g_parked_stream[i].OutFd = -1i32
+                    eof = true
+                    break
+                }
+                let sn = reactor_format_sse_event(b"stdout", g_reactor_chunk[0..rr.val], g_reactor_sse_buf[0..g_reactor_sse_buf.len])
+                if !reactor_write_chunk(i, g_reactor_sse_buf[0..sn]) {
+                    client_ok = false
+                    break
+                }
+            }
+            if !client_ok {
+                reactor_cancel_stream(i)
+                reactor_close_slot(i)
+                g_reactor_completed = g_reactor_completed + 1u64
+                flushed = flushed + 1
+                continue
+            }
+            var rc = 0i32
+            var exited = g_parked_stream[i].ChildPid <= 0
+            if !exited {
+                let wr = proc.wait_nb(g_parked_stream[i].ChildPid, &mut rc)
+                if wr.err != 0 || wr.val {
+                    exited = true
+                    g_parked_stream[i].ChildPid = -1i32
+                }
+            }
+            if exited && (g_parked_stream[i].OutFd < 0 || eof) {
+                let dur_us = (clock.mono_ns() - g_parked_stream[i].StartNs) / 1000u64
+                let fidx = g_parked_stream[i].FnIdx
+                let ridx = g_parked_stream[i].RevIdx
+                if fidx < MAX_FUNCTIONS {
+                    if g_funcs[fidx].ActiveConcurrency > 0 { g_funcs[fidx].ActiveConcurrency = g_funcs[fidx].ActiveConcurrency - 1 }
+                    if g_parked_stream[i].WasCold { g_funcs[fidx].ColdStarts = g_funcs[fidx].ColdStarts + 1u64 }
+                    g_funcs[fidx].InvocationsTotal = g_funcs[fidx].InvocationsTotal + 1u64
+                    if ridx < MAX_FN_REVISIONS { g_funcs[fidx].Revs[ridx].Invocations = g_funcs[fidx].Revs[ridx].Invocations + 1u64 }
+                    g_funcs[fidx].LastInvokeMs = now_ms
+                    if rc != 0 { g_funcs[fidx].ErrorsTotal = g_funcs[fidx].ErrorsTotal + 1u64 }
+                    g_fn_last_dur_us = dur_us
+                    MarkServerDirty(true, true)
+                }
+                var nb: [32]u8
+                var ep = c_copy(g_reactor_sse_buf[0..256], b"event: done\ndata: {\"exit_code\":")
+                ep = ep + c_copy(g_reactor_sse_buf[ep..256], fmt_i64(rc as i64, nb[0..32]))
+                ep = ep + c_copy(g_reactor_sse_buf[ep..256], b",\"duration_us\":")
+                ep = ep + c_copy(g_reactor_sse_buf[ep..256], fmt_u64(dur_us, nb[0..32]))
+                ep = ep + c_copy(g_reactor_sse_buf[ep..256], b"}\n\n")
+                let _ = reactor_write_chunk(i, g_reactor_sse_buf[0..ep])
+                reactor_finish_chunked(i)
+                g_reactor_completed = g_reactor_completed + 1u64
+                flushed = flushed + 1
+            }
+            continue
+        }
+        if g_parked[i].Kind == REACTOR_KIND_LOG_STREAM {
+            if now_ms >= g_parked[i].DeadlineMs {
+                let _ = reactor_write_chunk(i, b"event: done\ndata: {\"status\":\"timeout\"}\n\n")
+                reactor_finish_chunked(i)
+                g_reactor_timeouts = g_reactor_timeouts + 1u64
+                flushed = flushed + 1
+                continue
+            }
+            let rid = g_parked_stream[i].RunID[0..g_parked_stream[i].RunIDLen]
+            let sid = g_parked_stream[i].StepFilter[0..g_parked_stream[i].StepFilterLen]
+            let ln = WriteJobLogsJSON(t, rid, sid, g_reactor_resp[0..g_reactor_resp.len])
+            let lh = reactor_fnv1a(g_reactor_resp[0..ln])
+            if lh != g_parked_stream[i].LastHash {
+                g_parked_stream[i].LastHash = lh
+                let sn = reactor_format_sse_event(b"log", g_reactor_resp[0..ln], g_reactor_sse_buf[0..g_reactor_sse_buf.len])
+                if !reactor_write_chunk(i, g_reactor_sse_buf[0..sn]) {
+                    reactor_close_slot(i)
+                    g_reactor_completed = g_reactor_completed + 1u64
+                    flushed = flushed + 1
+                    continue
+                }
+            }
+            let rrow = FindRowByKey(t.WorkflowRuns, rid)
+            if rrow >= 0 {
+                var st_b: [32]u8
+                let st_n = storage.TblGetCell(rrow, 3, st_b[0..32])
+                let st_s = st_b[0..st_n]
+                if c_eq(st_s, b"ok") || c_eq(st_s, b"domain_failed") || c_eq(st_s, b"cancelled") {
+                    var dp = c_copy(g_reactor_sse_buf[0..256], b"event: done\ndata: {\"status\":\"")
+                    dp = dp + c_copy(g_reactor_sse_buf[dp..256], st_s)
+                    dp = dp + c_copy(g_reactor_sse_buf[dp..256], b"\"}\n\n")
+                    let _ = reactor_write_chunk(i, g_reactor_sse_buf[0..dp])
+                    reactor_finish_chunked(i)
+                    g_reactor_completed = g_reactor_completed + 1u64
+                    flushed = flushed + 1
+                }
+            }
+            continue
+        }
         if g_parked[i].Kind == REACTOR_KIND_FN {
             if now_ms >= g_parked[i].DeadlineMs {
                 FnCancelAsync(&mut g_parked_fn[i])

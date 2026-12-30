@@ -129,6 +129,48 @@ func v21_handle_functions(
         var cold = false
         var dur_ms = 0i64
         var out_len = 0usize
+        let stream_q = gw_query_param(req.target, b"stream")
+        let accept_h = gw_req_header(req_buf, req.headersOff, b"Accept")
+        let want_stream = c_eq(stream_q, b"1") || c_eq(stream_q, b"true") || BytesHasSub(accept_h, b"text/event-stream")
+        if want_stream && ReactorActiveCount() < MAX_PARKED_CONNS {
+            var s_fn_idx: usize = 0
+            var s_rev_idx: usize = 0
+            var s_cold = false
+            var s_start_ns: u64 = 0u64
+            var s_pid: i32 = -1i32
+            var s_fd: i32 = -1i32
+            let src = FnStartStreamAsync(
+                cluster_dir, t, name_b[0..name_n], meth, path_b[0..path_n],
+                ce_type, ce_src, ce_id, req.body, now_ms,
+                rev_b[0..48], &mut rev_n, &mut s_fn_idx, &mut s_rev_idx,
+                &mut s_cold, &mut s_start_ns, &mut s_pid, &mut s_fd,
+                g_v21_out[0..g_v21_out.len], &mut out_len,
+            )
+            if src == 0 {
+                var hp = c_copy(g_v21_hdr[0..512], b"X-K8d-Function: ")
+                hp = hp + c_copy(g_v21_hdr[hp..512], name_b[0..name_n])
+                hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Revision: ")
+                hp = hp + c_copy(g_v21_hdr[hp..512], rev_b[0..rev_n])
+                hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Stream: true\r\n")
+                if ReactorParkStream(conn, g_srv_is_tls, &g_srv_tls, g_v21_hdr[0..hp], s_pid, s_fd, s_fn_idx, s_rev_idx, s_cold, s_start_ns, now_ms, 60000i64) {
+                    *parked_out = true
+                    return true
+                }
+                if s_fd >= 0 { fs.close(s_fd) }
+                if s_pid > 0 { let _ = proc.kill(s_pid, 9i32) }
+                if s_fn_idx < MAX_FUNCTIONS && g_funcs[s_fn_idx].ActiveConcurrency > 0 {
+                    g_funcs[s_fn_idx].ActiveConcurrency = g_funcs[s_fn_idx].ActiveConcurrency - 1
+                }
+            } else {
+                let hp = fn_format_headers(name_b[0..name_n], rev_b[0..rev_n], false, 0i64, 0u64, 0u64, g_v21_hdr[0..512])
+                if src == -1 {
+                    let _ = gw_send_json(conn, 404, g_v21_hdr[0..hp], b"{\"error\":\"function not found\"}")
+                } else {
+                    let _ = gw_send_json(conn, 500, g_v21_hdr[0..hp], g_v21_out[0..out_len])
+                }
+                return true
+            }
+        }
         if ReactorActiveCount() < MAX_PARKED_CONNS {
             let arc = FnStartAsync(
                 cluster_dir, t, name_b[0..name_n], meth, path_b[0..path_n],

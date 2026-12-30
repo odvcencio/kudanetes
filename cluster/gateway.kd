@@ -27,6 +27,33 @@ var g_srv_is_tls: bool = false
 var g_srv_mtls_only: bool = false
 var g_srv_no_mtls: bool = false
 var g_srv_shutdown: bool = false
+var g_srv_dirty_db: bool = false
+var g_srv_dirty_fns: bool = false
+var g_srv_last_flush_ms: i64 = 0
+var g_srv_pfds: [48]i32
+var g_srv_pev: [48]u16
+var g_srv_pout: [48]u16
+
+func MarkServerDirty(db: bool, fns: bool) {
+    if db { g_srv_dirty_db = true }
+    if fns { g_srv_dirty_fns = true }
+}
+
+func FlushServerDirty(cluster_dir: str, force: bool, now_ms: i64) uses /fs:rw {
+    if !g_srv_dirty_db && !g_srv_dirty_fns { return }
+    if !force && g_srv_last_flush_ms > 0i64 && (now_ms - g_srv_last_flush_ms) < 250i64 {
+        return
+    }
+    if g_srv_dirty_fns {
+        let _ = SaveFunctions(cluster_dir)
+        g_srv_dirty_fns = false
+    }
+    if g_srv_dirty_db {
+        let _ = Save(cluster_dir)
+        g_srv_dirty_db = false
+    }
+    g_srv_last_flush_ms = now_ms
+}
 var g_srv_peer_cn: [256]u8
 var g_srv_peer_cn_len: usize = 0
 var g_srv_peer_issuer_cn: [256]u8
@@ -1341,6 +1368,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
     }
     println("kudanetes control plane: http://{}", listen_addr)
     g_srv_shutdown = false
+    g_srv_dirty_db = false
+    g_srv_dirty_fns = false
+    g_srv_last_flush_ms = boot_ms
     while !g_srv_shutdown {
         let tick_ms = (clock.wall_ns() / 1000000u64) as i64
         ServerTick(cluster_dir, &mut t, tick_ms)
@@ -1352,11 +1382,58 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = FactotumServerStep(&t)
         }
         let _ = LeasePumpAll(&t, tick_ms)
+        FlushServerDirty(cluster_dir, false, tick_ms)
 
-        var accept_ms = 50u32
-        if p9_enabled || fact_enabled { accept_ms = 10u32 }
-        if ReactorActiveCount() > 0 || CellsZygoteInflightCount() > 0 { accept_ms = 1u32 }
-        let conn = net.accept_timeout(listener.fd, accept_ms) ?? -1i32
+        // Unified single-net.poll() event loop: wakes instantly on HTTP accept,
+        // cells-zygote CELLRSP1, 9P, Factotum, or streaming function stdout pipes.
+        var nfds: usize = 0
+        g_srv_pfds[nfds] = listener.fd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
+        var z_slot: i32 = -1i32
+        let zfd = CellsZygoteOutFd()
+        if zfd >= 0 && nfds < 48 {
+            z_slot = nfds as i32
+            g_srv_pfds[nfds] = zfd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
+        }
+        var p9_slot: i32 = -1i32
+        let p9fd = P9ServerListenFd()
+        if p9_enabled && p9fd >= 0 && nfds < 48 {
+            p9_slot = nfds as i32
+            g_srv_pfds[nfds] = p9fd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
+        }
+        var fac_slot: i32 = -1i32
+        let facfd = FactotumServerListenFd()
+        if fact_enabled && facfd >= 0 && nfds < 48 {
+            fac_slot = nfds as i32
+            g_srv_pfds[nfds] = facfd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
+        }
+        let stream_start = nfds
+        ReactorCollectPollFds(g_srv_pfds[0..48], g_srv_pev[0..48], &mut nfds)
+        for pi in stream_start..nfds { g_srv_pout[pi] = 0u16 }
+
+        var poll_ms: u32 = 50u32
+        if p9_enabled || fact_enabled { poll_ms = 10u32 }
+        if ReactorActiveCount() > 0 || CellsZygoteInflightCount() > 0 { poll_ms = 5u32 }
+        if ReactorNeedsFastTick() { poll_ms = 2u32 }
+        let _ = net.poll(g_srv_pfds[0..nfds], g_srv_pev[0..nfds], g_srv_pout[0..nfds], poll_ms)
+
+        let post_ms = (clock.wall_ns() / 1000000u64) as i64
+        var wake_pump = false
+        if z_slot >= 0 && (g_srv_pout[z_slot as usize] & 57u16) != 0u16 { wake_pump = true }
+        for pi in stream_start..nfds {
+            if (g_srv_pout[pi] & 57u16) != 0u16 { wake_pump = true; break }
+        }
+        if wake_pump {
+            let _ = ReactorPump(cluster_dir, &mut t, post_ms)
+            FlushServerDirty(cluster_dir, false, post_ms)
+        }
+        if p9_slot >= 0 && (g_srv_pout[p9_slot as usize] & 1u16) != 0u16 {
+            let _ = P9ServerStep(cluster_dir, &mut t, post_ms)
+        }
+        if fac_slot >= 0 && (g_srv_pout[fac_slot as usize] & 1u16) != 0u16 {
+            let _ = FactotumServerStep(&t)
+        }
+        if (g_srv_pout[0] & 1u16) == 0u16 { continue }
+        let conn = net.accept_timeout(listener.fd, 0u32) ?? -1i32
         if conn < 0 { continue }
         let req_opt = srv_read_multiplexed_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
         if req_opt.is_none() {
@@ -2859,6 +2936,18 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if (ps == "/api/v1/jobs/logs" || ps == "/api/v1/jobs/status") && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let sid = query_param(req.target, b"step")
+            let fq = query_param(req.target, b"follow")
+            let sq = query_param(req.target, b"stream")
+            let want_follow = c_eq(fq, b"1") || c_eq(fq, b"true") || c_eq(sq, b"1") || c_eq(sq, b"true")
+            if want_follow && rid.len > 0 && ReactorActiveCount() < MAX_PARKED_CONNS {
+                if ReactorParkLogStream(conn, g_srv_is_tls, &g_srv_tls, rid, sid, now_ms, 120000i64) {
+                    g_srv_is_tls = false
+                    g_srv_peer_cn_len = 0
+                    g_srv_peer_issuer_cn_len = 0
+                    g_srv_peer_sha_len = 0
+                    continue
+                }
+            }
             let n = WriteJobLogsJSON(&t, rid, sid, g_http_resp[0..g_http_resp.len])
             let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
         } else if ps == "/api/v1/artifacts" && req.method == http.Method.Get {
@@ -3102,6 +3191,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                     c_eq(iso_s, b"local") ||
                     c_eq(iso_s, b"cells") ||
                     c_eq(iso_s, b"cell") ||
+                    ((c_eq(iso_s, b"vm") || c_eq(iso_s, b"tier2")) && Tier2KvmReady()) ||
                     (c_eq(iso_s, b"oci") && fs.exists("/usr/bin/crun"))
                 if can_park && (!is_parkable_iso || g_job.HasRace || g_job.HasFederation || g_job.BudgetMicros > 0i64 || g_job.ImageLen > 0 || g_job.SecretCount > 0 || has_lim || job_has_step_ns(&g_job)) {
                     can_park = false
@@ -3337,6 +3427,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         gw_close_conn(conn)
     }
     ReactorShutdownAll()
+    FlushServerDirty(cluster_dir, true, (clock.wall_ns() / 1000000u64) as i64)
     let _ = Save(cluster_dir)
     let _ = SaveFunctions(cluster_dir)
     let _ = SaveVolumes(cluster_dir)

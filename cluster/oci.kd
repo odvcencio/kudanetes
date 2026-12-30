@@ -57,7 +57,7 @@ func has_criu() -> bool uses /fs:ro {
     return fs.exists("/usr/sbin/criu") || fs.exists("/usr/bin/criu")
 }
 
-func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exec {
+func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:rw, /env:ro, /proc:exec {
     let has_crun = fs.exists("/usr/bin/crun")
     let has_runsc = find_runsc_bin().len > 0
     let criu_ok = has_criu()
@@ -65,6 +65,7 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     let has_shim = FindCellsShimBin(g_dp_sbin[0..512]).len > 0
     let cells_bin = find_cells_bin()
     let has_cells = has_zygote || has_shim || cells_bin.len > 0
+    let has_tier2_kvm = Tier2KvmReady()
     var dp_mode: []u8 = b"none"
     if has_zygote { dp_mode = b"zygote" }
     else if has_shim { dp_mode = b"shim" }
@@ -113,10 +114,12 @@ func ProbeDoctorJSON(mut dst: []mut u8) -> usize uses /fs:ro, /env:ro, /proc:exe
     json.BoolVal(&mut w, dst, has_overlay)
     json.Key(&mut w, dst, b"kvm")
     json.BoolVal(&mut w, dst, has_kvm)
+    json.Key(&mut w, dst, b"tier2_kvm")
+    json.BoolVal(&mut w, dst, has_tier2_kvm)
     json.Key(&mut w, dst, b"default_isolation")
     json.StrVal(&mut w, dst, def_iso)
     json.Key(&mut w, dst, b"multi_tenant_safe")
-    json.BoolVal(&mut w, dst, has_runsc || has_kvm)
+    json.BoolVal(&mut w, dst, has_runsc || has_tier2_kvm)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos

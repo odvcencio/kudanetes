@@ -1700,6 +1700,10 @@ func P9ServerAddr() -> str {
     return str.from_bytes(g_p9_addr[0..g_p9_addr_len])
 }
 
+func P9ServerListenFd() -> i32 {
+    return g_p9_listen_fd
+}
+
 func P9ServerStart(addr: str) -> bool uses /fs:rw, /net:rw {
     p9_ensure_conns_init()
     if addr.len == 0 { return false }

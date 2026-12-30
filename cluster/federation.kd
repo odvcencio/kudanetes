@@ -63,6 +63,7 @@ var g_fed_pem_tmp: [4096]u8
 
 // IsolationRank orders runtime isolation strength for federated placement checks.
 func IsolationRank(iso: []u8) -> i32 {
+    if c_eq(iso, b"vm") || c_eq(iso, b"tier2") { return 6i32 }
     if c_eq(iso, b"sealed") { return 5i32 }
     if c_eq(iso, b"gvisor") { return 4i32 }
     if c_eq(iso, b"oci") { return 3i32 }

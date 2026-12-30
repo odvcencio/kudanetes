@@ -4333,6 +4333,103 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let _ = proc.kill(ga_p.val, 9i32)
     let _ = proc.kill(gb_p.val, 9i32)
 
+    // 36a-d. Single-net.poll Streaming Reactor (/fn?stream=1, /jobs/logs?follow=1),
+    // Tier-2 KVM microVM job (isolation: "vm"), and enriched Shimu UI routes.
+    let s36_dir = "/tmp/k8d_e2e_v22_wave"
+    let s36_ep = "127.0.0.1:19591"
+    let _ = stdfs.RemoveAll(s36_dir)
+    let _ = fs.mkdir_all(s36_dir)
+    var s36_up: [8]str = ["up", "--detach", "--dir", s36_dir, "--listen", s36_ep, "--no-mtls", "--no-auth"]
+    var s36_dn: [3]str = ["down", "--dir", s36_dir]
+    if run_bin(k8d, s36_up[0..8], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 36 up failed"); return 601
+    }
+
+    // 36a. Streaming Cloud Function SSE chunks arrive BEFORE completion.
+    let sfd_st = http_post(s36_ep, b"/api/v1/functions", b"", b"", b"{\"name\":\"stream-fn\",\"isolation\":\"local\",\"argv\":[\"/bin/sh\",\"-c\",\"echo CHUNK_1; sleep 0.35; echo CHUNK_2\"]}", &mut out_n)
+    if sfd_st != 201 {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36a deploy stream-fn got {}", sfd_st); return 602
+    }
+    let sf_fd = net.dial_timeout(s36_ep, 2000u32) ?? -1i32
+    if sf_fd < 0 {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36a dial stream-fn"); return 603
+    }
+    let st_t0 = clock.mono_ns()
+    let _ = net.write_timeout(sf_fd, b"POST /fn/stream-fn?stream=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", 3000u32)
+    var sbuf: [16384]u8
+    var sgot: usize = 0
+    var first_chunk_ms: u64 = 9999u64
+    var saw_c1 = false
+    while sgot < sbuf.len {
+        let rr = net.read_timeout(sf_fd, sbuf[sgot..sbuf.len], 5000u32)
+        if rr.err != 0 || rr.val == 0 { break }
+        sgot = sgot + rr.val
+        if !saw_c1 && b_has(sbuf[0..sgot], b"CHUNK_1") {
+            saw_c1 = true
+            first_chunk_ms = (clock.mono_ns() - st_t0) / 1000000u64
+        }
+    }
+    net.close(sf_fd)
+    if !saw_c1 || !b_has(sbuf[0..sgot], b"CHUNK_2") || !b_has(sbuf[0..sgot], b"event: done") || first_chunk_ms >= 280u64 {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36a stream-fn bad: c1={} ttfb={}ms body={}", saw_c1, first_chunk_ms, str.from_bytes(sbuf[0..sgot])); return 604
+    }
+
+    // 36b. Streaming job logs (?follow=1) emits SSE log + terminal event: done.
+    let lj_st = http_post(s36_ep, b"/api/v1/jobs/submit?async=1", b"", b"", b"{\"name\":\"log-follow\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"sleep 0.15 && echo FOLLOW_LOG_OK\"]}]}", &mut out_n)
+    if lj_st != 202 {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36b submit async job got {}", lj_st); return 605
+    }
+    var frid_b: [64]u8
+    let frid_n = b_copy(frid_b[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+    let lf_fd = net.dial_timeout(s36_ep, 2000u32) ?? -1i32
+    var lreq: [256]u8
+    var lp = b_copy(lreq[0..256], b"GET /api/v1/jobs/logs?follow=1&run_id=")
+    lp = lp + b_copy(lreq[lp..256], frid_b[0..frid_n])
+    lp = lp + b_copy(lreq[lp..256], b" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    let _ = net.write_timeout(lf_fd, lreq[0..lp], 3000u32)
+    var lgot: usize = 0
+    while lgot < sbuf.len {
+        let rr = net.read_timeout(lf_fd, sbuf[lgot..sbuf.len], 5000u32)
+        if rr.err != 0 || rr.val == 0 { break }
+        lgot = lgot + rr.val
+    }
+    net.close(lf_fd)
+    if !b_has(sbuf[0..lgot], b"event: log") || !b_has(sbuf[0..lgot], b"event: done") || !b_has(sbuf[0..lgot], b"FOLLOW_LOG_OK") {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36b log follow bad: {}", str.from_bytes(sbuf[0..lgot])); return 606
+    }
+
+    // 36c. Live Tier-2 KVM microVM job (isolation: "vm") when host supports it.
+    let doc_st = http_get_st(s36_ep, b"/api/v1/doctor", &mut out_n)
+    if doc_st == 200 && b_has(g_e2e_body[0..out_n], b"\"tier2_kvm\":true") {
+        let vm_st = http_post(s36_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"vm-e2e\",\"isolation\":\"vm\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test ! -f /etc/os-release && echo K8D_VM_E2E_OK && id\"]}]}", &mut out_n)
+        if vm_st != 200 || !b_has(g_e2e_body[0..out_n], b"K8D_VM_E2E_OK") || !b_has(g_e2e_body[0..out_n], b"uid=0") {
+            let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: 36c vm job got {} body={}", vm_st, str.from_bytes(g_e2e_body[0..out_n])); return 607
+        }
+    }
+
+    // 36d. Enriched Shimu UI routes (/ui, /ui/functions, /ui/federation + X-Shimu-Nav: 1).
+    if http_get_st(s36_ep, b"/ui", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"cells-zygote:") || !b_has(g_e2e_body[0..out_n], b"Reactor:") {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36d /ui telemetry missing"); return 608
+    }
+    if http_get_st(s36_ep, b"/ui/functions", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"stream-fn") {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36d /ui/functions missing stream-fn"); return 609
+    }
+    if http_get_st(s36_ep, b"/ui/federation", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"total_gpus") {
+        let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: 36d /ui/federation missing total_gpus"); return 610
+    }
+    if run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"gracefully") {
+        kill_all_bg(); eprintln("FAIL: 36 graceful down failed"); return 611
+    }
+
     kill_all_bg()
     unmount_e2e_overlays("/tmp/k8d_e2e_")
     clean_e2e_prefix_in_tmp()

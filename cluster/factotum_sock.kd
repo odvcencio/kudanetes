@@ -141,6 +141,10 @@ func FactotumServerStart(sock_path: str) -> bool uses /fs:rw, /net:rw {
     return true
 }
 
+func FactotumServerListenFd() -> i32 {
+    return g_fact_srv_fd
+}
+
 func FactotumServerStop() uses /fs:rw, /net:rw {
     if g_fact_conns_init {
         for i in 0usize..FACT_MAX_CONNS {
