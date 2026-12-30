@@ -348,6 +348,18 @@ func pki_acquire_init_lock(lock_path: str, pki_dir: str) -> bool uses /fs:rw, /c
             fs.close(lfd.val)
             return true
         }
+        // Break stale locks older than 30 seconds before checking complete files
+        // so an interruption after writing the 6th file never deadlocks startup.
+        var ts_raw: [64]u8
+        let tn = read_file_bytes(lock_path, ts_raw[0..64])
+        if tn > 0 {
+            let lts = parse_i64(ing_trim_ws(ts_raw[0..tn as usize]))
+            let now_ms = (clock.wall_ns() / 1000000u64) as i64
+            if lts > 0 && now_ms > lts && (now_ms - lts) > 30000i64 {
+                fs.unlink(lock_path)
+                continue
+            }
+        }
         // Check if another process already finished writing all 6 files.
         var tmp_p: [512]u8
         if fs.exists(pki_path(pki_dir, "ca.pem", tmp_p[0..512])) &&
@@ -360,17 +372,6 @@ func pki_acquire_init_lock(lock_path: str, pki_dir: str) -> bool uses /fs:rw, /c
             waited = waited + 10u32
             if !fs.exists(lock_path) { return false }
             continue
-        }
-        // Break stale locks older than 30 seconds.
-        var ts_raw: [64]u8
-        let tn = read_file_bytes(lock_path, ts_raw[0..64])
-        if tn > 0 {
-            let lts = parse_i64(ing_trim_ws(ts_raw[0..tn as usize]))
-            let now_ms = (clock.wall_ns() / 1000000u64) as i64
-            if lts > 0 && now_ms > lts && (now_ms - lts) > 30000i64 {
-                fs.unlink(lock_path)
-                continue
-            }
         }
         clock.sleep_ms(10u32)
         waited = waited + 10u32

@@ -170,6 +170,123 @@ func is_safe_rel_path(p: []u8) -> bool {
     return true
 }
 
+func collect_bundle_files_checked(root_dir: str, rel_prefix: []u8, depth: usize, mut count: &mut usize, mut truncated: &mut bool) uses /fs:ro {
+    if depth > 4 {
+        *truncated = true
+        return
+    }
+    var cur_dir_b: [512]u8
+    var cur_dir = root_dir
+    if rel_prefix.len > 0 {
+        cur_dir = c_join(root_dir, str.from_bytes(rel_prefix), cur_dir_b[0..512])
+    }
+    let lr = fs.list(cur_dir, g_b_dir_bufs[depth][0..65536])
+    if lr.err != 0 {
+        *truncated = true
+        return
+    }
+    let raw_n = lr.val
+    if raw_n >= 65536usize {
+        *truncated = true
+        return
+    }
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = get_u16le(g_b_dir_bufs[depth][0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n {
+            *truncated = true
+            return
+        }
+        let dtype = g_b_dir_bufs[depth][off + 18]
+        var end = off + 19
+        while end < off + reclen && g_b_dir_bufs[depth][end] != 0u8 { end = end + 1 }
+        let nm = g_b_dir_bufs[depth][off + 19..end]
+        off = off + reclen
+        if nm.len == 0 || is_internal_marker(nm) { continue }
+
+        var rel_b: [192]u8
+        var rp = 0usize
+        if rel_prefix.len > 0 {
+            rp = c_copy(rel_b[0..192], rel_prefix)
+            if rp < 192 { rel_b[rp] = 47u8; rp = rp + 1 }
+            else { *truncated = true; return }
+        }
+        if rp + nm.len > 192 {
+            *truncated = true
+            return
+        }
+        rp = rp + c_copy(rel_b[rp..192], nm)
+
+        if dtype == 4u8 {
+            collect_bundle_files_checked(root_dir, rel_b[0..rp], depth + 1, count, truncated)
+            if *truncated { return }
+        } else if dtype == 8u8 || dtype == 0u8 {
+            if *count >= 128 {
+                *truncated = true
+                return
+            }
+            let idx = *count
+            g_b_name_lens[idx] = c_copy(g_b_names[idx][0..192], rel_b[0..rp])
+            *count = idx + 1
+        }
+    }
+}
+
+func pack_dir_to_bundle_checked(src_dir: str, mut truncated: &mut bool) -> usize uses /fs:ro {
+    *truncated = false
+    var count = 0usize
+    collect_bundle_files_checked(src_dir, b"", 0usize, &mut count, truncated)
+    if *truncated { return 0 }
+
+    // Insertion sort relative paths for deterministic content-addressed SHA-256.
+    for i in 1usize..count {
+        var key_b: [192]u8
+        let key_len = c_copy(key_b[0..192], g_b_names[i][0..g_b_name_lens[i]])
+        var j = i
+        while j > 0 && str_less(key_b[0..key_len], g_b_names[j - 1][0..g_b_name_lens[j - 1]]) {
+            var prev_b: [192]u8
+            let prev_len = c_copy(prev_b[0..192], g_b_names[j - 1][0..g_b_name_lens[j - 1]])
+            g_b_name_lens[j] = c_copy(g_b_names[j][0..192], prev_b[0..prev_len])
+            j = j - 1
+        }
+        g_b_name_lens[j] = c_copy(g_b_names[j][0..192], key_b[0..key_len])
+    }
+
+    // Header: "EUSB1\0" + u16le file_count
+    g_bundle_buf[0] = 69u8 // E
+    g_bundle_buf[1] = 85u8 // U
+    g_bundle_buf[2] = 83u8 // S
+    g_bundle_buf[3] = 66u8 // B
+    g_bundle_buf[4] = 49u8 // 1
+    g_bundle_buf[5] = 0u8
+    var pos = 8usize
+    var packed = 0u16
+    for i in 0usize..count {
+        let nm = g_b_names[i][0..g_b_name_lens[i]]
+        var fp: [512]u8
+        let full = c_join(src_dir, str.from_bytes(nm), fp[0..512])
+        let fn_len = read_file_bytes(full, g_file_buf[0..524288])
+        if fn_len < 0 {
+            *truncated = true
+            return 0
+        }
+        let fl = fn_len as usize
+        if pos + 2 + nm.len + 4 + fl > g_bundle_buf.len || packed >= 65535u16 {
+            *truncated = true
+            return 0
+        }
+        put_u16le(g_bundle_buf[0..g_bundle_buf.len], pos, nm.len as u16)
+        pos = pos + 2
+        pos = pos + c_copy(g_bundle_buf[pos..g_bundle_buf.len], nm)
+        put_u32le(g_bundle_buf[0..g_bundle_buf.len], pos, fl as u32)
+        pos = pos + 4
+        pos = pos + c_copy(g_bundle_buf[pos..g_bundle_buf.len], g_file_buf[0..fl])
+        packed = packed + 1u16
+    }
+    put_u16le(g_bundle_buf[0..8], 6, packed)
+    return pos
+}
+
 func collect_bundle_files(root_dir: str, rel_prefix: []u8, depth: usize, mut count: &mut usize) uses /fs:ro {
     if depth > 4 || *count >= 128 { return }
     var cur_dir_b: [512]u8
@@ -474,6 +591,38 @@ func ns_copy_file(src_path: str, dst_path: str, make_ro: bool) -> bool uses /fs:
     if wrote != (n as usize) { return false }
     if make_ro {
         let _ = fs.chmod(dst_path, 0o444)
+    }
+    return true
+}
+
+var g_vol_dir_bufs: [8][65536]u8
+
+func vol_copy_dir_recursive(src_dir: str, dst_dir: str, make_ro: bool, depth: usize) -> bool uses /fs:rw {
+    if depth >= 8 { return false }
+    if fs.mkdir_all(dst_dir).err != 0 { return false }
+    let lr = fs.list(src_dir, g_vol_dir_bufs[depth][0..65536])
+    if lr.err != 0 { return false }
+    let raw_n = lr.val
+    if raw_n >= 65536usize { return false }
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = get_u16le(g_vol_dir_bufs[depth][0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { return false }
+        let dtype = g_vol_dir_bufs[depth][off + 18]
+        var end = off + 19
+        while end < off + reclen && g_vol_dir_bufs[depth][end] != 0u8 { end = end + 1 }
+        let nm = g_vol_dir_bufs[depth][off + 19..end]
+        off = off + reclen
+        if nm.len == 0 || c_eq(nm, b".") || c_eq(nm, b"..") { continue }
+        var sp_b: [512]u8
+        var dp_b: [512]u8
+        let sp = c_join(src_dir, str.from_bytes(nm), sp_b[0..512])
+        let dp = c_join(dst_dir, str.from_bytes(nm), dp_b[0..512])
+        if dtype == 4u8 {
+            if !vol_copy_dir_recursive(sp, dp, make_ro, depth + 1) { return false }
+        } else if dtype == 8u8 || dtype == 0u8 {
+            if !ns_copy_file(sp, dp, make_ro) { return false }
+        }
     }
     return true
 }

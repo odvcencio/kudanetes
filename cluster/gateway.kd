@@ -601,11 +601,12 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     var winner_node_b: [128]u8
     var winner_node_n = 0usize
 
-    var sec_envs: [13]str
+    var sec_envs: [25]str
     var sec_vals: [8]str
     let sec_val_n = ResolveJobSecrets(t, job, sec_envs[0..8], sec_vals[0..8])
     var sec_env_n = sec_val_n
-    AppendJobLimitsEnv(&job.Limits, sec_envs[0..13], &mut sec_env_n)
+    AppendJobLimitsEnv(&job.Limits, sec_envs[0..25], &mut sec_env_n)
+    AppendJobExtraEnv(job, sec_envs[0..25], &mut sec_env_n)
     // Optional exclusive GPU lease for inline jobs.
     var job_gpu_env: [96]u8
     if job.GpuCount > 0 {
@@ -620,7 +621,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             if n < out_json.len { out_json[n] = 0u8 }
             return 1
         }
-        if sec_env_n < 13 {
+        if sec_env_n < 25 {
             var gp = c_copy(job_gpu_env[0..96], b"CUDA_VISIBLE_DEVICES=")
             gp = gp + c_copy(job_gpu_env[gp..96], gdevs[0..gdevs_len])
             sec_envs[sec_env_n] = str.from_bytes(job_gpu_env[0..gp])
@@ -629,7 +630,16 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     }
     // Optional CoW volume mounts & identity service-mesh namespace binds.
     for vi in 0usize..job.VolumeCount {
-        let _ = VolAttachToWorkspace(cluster_dir, actor_id_b[0..actor_id_n], job.Volumes[vi].Name[0..job.Volumes[vi].NameLen], job.Volumes[vi].Mount[0..job.Volumes[vi].MountLen], job.Volumes[vi].ReadOnly)
+        if !VolAttachToWorkspace(cluster_dir, actor_id_b[0..actor_id_n], job.Volumes[vi].Name[0..job.Volumes[vi].NameLen], job.Volumes[vi].Mount[0..job.Volumes[vi].MountLen], job.Volumes[vi].ReadOnly) {
+            if job.GpuCount > 0 { let _ = GpuRelease(actor_id_b[0..actor_id_n]) }
+            ReleaseJobActor(cluster_dir, t, actor_id_b[0..actor_id_n], claim_id_b[0..cp], now_ms)
+            let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
+            let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"volume attach failed")
+            let _ = Save(cluster_dir)
+            let n = c_copy(out_json, b"{\"status\":\"domain_failed\",\"error\":\"volume attach failed\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return 1
+        }
     }
     if job.ServiceBindCount > 0 {
         var sbs: [4]str
@@ -637,6 +647,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             sbs[bi] = str.from_bytes(job.ServiceBinds[bi][0..job.ServiceBindLens[bi]])
         }
         if !SvcMeshMaterializeBinds(cluster_dir, actor_id_b[0..actor_id_n], b"", true, sbs[0..job.ServiceBindCount]) {
+            if job.GpuCount > 0 { let _ = GpuRelease(actor_id_b[0..actor_id_n]) }
             ReleaseJobActor(cluster_dir, t, actor_id_b[0..actor_id_n], claim_id_b[0..cp], now_ms)
             let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
             let _ = Save(cluster_dir)
@@ -794,7 +805,9 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     if !failed {
         for vi in 0usize..job.VolumeCount {
             if !job.Volumes[vi].ReadOnly {
-                let _ = VolDetachFromWorkspace(cluster_dir, actor_id_b[0..actor_id_n], job.Volumes[vi].Name[0..job.Volumes[vi].NameLen], job.Volumes[vi].Mount[0..job.Volumes[vi].MountLen], false, now_ms)
+                if !VolDetachFromWorkspace(cluster_dir, actor_id_b[0..actor_id_n], job.Volumes[vi].Name[0..job.Volumes[vi].NameLen], job.Volumes[vi].Mount[0..job.Volumes[vi].MountLen], false, now_ms) {
+                    failed = true
+                }
             }
         }
     }

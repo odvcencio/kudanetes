@@ -53,6 +53,8 @@ func v21_handle_functions(
         if rc == 0 {
             let _ = Save(cluster_dir)
             let _ = gw_send_json(conn, 201, b"", g_http_resp[0..plen])
+        } else if rc == -3 {
+            let _ = gw_send_json(conn, 500, b"", g_http_resp[0..plen])
         } else {
             let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
         }

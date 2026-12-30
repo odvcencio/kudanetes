@@ -12,7 +12,6 @@ import (
 
 const MAX_PARKED_CONNS: usize = 32
 const REACTOR_KIND_JOB: u8 = 0
-const REACTOR_KIND_FED: u8 = 1
 
 struct ParkedConnMeta {
     InUse: bool,
@@ -151,49 +150,7 @@ func ReactorPump(cluster_dir: str, t: &mut Tables, now_ms: i64) -> usize uses /f
         if !is_term { continue }
 
         let rn = FormatAsyncJobFinalJSON(t, rid_b[0..rid_n], g_reactor_resp[0..g_reactor_resp.len])
-        if g_parked[i].Kind == REACTOR_KIND_FED {
-            let fraw = g_reactor_resp[0..rn]
-            let fed_ok = c_eq(st_b[0..st_n], b"ok")
-            var dur_ms = now_ms - g_parked[i].StartMs
-            if dur_ms < 1i64 { dur_ms = 1i64 }
-            let escrow = g_parked[i].EscrowMicros
-            var spent = 0i64
-            var refunded = escrow
-            var resp_http = 200usize
-            if fed_ok {
-                spent = g_parked[i].StepCostSum + (ClusterIdentityCostMicros() * dur_ms + 999i64) / 1000i64
-                if escrow > 0i64 && spent > escrow { spent = escrow }
-                if escrow > spent { refunded = escrow - spent }
-                else { refunded = 0i64 }
-            } else {
-                spent = 0i64
-                refunded = escrow
-                if BytesHasSub(fraw, b"no ready node capacity") { resp_http = 503usize }
-                else { resp_http = 422usize }
-            }
-            var out_un: [16384]u8
-            let ulen = json_unescape_copy(j_str(fraw, b"stdout"), out_un[0..16384])
-            var fw = json.JsonInit(g_reactor_resp.len)
-            json.ObjBegin(&mut fw, g_reactor_resp[0..g_reactor_resp.len])
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"status")
-            json.StrVal(&mut fw, g_reactor_resp[0..g_reactor_resp.len], st_b[0..st_n])
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"run_id")
-            json.StrVal(&mut fw, g_reactor_resp[0..g_reactor_resp.len], rid_b[0..rid_n])
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"executed_on")
-            json.StrVal(&mut fw, g_reactor_resp[0..g_reactor_resp.len], ClusterIdentityID())
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"spent_micros")
-            json.I64Val(&mut fw, g_reactor_resp[0..g_reactor_resp.len], spent)
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"escrow_micros")
-            json.I64Val(&mut fw, g_reactor_resp[0..g_reactor_resp.len], escrow)
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"refunded_micros")
-            json.I64Val(&mut fw, g_reactor_resp[0..g_reactor_resp.len], refunded)
-            json.Key(&mut fw, g_reactor_resp[0..g_reactor_resp.len], b"stdout")
-            json.StrVal(&mut fw, g_reactor_resp[0..g_reactor_resp.len], out_un[0..ulen])
-            json.ObjEnd(&mut fw, g_reactor_resp[0..g_reactor_resp.len])
-            reactor_write_and_close(i, resp_http, g_reactor_resp[0..fw.pos])
-        } else {
-            reactor_write_and_close(i, 200usize, g_reactor_resp[0..rn])
-        }
+        reactor_write_and_close(i, 200usize, g_reactor_resp[0..rn])
         g_reactor_completed = g_reactor_completed + 1u64
         flushed = flushed + 1
     }

@@ -1307,6 +1307,224 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var v21_job: cluster.JobSpec
     if !cluster.ParseJobSpecJSON(b"{\"name\":\"vj\",\"gpu\":1,\"volumes\":[{\"name\":\"vdata\",\"mount\":\"data\",\"read_only\":false}],\"service_binds\":[\"pay\"],\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut v21_job) { return 1432 }
     if v21_job.GpuCount != 1 || v21_job.VolumeCount != 1 || v21_job.ServiceBindCount != 1 { return 1433 }
+
+    // --- Astra remediation regression suite (FINDING-002..012) ---
+    var rdir_b: [96]u8
+    var nb_u: [32]u8
+    var rdp = 0usize
+    let rpfx = b"/tmp/k8d_ut_v21_reg_"
+    for k in 0usize..rpfx.len { rdir_b[rdp] = rpfx[k]; rdp = rdp + 1 }
+    let ts_u = clock.wall_ns() / 1000u64
+    var ttmp = ts_u
+    var tdig: [24]u8
+    var tdn = 0usize
+    if ttmp == 0u64 { tdig[0] = 48u8; tdn = 1 }
+    while ttmp > 0u64 && tdn < 24 {
+        tdig[tdn] = (48u64 + (ttmp % 10u64)) as u8
+        ttmp = ttmp / 10u64
+        tdn = tdn + 1
+    }
+    for k in 0usize..tdn { rdir_b[rdp] = tdig[tdn - 1 - k]; rdp = rdp + 1 }
+    let _ = nb_u
+    let reg_dir = str.from_bytes(rdir_b[0..rdp])
+    let _ = fs.mkdir_all(reg_dir)
+
+    // FINDING-002: 129-file volume snapshot must fail closed (never silently omit file #129).
+    cluster.VolResetAll()
+    if !cluster.VolCreate(reg_dir, b"vbig", b"owner-cn", false, 0i64, 1000i64) { return 1434 }
+    for fi in 0usize..129 {
+        var fn_b: [32]u8
+        var fp = 0usize
+        fn_b[fp] = 102u8; fp = fp + 1 // 'f'
+        var ftmp = fi
+        var fdig: [12]u8
+        var fdn = 0usize
+        if ftmp == 0 { fdig[0] = 48u8; fdn = 1 }
+        while ftmp > 0 && fdn < 12 {
+            fdig[fdn] = (48usize + (ftmp % 10usize)) as u8
+            ftmp = ftmp / 10usize
+            fdn = fdn + 1
+        }
+        for fk in 0usize..fdn { fn_b[fp] = fdig[fdn - 1 - fk]; fp = fp + 1 }
+        let fext = b".txt"
+        for fk in 0usize..fext.len { fn_b[fp] = fext[fk]; fp = fp + 1 }
+        if !cluster.VolPutFile(reg_dir, b"vbig", fn_b[0..fp], b"x", 1001i64) { return 1435 }
+    }
+    var big_dig: [64]u8
+    if cluster.VolSnapshot(reg_dir, b"vbig", b"s129", 1002i64, big_dig[0..64]) { return 1436 }
+    let vbig_idx = cluster.VolFind(b"vbig") as usize
+    if cluster.g_volumes[vbig_idx].SnapCount != 0 { return 1437 }
+
+    // FINDING-003: nested volume directories copied recursively on attach & write-back; missing vol fails.
+    if !cluster.VolCreate(reg_dir, b"vnest", b"owner-cn", false, 0i64, 1000i64) { return 1438 }
+    if !cluster.VolPutFile(reg_dir, b"vnest", b"config/app.json", b"{\"k\":\"v1\"}", 1001i64) { return 1439 }
+    if cluster.VolAttachToWorkspace(reg_dir, b"ut-vol-act", b"no-such-vol", b"mnt", false) { return 1440 }
+    if !cluster.VolAttachToWorkspace(reg_dir, b"ut-vol-act", b"vnest", b"mnt", false) { return 1441 }
+    var ws_b: [512]u8
+    let act_ws = cluster.EnsureActorWorkspace(reg_dir, b"ut-vol-act", ws_b[0..512])
+    var nest_p_b: [512]u8
+    var npp = 0usize
+    let awb = act_ws.as_bytes()
+    for k in 0usize..awb.len { nest_p_b[npp] = awb[k]; npp = npp + 1 }
+    let cfg_sfx = b"/mnt/config/app.json"
+    for k in 0usize..cfg_sfx.len { nest_p_b[npp] = cfg_sfx[k]; npp = npp + 1 }
+    if !fs.exists(str.from_bytes(nest_p_b[0..npp])) { return 1442 }
+    var out_d_b: [512]u8
+    var odp = 0usize
+    for k in 0usize..awb.len { out_d_b[odp] = awb[k]; odp = odp + 1 }
+    let out_d_sfx = b"/mnt/out/sub"
+    for k in 0usize..out_d_sfx.len { out_d_b[odp] = out_d_sfx[k]; odp = odp + 1 }
+    let _ = fs.mkdir_all(str.from_bytes(out_d_b[0..odp]))
+    var out_f_b: [512]u8
+    var ofp = 0usize
+    for k in 0usize..odp { out_f_b[ofp] = out_d_b[k]; ofp = ofp + 1 }
+    let out_f_sfx = b"/result.txt"
+    for k in 0usize..out_f_sfx.len { out_f_b[ofp] = out_f_sfx[k]; ofp = ofp + 1 }
+    if (fs.write_file(str.from_bytes(out_f_b[0..ofp]), b"nested-out-ok") ?? 0usize) != 13usize { return 1443 }
+    if !cluster.VolDetachFromWorkspace(reg_dir, b"ut-vol-act", b"vnest", b"mnt", false, 1005i64) { return 1444 }
+    var ngot: [64]u8
+    let ngn = cluster.VolGetFile(reg_dir, b"vnest", b"out/sub/result.txt", ngot[0..64])
+    if ngn != 13 || !cluster.BytesHasSub(ngot[0..ngn as usize], b"nested-out-ok") { return 1445 }
+
+    // FINDING-004: GPU step alias propagates non-simulated device path into OCI config.json.
+    cluster.GpuResetForTest()
+    if !cluster.GpuRegisterRealForTest(b"/dev/nvidia0", b"nvidia") { return 1446 }
+    if !cluster.GpuLease(b"job-parent", 1i32, 60000i64, 1000i64, gdevs[0..64], &mut gdl) { return 1447 }
+    if !cluster.GpuBindStepActor(b"job-parent", b"job-parent-s0a1") { return 1448 }
+    var rdevs: [8][64]u8
+    var rdev_lens: [8]usize
+    if cluster.GpuCollectRealDevPaths(b"job-parent-s0a1", rdevs[0..8], rdev_lens[0..8]) != 1 { return 1449 }
+    if !cluster.BytesHasSub(rdevs[0][0..rdev_lens[0]], b"/dev/nvidia0") { return 1450 }
+    var oci_dir_b: [512]u8
+    var oci_dir_n = 0usize
+    var oci_cid_b: [128]u8
+    var oci_cid_n = 0usize
+    var oci_argv: [1]str = ["/bin/true"]
+    var oci_env: [0]str
+    if !cluster.PrepareCrunBundle(reg_dir, b"job-parent-s0a1", act_ws, b"", oci_argv[0..1], oci_env[0..0], false, oci_dir_b[0..512], &mut oci_dir_n, oci_cid_b[0..128], &mut oci_cid_n) { return 1451 }
+    var ocfg_p: [544]u8
+    var ocp = 0usize
+    for k in 0usize..oci_dir_n { ocfg_p[ocp] = oci_dir_b[k]; ocp = ocp + 1 }
+    let ocfg_sfx = b"/config.json"
+    for k in 0usize..ocfg_sfx.len { ocfg_p[ocp] = ocfg_sfx[k]; ocp = ocp + 1 }
+    let ocfg_fd = fs.open_ro(str.from_bytes(ocfg_p[0..ocp])) ?? -1i32
+    if ocfg_fd < 0 { return 1452 }
+    var ocfg_buf: [16384]u8
+    let ocfg_n = fs.pread(ocfg_fd, 0u64, ocfg_buf[0..16384]) ?? 0usize
+    fs.close(ocfg_fd)
+    if !cluster.BytesHasSub(ocfg_buf[0..ocfg_n], b"/dev/nvidia0") { return 1453 }
+    let _ = cluster.GpuRelease(b"job-parent")
+    if cluster.GpuCollectRealDevPaths(b"job-parent-s0a1", rdevs[0..8], rdev_lens[0..8]) != 0 { return 1454 }
+
+    // FINDING-005: Federated spillover carries image, isolation, gpu, K8D_FN_*, CE_*; rejects local-only state.
+    cluster.FnResetAll()
+    var t_reg: cluster.Tables
+    if !cluster.Init(&mut t_reg) { return 1455 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"sp-gpu\",\"image\":\"cuda:12\",\"isolation\":\"oci\",\"gpu\":2,\"fed_spillover\":true,\"argv\":[\"/bin/echo\",\"ok\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1456 }
+    let sp_idx = cluster.FnFind(b"sp-gpu") as usize
+    var sp_json: [8192]u8
+    let sp_n = cluster.FnBuildFedSpilloverJSON(sp_idx, 0usize, b"POST", b"/infer", b"ai.req", b"src", b"id1", b"payload", sp_json[0..8192])
+    if sp_n == 0 { return 1457 }
+    var sp_job: cluster.JobSpec
+    if !cluster.ParseJobSpecJSON(sp_json[0..sp_n], &mut sp_job) { return 1458 }
+    if sp_job.GpuCount != 2 || !cluster.BytesHasSub(sp_job.Image[0..sp_job.ImageLen], b"cuda:12") || !cluster.BytesHasSub(sp_job.Isolation[0..sp_job.IsolationLen], b"oci") { return 1459 }
+    if !cluster.BytesHasSub(sp_json[0..sp_n], b"K8D_FN_METHOD=POST") || !cluster.BytesHasSub(sp_json[0..sp_n], b"K8D_FN_PATH=/infer") || !cluster.BytesHasSub(sp_json[0..sp_n], b"K8D_FN_BODY=payload") || !cluster.BytesHasSub(sp_json[0..sp_n], b"CE_TYPE=ai.req") || !cluster.BytesHasSub(sp_json[0..sp_n], b"CE_SOURCE=src") || !cluster.BytesHasSub(sp_json[0..sp_n], b"CE_ID=id1") { return 1460 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"sp-sec\",\"secrets\":[\"s1\"],\"fed_spillover\":true,\"argv\":[\"/bin/echo\",\"no\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1461 }
+    if cluster.FnBuildFedSpilloverJSON(cluster.FnFind(b"sp-sec") as usize, 0usize, b"POST", b"/", b"", b"", b"", b"", sp_json[0..8192]) != 0 { return 1462 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"sp-vol\",\"volume\":\"vnest\",\"fed_spillover\":true,\"argv\":[\"/bin/echo\",\"no\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1463 }
+    if cluster.FnBuildFedSpilloverJSON(cluster.FnFind(b"sp-vol") as usize, 0usize, b"POST", b"/", b"", b"", b"", b"", sp_json[0..8192]) != 0 { return 1464 }
+
+    // FINDING-006: Invalid deploys never allocate slots or evict existing revisions.
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"bad-fn\"}", 1000i64, fn_out[0..4096]) == 0 { return 1465 }
+    if cluster.FnFind(b"bad-fn") >= 0 { return 1466 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"1\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1467 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"2\"]}", 1001i64, fn_out[0..4096]) != 0 { return 1468 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"3\"]}", 1002i64, fn_out[0..4096]) != 0 { return 1469 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[\"/bin/echo\",\"4\"]}", 1003i64, fn_out[0..4096]) != 0 { return 1470 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"gpu\":2}", 1004i64, fn_out[0..4096]) == 0 { return 1471 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"gpu\":9,\"argv\":[\"/bin/echo\",\"5\"]}", 1005i64, fn_out[0..4096]) == 0 { return 1472 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-tx\",\"argv\":[]}", 1006i64, fn_out[0..4096]) == 0 { return 1473 }
+    let tx_i = cluster.FnFind(b"fn-tx") as usize
+    if cluster.g_funcs[tx_i].RevCount != 4 || cluster.g_funcs[tx_i].NextRevNum != 5u32 || cluster.g_funcs[tx_i].GpuCount != 0 { return 1474 }
+    if !cluster.BytesHasSub(cluster.g_funcs[tx_i].Revs[0].RevID[0..cluster.g_funcs[tx_i].Revs[0].RevIDLen], b"r1") || !cluster.BytesHasSub(cluster.g_funcs[tx_i].Revs[3].RevID[0..cluster.g_funcs[tx_i].Revs[3].RevIDLen], b"r4") { return 1475 }
+
+    // FINDING-007: TrafficCursor persists across separate load -> select -> save cycles.
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-cur\",\"argv\":[\"/bin/echo\",\"1\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1476 }
+    if cluster.FnDeploy(reg_dir, &mut t_reg, b"{\"name\":\"fn-cur\",\"canary_weight\":20,\"argv\":[\"/bin/echo\",\"2\"]}", 1001i64, fn_out[0..4096]) != 0 { return 1477 }
+    var rc0 = 0usize
+    var rc1 = 0usize
+    for _ck in 0usize..100 {
+        let _ = cluster.LoadFunctions(reg_dir)
+        let ci = cluster.FnFind(b"fn-cur") as usize
+        let csel = cluster.FnSelectRevision(ci)
+        if csel == 0 { rc0 = rc0 + 1 }
+        else if csel == 1 { rc1 = rc1 + 1 }
+        if !cluster.SaveFunctions(reg_dir) { return 1478 }
+    }
+    if rc0 != 80 || rc1 != 20 { return 1479 }
+
+    // FINDING-008: K8sImportYAML preserves final document with and without trailing newline.
+    let k8s_no_nl = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: one\nspec:\n  template:\n    spec:\n      containers:\n      - name: one\n        image: alpine:3.20\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: two\nspec:\n  template:\n    spec:\n      containers:\n      - name: two\n        image: alpine:3.20"
+    let kn2 = cluster.K8sImportYAML(k8s_no_nl, k8s_out[0..8192])
+    if kn2 == 0 || !cluster.BytesHasSub(k8s_out[0..kn2], b"\"count\":2") || !cluster.BytesHasSub(k8s_out[0..kn2], b"\"name\":\"two\"") { return 1480 }
+    let k8s_single_no_nl = b"kind: Deployment\nmetadata:\n  name: solo"
+    let kn3 = cluster.K8sImportYAML(k8s_single_no_nl, k8s_out[0..8192])
+    if kn3 == 0 || !cluster.BytesHasSub(k8s_out[0..kn3], b"\"count\":1") || !cluster.BytesHasSub(k8s_out[0..kn3], b"\"name\":\"solo\"") { return 1481 }
+
+    // FINDING-010: EnsureClusterPKI recovers from stale .init.lock when all 6 files already exist.
+    var pki_root_b: [128]u8
+    var prp = 0usize
+    for k in 0usize..rdp { pki_root_b[prp] = rdir_b[k]; prp = prp + 1 }
+    let pki_s = b"/pki_stale"
+    for k in 0usize..pki_s.len { pki_root_b[prp] = pki_s[k]; prp = prp + 1 }
+    let pki_root = str.from_bytes(pki_root_b[0..prp])
+    let _ = fs.mkdir_all(pki_root)
+    cluster.g_pki_ready = false
+    if !cluster.EnsureClusterPKI(pki_root) { return 1482 }
+    var lk_p_b: [160]u8
+    var lkp = 0usize
+    for k in 0usize..prp { lk_p_b[lkp] = pki_root_b[k]; lkp = lkp + 1 }
+    let lk_s = b"/.k8d/pki/.init.lock"
+    for k in 0usize..lk_s.len { lk_p_b[lkp] = lk_s[k]; lkp = lkp + 1 }
+    let old_ms = ((clock.wall_ns() / 1000000u64) as i64) - 60000i64
+    var oms_b: [32]u8
+    var oms_n = 0usize
+    var otmp = old_ms
+    var odig: [24]u8
+    var odn = 0usize
+    while otmp > 0i64 && odn < 24 {
+        odig[odn] = (48i64 + (otmp % 10i64)) as u8
+        otmp = otmp / 10i64
+        odn = odn + 1
+    }
+    for k in 0usize..odn { oms_b[oms_n] = odig[odn - 1 - k]; oms_n = oms_n + 1 }
+    let _ = fs.write_file(str.from_bytes(lk_p_b[0..lkp]), oms_b[0..oms_n])
+    cluster.g_pki_ready = false
+    if !cluster.EnsureClusterPKI(pki_root) { return 1483 }
+
+    // FINDING-011: Reject out-of-range and non-integer explicit gpu at top-level and limits.gpu.
+    var gj: cluster.JobSpec
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":-1,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1484 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":9,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1485 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":\"two\",\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1486 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":0,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 0 { return 1487 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"gpu\":8,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 8 { return 1488 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":-1},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1489 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":9},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1490 }
+    if cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":\"bad\"},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) { return 1491 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":0},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 0 { return 1492 }
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"g\",\"limits\":{\"gpu\":8},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut gj) || gj.GpuCount != 8 { return 1493 }
+
+    // FINDING-012: Direct production gate boundary checks.
+    if cluster.ReactorSlotGate(0u64, 0u64) { return 1494 }
+    if cluster.GpuLeaseGate(0u64, 0u64, 1u64) { return 1495 }
+    if cluster.GpuLeaseGate(2u64, 2u64, 1u64) { return 1496 }
+    if cluster.GpuLeaseGate(2u64, 0u64, 0u64) { return 1497 }
+    if cluster.FnScaleGate(0i32, 4i32, 0i32, 1000i64, 30000i64) != 1i32 { return 1498 }
+    var ro_vol: cluster.VolumeDef
+    ro_vol.InUse = true
+    ro_vol.ReadOnlyDefault = true
+    if cluster.VolAclGate(&ro_vol, b"k8d-admin", true, true) { return 1499 }
     return 0
 }
 

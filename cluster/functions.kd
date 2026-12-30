@@ -68,6 +68,8 @@ struct FunctionDef {
 }
 
 var g_funcs: [32]FunctionDef
+var g_fn_tmp_rev: FunctionRevision
+var g_fn_backup: FunctionDef
 var g_fn_json_buf: [131072]u8
 var g_fn_path_b: [512]u8
 var g_fn_fed_job: JobSpec
@@ -176,6 +178,8 @@ func fn_write_one_json(f: &FunctionDef, mut w: &mut json.JsonBuf, mut dst: []mut
     json.I64Val(w, dst, f.GpuCount as i64)
     json.Key(w, dst, b"next_rev_num")
     json.U64Val(w, dst, f.NextRevNum as u64)
+    json.Key(w, dst, b"traffic_cursor")
+    json.U64Val(w, dst, f.TrafficCursor)
     json.Key(w, dst, b"invocations_total")
     json.U64Val(w, dst, f.InvocationsTotal)
     json.Key(w, dst, b"cold_starts")
@@ -311,6 +315,7 @@ func LoadFunctions(cluster_dir: str) -> usize uses /fs:ro {
         g_funcs[s].CostMicros = j_i64(obj, b"cost_micros", 0i64)
         g_funcs[s].GpuCount = j_i64(obj, b"gpu", 0i64) as i32
         g_funcs[s].NextRevNum = j_i64(obj, b"next_rev_num", 1i64) as u32
+        g_funcs[s].TrafficCursor = j_i64(obj, b"traffic_cursor", 0i64) as u64
         g_funcs[s].InvocationsTotal = j_i64(obj, b"invocations_total", 0i64) as u64
         g_funcs[s].ColdStarts = j_i64(obj, b"cold_starts", 0i64) as u64
         g_funcs[s].ErrorsTotal = j_i64(obj, b"errors_total", 0i64) as u64
@@ -429,8 +434,71 @@ func FnDeploy(
         if n < out_json.len { out_json[n] = 0u8 }
         return -1
     }
+
+    // Validate gpu and canary_weight strictly before allocating or mutating any slot.
+    var parsed_gpu = 0i64
+    let gpu_rc = parse_strict_i64_field(spec_json, b"gpu", &mut parsed_gpu)
+    if gpu_rc < 0 || (gpu_rc > 0 && (parsed_gpu < 0i64 || parsed_gpu > 8i64)) {
+        let n = c_copy(out_json, b"{\"error\":\"gpu count must be an integer between 0 and 8\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -1
+    }
+    var parsed_canary = 0i64
+    let canary_rc = parse_strict_i64_field(spec_json, b"canary_weight", &mut parsed_canary)
+    if canary_rc < 0 || (canary_rc > 0 && (parsed_canary < 0i64 || parsed_canary > 100i64)) {
+        let n = c_copy(out_json, b"{\"error\":\"canary_weight must be an integer between 0 and 100\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -1
+    }
+
+    // Stage and validate the new revision in temporary .bss storage before touching g_funcs.
+    g_fn_tmp_rev.RevIDLen = 0
+    let img_v = j_str(spec_json, b"image")
+    if img_v.len > 0 { g_fn_tmp_rev.ImageLen = json_unescape_copy(img_v, g_fn_tmp_rev.Image[0..128]) }
+    else { g_fn_tmp_rev.ImageLen = c_copy(g_fn_tmp_rev.Image[0..128], b"local") }
+    let iso_v = j_str(spec_json, b"isolation")
+    if iso_v.len > 0 { g_fn_tmp_rev.IsolationLen = json_unescape_copy(iso_v, g_fn_tmp_rev.Isolation[0..16]) }
+    else { g_fn_tmp_rev.IsolationLen = c_copy(g_fn_tmp_rev.Isolation[0..16], b"local") }
+    g_fn_tmp_rev.Weight = 0
+    g_fn_tmp_rev.CreatedMs = now_ms
+    g_fn_tmp_rev.Invocations = 0u64
+    g_fn_tmp_rev.ArgvCount = 0
+
+    let af = json.Field(spec_json, b"argv")
+    if af.err == 0 && af.val.start < spec_json.len && spec_json[af.val.start] == 91u8 {
+        var ap = json.SkipWs(spec_json, af.val.start + 1)
+        while ap < af.val.end && spec_json[ap] != 93u8 && g_fn_tmp_rev.ArgvCount < 8 {
+            if spec_json[ap] == 44u8 { ap = json.SkipWs(spec_json, ap + 1); continue }
+            let av = json.ReadValue(spec_json, ap)
+            if av.err != 0 { break }
+            let item = strip_quotes(spec_json[av.val.start..av.val.end])
+            let ai = g_fn_tmp_rev.ArgvCount
+            g_fn_tmp_rev.ArgvLens[ai] = json_unescape_copy(item, g_fn_tmp_rev.Argv[ai][0..256])
+            g_fn_tmp_rev.ArgvCount = ai + 1
+            ap = json.SkipWs(spec_json, av.val.end)
+        }
+        if g_fn_tmp_rev.ArgvCount == 0 {
+            let n = c_copy(out_json, b"{\"error\":\"function argv must be non-empty\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -1
+        }
+    } else {
+        let cmd = j_str(spec_json, b"command")
+        if cmd.len > 0 {
+            g_fn_tmp_rev.ArgvLens[0] = c_copy(g_fn_tmp_rev.Argv[0][0..256], b"/bin/sh")
+            g_fn_tmp_rev.ArgvLens[1] = c_copy(g_fn_tmp_rev.Argv[1][0..256], b"-c")
+            g_fn_tmp_rev.ArgvLens[2] = json_unescape_copy(cmd, g_fn_tmp_rev.Argv[2][0..256])
+            g_fn_tmp_rev.ArgvCount = 3
+        } else {
+            let n = c_copy(out_json, b"{\"error\":\"function argv or command required\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -1
+        }
+    }
+
     var slot = FnFind(name_b[0..name_n])
-    if slot < 0 {
+    let was_existing = slot >= 0
+    if !was_existing {
         for i in 0usize..MAX_FUNCTIONS {
             if !g_funcs[i].InUse { slot = i as i32; break }
         }
@@ -465,6 +533,8 @@ func FnDeploy(
         g_funcs[s].FedRegionLen = 0
         g_funcs[s].FedTierLen = 0
         g_funcs[s].FedMaxCostMicros = 0i64
+    } else {
+        g_fn_backup = g_funcs[slot as usize]
     }
     let idx = slot as usize
 
@@ -498,11 +568,7 @@ func FnDeploy(
     }
     let cmf = json.Field(spec_json, b"cost_micros")
     if cmf.err == 0 { g_funcs[idx].CostMicros = j_i64(spec_json, b"cost_micros", 0i64) }
-    let gf = json.Field(spec_json, b"gpu")
-    if gf.err == 0 {
-        let gv = j_i64(spec_json, b"gpu", 0i64)
-        if gv >= 0i64 && gv <= 8i64 { g_funcs[idx].GpuCount = gv as i32 }
-    }
+    if gpu_rc > 0 { g_funcs[idx].GpuCount = parsed_gpu as i32 }
     let vol = j_str(spec_json, b"volume")
     if vol.len > 0 {
         g_funcs[idx].VolumeNameLen = json_unescape_copy(vol, g_funcs[idx].VolumeName[0..64])
@@ -565,48 +631,12 @@ func FnDeploy(
     var nb: [32]u8
     let rev_num = g_funcs[idx].NextRevNum
     g_funcs[idx].NextRevNum = rev_num + 1u32
-    var rid_p = c_copy(g_funcs[idx].Revs[ridx].RevID[0..48], b"r")
-    rid_p = rid_p + c_copy(g_funcs[idx].Revs[ridx].RevID[rid_p..48], fmt_u64(rev_num as u64, nb[0..32]))
-    g_funcs[idx].Revs[ridx].RevIDLen = rid_p
+    var rid_p = c_copy(g_fn_tmp_rev.RevID[0..48], b"r")
+    rid_p = rid_p + c_copy(g_fn_tmp_rev.RevID[rid_p..48], fmt_u64(rev_num as u64, nb[0..32]))
+    g_fn_tmp_rev.RevIDLen = rid_p
+    g_funcs[idx].Revs[ridx] = g_fn_tmp_rev
 
-    let img = j_str(spec_json, b"image")
-    if img.len > 0 { g_funcs[idx].Revs[ridx].ImageLen = json_unescape_copy(img, g_funcs[idx].Revs[ridx].Image[0..128]) }
-    else { g_funcs[idx].Revs[ridx].ImageLen = c_copy(g_funcs[idx].Revs[ridx].Image[0..128], b"local") }
-    let iso = j_str(spec_json, b"isolation")
-    if iso.len > 0 { g_funcs[idx].Revs[ridx].IsolationLen = json_unescape_copy(iso, g_funcs[idx].Revs[ridx].Isolation[0..16]) }
-    else { g_funcs[idx].Revs[ridx].IsolationLen = c_copy(g_funcs[idx].Revs[ridx].Isolation[0..16], b"local") }
-    g_funcs[idx].Revs[ridx].CreatedMs = now_ms
-    g_funcs[idx].Revs[ridx].Invocations = 0u64
-    g_funcs[idx].Revs[ridx].ArgvCount = 0
-
-    let af = json.Field(spec_json, b"argv")
-    if af.err == 0 && af.val.start < spec_json.len && spec_json[af.val.start] == 91u8 {
-        var ap = json.SkipWs(spec_json, af.val.start + 1)
-        while ap < af.val.end && spec_json[ap] != 93u8 && g_funcs[idx].Revs[ridx].ArgvCount < 8 {
-            if spec_json[ap] == 44u8 { ap = json.SkipWs(spec_json, ap + 1); continue }
-            let av = json.ReadValue(spec_json, ap)
-            if av.err != 0 { break }
-            let item = strip_quotes(spec_json[av.val.start..av.val.end])
-            let ai = g_funcs[idx].Revs[ridx].ArgvCount
-            g_funcs[idx].Revs[ridx].ArgvLens[ai] = json_unescape_copy(item, g_funcs[idx].Revs[ridx].Argv[ai][0..256])
-            g_funcs[idx].Revs[ridx].ArgvCount = ai + 1
-            ap = json.SkipWs(spec_json, av.val.end)
-        }
-    } else {
-        let cmd = j_str(spec_json, b"command")
-        if cmd.len > 0 {
-            g_funcs[idx].Revs[ridx].ArgvLens[0] = c_copy(g_funcs[idx].Revs[ridx].Argv[0][0..256], b"/bin/sh")
-            g_funcs[idx].Revs[ridx].ArgvLens[1] = c_copy(g_funcs[idx].Revs[ridx].Argv[1][0..256], b"-c")
-            g_funcs[idx].Revs[ridx].ArgvLens[2] = json_unescape_copy(cmd, g_funcs[idx].Revs[ridx].Argv[2][0..256])
-            g_funcs[idx].Revs[ridx].ArgvCount = 3
-        } else {
-            let n = c_copy(out_json, b"{\"error\":\"function argv or command required\"}")
-            if n < out_json.len { out_json[n] = 0u8 }
-            return -1
-        }
-    }
-
-    let canary = j_i64(spec_json, b"canary_weight", 0i64) as i32
+    let canary = parsed_canary as i32
     if ridx > 0 && canary > 0 && canary < 100 {
         for k in 0usize..ridx {
             g_funcs[idx].Revs[k].Weight = 0
@@ -620,6 +650,20 @@ func FnDeploy(
         g_funcs[idx].Revs[ridx].Weight = 100
     }
     g_funcs[idx].RevCount = ridx + 1
+
+    // Persist before registering routes or emitting events; rollback on failure.
+    if !SaveFunctions(cluster_dir) {
+        if was_existing {
+            g_funcs[idx] = g_fn_backup
+        } else {
+            g_funcs[idx].InUse = false
+            g_funcs[idx].NameLen = 0
+            g_funcs[idx].RevCount = 0
+        }
+        let n = c_copy(out_json, b"{\"error\":\"failed to persist function state\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -3
+    }
 
     // Register DeltaDB backing ActorTemplate & Service for warm actor reuse + scale-to-zero.
     var svc_b: [128]u8
@@ -645,7 +689,6 @@ func FnDeploy(
     let _ = IngressRouteSetGlobal(route_b[0..rp], b"http://127.0.0.1:0")
 
     let _ = EmitClusterEvent(now_ms, b"fn.deployed", name_b[0..name_n], rev_cp[0..rev_cp_n])
-    let _ = SaveFunctions(cluster_dir)
 
     var w = json.JsonInit(out_json.len)
     fn_write_one_json(&g_funcs[idx], &mut w, out_json)
@@ -684,6 +727,116 @@ func FnSetTraffic(cluster_dir: str, name: []u8, split_json: []u8, now_ms: i64, m
     return 0
 }
 
+func FnBuildFedSpilloverJSON(
+    idx: usize,
+    ridx: usize,
+    method: []u8,
+    path: []u8,
+    ce_type: []u8,
+    ce_source: []u8,
+    ce_id: []u8,
+    body: []u8,
+    mut dst: []mut u8,
+) -> usize {
+    // Reject spillover if the function relies on local-only state that remote peers cannot mount.
+    if g_funcs[idx].SecretCount > 0 || g_funcs[idx].VolumeNameLen > 0 || g_funcs[idx].SvcBindCount > 0 {
+        return 0
+    }
+    var jw = json.JsonInit(dst.len)
+    json.ObjBegin(&mut jw, dst)
+    json.Key(&mut jw, dst, b"name")
+    json.StrVal(&mut jw, dst, g_funcs[idx].Name[0..g_funcs[idx].NameLen])
+    if g_funcs[idx].Revs[ridx].ImageLen > 0 {
+        json.Key(&mut jw, dst, b"image")
+        json.StrVal(&mut jw, dst, g_funcs[idx].Revs[ridx].Image[0..g_funcs[idx].Revs[ridx].ImageLen])
+    }
+    if g_funcs[idx].Revs[ridx].IsolationLen > 0 {
+        json.Key(&mut jw, dst, b"isolation")
+        json.StrVal(&mut jw, dst, g_funcs[idx].Revs[ridx].Isolation[0..g_funcs[idx].Revs[ridx].IsolationLen])
+    }
+    if g_funcs[idx].GpuCount > 0 {
+        json.Key(&mut jw, dst, b"gpu")
+        json.I64Val(&mut jw, dst, g_funcs[idx].GpuCount as i64)
+    }
+    json.Key(&mut jw, dst, b"env")
+    json.ArrBegin(&mut jw, dst)
+    var eb: [256]u8
+    var ep = c_copy(eb[0..256], b"K8D_FN_NAME=")
+    ep = ep + c_copy(eb[ep..256], g_funcs[idx].Name[0..g_funcs[idx].NameLen])
+    json.StrVal(&mut jw, dst, eb[0..ep])
+    ep = c_copy(eb[0..256], b"K8D_FN_REVISION=")
+    ep = ep + c_copy(eb[ep..256], g_funcs[idx].Revs[ridx].RevID[0..g_funcs[idx].Revs[ridx].RevIDLen])
+    json.StrVal(&mut jw, dst, eb[0..ep])
+    ep = c_copy(eb[0..256], b"K8D_FN_METHOD=")
+    if method.len > 0 { ep = ep + c_copy(eb[ep..256], method) }
+    else { ep = ep + c_copy(eb[ep..256], b"POST") }
+    json.StrVal(&mut jw, dst, eb[0..ep])
+    ep = c_copy(eb[0..256], b"K8D_FN_PATH=")
+    if path.len > 0 { ep = ep + c_copy(eb[ep..256], path) }
+    else { ep = ep + c_copy(eb[ep..256], b"/") }
+    json.StrVal(&mut jw, dst, eb[0..ep])
+    if body.len > 0 {
+        var bcp = body.len
+        if bcp > 240 { bcp = 240 }
+        ep = c_copy(eb[0..256], b"K8D_FN_BODY=")
+        ep = ep + c_copy(eb[ep..256], body[0..bcp])
+        json.StrVal(&mut jw, dst, eb[0..ep])
+    }
+    if ce_type.len > 0 {
+        ep = c_copy(eb[0..256], b"CE_TYPE=")
+        ep = ep + c_copy(eb[ep..256], ce_type)
+        json.StrVal(&mut jw, dst, eb[0..ep])
+    }
+    if ce_source.len > 0 {
+        ep = c_copy(eb[0..256], b"CE_SOURCE=")
+        ep = ep + c_copy(eb[ep..256], ce_source)
+        json.StrVal(&mut jw, dst, eb[0..ep])
+    }
+    if ce_id.len > 0 {
+        ep = c_copy(eb[0..256], b"CE_ID=")
+        ep = ep + c_copy(eb[ep..256], ce_id)
+        json.StrVal(&mut jw, dst, eb[0..ep])
+    }
+    json.ArrEnd(&mut jw, dst)
+    json.Key(&mut jw, dst, b"federation")
+    json.ObjBegin(&mut jw, dst)
+    if g_funcs[idx].FedRegionLen > 0 {
+        json.Key(&mut jw, dst, b"regions")
+        json.ArrBegin(&mut jw, dst)
+        json.StrVal(&mut jw, dst, g_funcs[idx].FedRegion[0..g_funcs[idx].FedRegionLen])
+        json.ArrEnd(&mut jw, dst)
+    }
+    if g_funcs[idx].FedTierLen > 0 {
+        json.Key(&mut jw, dst, b"tier")
+        json.StrVal(&mut jw, dst, g_funcs[idx].FedTier[0..g_funcs[idx].FedTierLen])
+    }
+    if g_funcs[idx].FedMaxCostMicros > 0i64 {
+        json.Key(&mut jw, dst, b"max_cost_micros")
+        json.I64Val(&mut jw, dst, g_funcs[idx].FedMaxCostMicros)
+    }
+    json.Key(&mut jw, dst, b"spillover")
+    json.BoolVal(&mut jw, dst, true)
+    json.ObjEnd(&mut jw, dst)
+    json.Key(&mut jw, dst, b"steps")
+    json.ArrBegin(&mut jw, dst)
+    json.ObjBegin(&mut jw, dst)
+    json.Key(&mut jw, dst, b"id")
+    json.StrVal(&mut jw, dst, b"fn")
+    json.Key(&mut jw, dst, b"argv")
+    json.ArrBegin(&mut jw, dst)
+    for ai in 0usize..g_funcs[idx].Revs[ridx].ArgvCount {
+        json.StrVal(&mut jw, dst, g_funcs[idx].Revs[ridx].Argv[ai][0..g_funcs[idx].Revs[ridx].ArgvLens[ai]])
+    }
+    json.ArrEnd(&mut jw, dst)
+    json.Key(&mut jw, dst, b"cost_micros")
+    json.I64Val(&mut jw, dst, g_funcs[idx].CostMicros)
+    json.ObjEnd(&mut jw, dst)
+    json.ArrEnd(&mut jw, dst)
+    json.ObjEnd(&mut jw, dst)
+    if jw.overflow { return 0 }
+    return jw.pos
+}
+
 func fn_try_fed_spillover(
     cluster_dir: str,
     t: &mut Tables,
@@ -691,6 +844,9 @@ func fn_try_fed_spillover(
     ridx: usize,
     method: []u8,
     path: []u8,
+    ce_type: []u8,
+    ce_source: []u8,
+    ce_id: []u8,
     body: []u8,
     now_ms: i64,
     mut out_buf: []mut u8,
@@ -698,51 +854,10 @@ func fn_try_fed_spillover(
 ) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
     *out_len = 0
     if !g_funcs[idx].FedSpillover { return -1 }
-    var jw = json.JsonInit(g_fn_fed_json.len)
-    json.ObjBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"name")
-    json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].Name[0..g_funcs[idx].NameLen])
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"federation")
-    json.ObjBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    if g_funcs[idx].FedRegionLen > 0 {
-        json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"regions")
-        json.ArrBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-        json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].FedRegion[0..g_funcs[idx].FedRegionLen])
-        json.ArrEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    }
-    if g_funcs[idx].FedTierLen > 0 {
-        json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"tier")
-        json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].FedTier[0..g_funcs[idx].FedTierLen])
-    }
-    if g_funcs[idx].FedMaxCostMicros > 0i64 {
-        json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"max_cost_micros")
-        json.I64Val(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].FedMaxCostMicros)
-    }
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"spillover")
-    json.BoolVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], true)
-    json.ObjEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"steps")
-    json.ArrBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    json.ObjBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"id")
-    json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"fn")
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"argv")
-    json.ArrBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    for ai in 0usize..g_funcs[idx].Revs[ridx].ArgvCount {
-        json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].Revs[ridx].Argv[ai][0..g_funcs[idx].Revs[ridx].ArgvLens[ai]])
-    }
-    json.ArrEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"cost_micros")
-    json.I64Val(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].CostMicros)
-    json.ObjEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    json.ArrEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    let _ = method
-    let _ = path
-    let _ = body
-    json.ObjEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
-    if jw.overflow || !ParseJobSpecJSON(g_fn_fed_json[0..jw.pos], &mut g_fn_fed_job) { return -1 }
+    let jlen = FnBuildFedSpilloverJSON(idx, ridx, method, path, ce_type, ce_source, ce_id, body, g_fn_fed_json[0..g_fn_fed_json.len])
+    if jlen == 0 || !ParseJobSpecJSON(g_fn_fed_json[0..jlen], &mut g_fn_fed_job) { return -1 }
     var flen = 0usize
-    let fst = FedDispatchJob(cluster_dir, t, &g_fn_fed_job, g_fn_fed_json[0..jw.pos], now_ms, g_fn_fed_resp[0..g_fn_fed_resp.len], &mut flen)
+    let fst = FedDispatchJob(cluster_dir, t, &g_fn_fed_job, g_fn_fed_json[0..jlen], now_ms, g_fn_fed_resp[0..g_fn_fed_resp.len], &mut flen)
     if fst >= 200 && fst < 300 {
         var out_un: [32768]u8
         let ulen = json_unescape_copy(j_str(g_fn_fed_resp[0..flen], b"stdout"), out_un[0..32768])
@@ -794,7 +909,7 @@ func FnInvoke(
     // Federated spillover when saturated by concurrency limit or GPU unavailability.
     let gpu_short = g_funcs[idx].GpuCount > 0 && GpuFreeCount() < g_funcs[idx].GpuCount
     if (g_funcs[idx].ActiveConcurrency >= g_funcs[idx].ConcurrencyLimit || gpu_short) && g_funcs[idx].FedSpillover {
-        let s_rc = fn_try_fed_spillover(cluster_dir, t, idx, ridx, method, path, req_body, now_ms, out_buf, out_len)
+        let s_rc = fn_try_fed_spillover(cluster_dir, t, idx, ridx, method, path, ce_type, ce_source, ce_id, req_body, now_ms, out_buf, out_len)
         if s_rc == 0 {
             let end_s = (clock.wall_ns() / 1000000u64) as i64
             *dur_ms_out = end_s - start_ms
@@ -858,7 +973,7 @@ func FnInvoke(
     if active_aid_n == 0 {
         // Last-chance federated spillover if local cluster has zero node capacity.
         if g_funcs[idx].FedSpillover {
-            let s_rc2 = fn_try_fed_spillover(cluster_dir, t, idx, ridx, method, path, req_body, now_ms, out_buf, out_len)
+            let s_rc2 = fn_try_fed_spillover(cluster_dir, t, idx, ridx, method, path, ce_type, ce_source, ce_id, req_body, now_ms, out_buf, out_len)
             if s_rc2 == 0 {
                 *cold_out = true
                 g_funcs[idx].ColdStarts = g_funcs[idx].ColdStarts + 1u64
@@ -876,7 +991,12 @@ func FnInvoke(
 
     // Bind optional volume & service mesh capabilities.
     if g_funcs[idx].VolumeNameLen > 0 {
-        let _ = VolAttachToWorkspace(cluster_dir, active_aid[0..active_aid_n], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen], g_funcs[idx].VolumeMount[0..g_funcs[idx].VolumeMountLen], g_funcs[idx].VolumeRO)
+        if !VolAttachToWorkspace(cluster_dir, active_aid[0..active_aid_n], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen], g_funcs[idx].VolumeMount[0..g_funcs[idx].VolumeMountLen], g_funcs[idx].VolumeRO) {
+            g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64
+            *out_len = c_copy(out_buf, b"volume attach failed for function")
+            let _ = SaveFunctions(cluster_dir)
+            return -6
+        }
     }
     if g_funcs[idx].SvcBindCount > 0 {
         var bstrs: [4]str
@@ -1000,8 +1120,12 @@ func FnInvoke(
     if leased_gpu {
         let _ = GpuRelease(active_aid[0..active_aid_n])
     }
-    if g_funcs[idx].VolumeNameLen > 0 && !g_funcs[idx].VolumeRO && rc == 0 {
-        let _ = VolDetachFromWorkspace(cluster_dir, active_aid[0..active_aid_n], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen], g_funcs[idx].VolumeMount[0..g_funcs[idx].VolumeMountLen], false, now_ms)
+    var eff_rc = rc
+    if g_funcs[idx].VolumeNameLen > 0 && !g_funcs[idx].VolumeRO && eff_rc == 0 {
+        if !VolDetachFromWorkspace(cluster_dir, active_aid[0..active_aid_n], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen], g_funcs[idx].VolumeMount[0..g_funcs[idx].VolumeMountLen], false, now_ms) {
+            eff_rc = -7
+            *out_len = c_copy(out_buf, b"volume write-back failed for function")
+        }
     }
     g_funcs[idx].ActiveConcurrency = g_funcs[idx].ActiveConcurrency - 1
     if g_funcs[idx].ActiveConcurrency < 0 { g_funcs[idx].ActiveConcurrency = 0 }
@@ -1015,10 +1139,10 @@ func FnInvoke(
     g_funcs[idx].InvocationsTotal = g_funcs[idx].InvocationsTotal + 1u64
     g_funcs[idx].Revs[ridx].Invocations = g_funcs[idx].Revs[ridx].Invocations + 1u64
     g_funcs[idx].LastInvokeMs = now_ms
-    if rc != 0 { g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64 }
+    if eff_rc != 0 { g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64 }
     else { g_funcs[idx].TotalSpentMicros = g_funcs[idx].TotalSpentMicros + g_funcs[idx].CostMicros }
     let _ = SaveFunctions(cluster_dir)
-    return rc
+    return eff_rc
 }
 
 // TickFunctions suspends idle actors for functions whose scale gate returns 0.

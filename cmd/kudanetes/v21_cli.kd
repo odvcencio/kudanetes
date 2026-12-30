@@ -93,6 +93,8 @@ func v21_cli_fn(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i6
         if a == "--server" && i + 1 < argc { srv = os.argv(i + 1); i = i + 2; continue }
         if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
         if a == "--token" && i + 1 < argc { tok = os.argv(i + 1); i = i + 2; continue }
+        if a == "--local" || a == "--no-mtls" { i = i + 1; continue }
+        if (a == "--ca" || a == "--cert" || a == "--key") && i + 1 < argc { i = i + 2; continue }
         if a == "--name" && i + 1 < argc { name = os.argv(i + 1); i = i + 2; continue }
         if a == "--image" && i + 1 < argc { image = os.argv(i + 1); i = i + 2; continue }
         if a == "--isolation" && i + 1 < argc { iso = os.argv(i + 1); i = i + 2; continue }
@@ -191,9 +193,9 @@ func v21_cli_fn(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i6
         let _ = cluster.LoadFunctions(dir)
         g_v21_cli_out[0] = 0u8
         let rc = cluster.FnDeploy(dir, &mut t, g_v21_cli_body[0..bw.pos], now_ms, g_v21_cli_out[0..g_v21_cli_out.len])
-        let _ = cluster.Save(dir)
+        let saved = cluster.Save(dir)
         println("{}", str.from_bytes(g_v21_cli_out[0..v21_cstr_len(g_v21_cli_out[0..g_v21_cli_out.len])]))
-        if rc == 0 { return 0 }
+        if rc == 0 && saved { return 0 }
         return 1
     }
     if op == "invoke" {
@@ -324,7 +326,7 @@ func v21_cli_fn(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i6
         if !cluster.LoadOrInit(dir, &mut t) { return 1 }
         let _ = cluster.LoadFunctions(dir)
         if !cluster.FnDelete(dir, &mut t, name.as_bytes(), now_ms) { return 1 }
-        let _ = cluster.Save(dir)
+        if !cluster.Save(dir) { return 1 }
         return 0
     }
     eprintln("k8d fn: unknown op {}", op)
@@ -348,21 +350,153 @@ func v21_cli_vol(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i
         if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
         if a == "--server" && i + 1 < argc { srv = os.argv(i + 1); i = i + 2; continue }
         if a == "--token" && i + 1 < argc { tok = os.argv(i + 1); i = i + 2; continue }
+        if a == "--local" || a == "--no-mtls" { i = i + 1; continue }
+        if (a == "--ca" || a == "--cert" || a == "--key") && i + 1 < argc { i = i + 2; continue }
         if a == "--snap" && i + 1 < argc { snap_id = os.argv(i + 1); i = i + 2; continue }
         if a == "--peer" && i + 1 < argc { peer_id = os.argv(i + 1); i = i + 2; continue }
         if a == "--file" && i + 1 < argc { from_file = os.argv(i + 1); i = i + 2; continue }
         if pn < 4 { pos[pn] = a; pn = pn + 1 }
         i = i + 1
     }
-    let _ = cluster.LoadVolumes(dir)
-    if op == "list" {
-        if srv.len > 0 {
-            var st = 0i32
+    if srv.len > 0 {
+        var st = 0i32
+        if op == "list" {
             let rn = cluster.HttpCallFollowRedirect(srv, b"GET", b"/api/v1/volumes", tok.as_bytes(), b"", b"", g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
             if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
             if st >= 200 && st < 300 { return 0 }
             return 1
         }
+        if op == "create" && pn >= 1 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_cli_body[0..512])
+            json.Key(&mut bw, g_v21_cli_body[0..512], b"name")
+            json.StrVal(&mut bw, g_v21_cli_body[0..512], pos[0].as_bytes())
+            json.ObjEnd(&mut bw, g_v21_cli_body[0..512])
+            let rn = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/volumes", tok.as_bytes(), b"application/json", g_v21_cli_body[0..bw.pos], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "put" && pn >= 2 && (from_file.len > 0 || pn >= 3) {
+            var payload: []u8 = b""
+            if from_file.len > 0 {
+                let fn_n = v21_read_file_all(from_file, g_v21_cli_file[0..g_v21_cli_file.len])
+                if fn_n < 0 { eprintln("cannot read {}", from_file); return 1 }
+                payload = g_v21_cli_file[0..fn_n as usize]
+            } else {
+                payload = pos[2].as_bytes()
+            }
+            var pb: [384]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/volumes/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            let vn = pos[0].as_bytes()
+            for k in 0usize..vn.len { if pp < 384 { pb[pp] = vn[k]; pp = pp + 1 } }
+            let p2 = b"/files/"
+            for k in 0usize..p2.len { if pp < 384 { pb[pp] = p2[k]; pp = pp + 1 } }
+            let fnm = pos[1].as_bytes()
+            for k in 0usize..fnm.len { if pp < 384 { pb[pp] = fnm[k]; pp = pp + 1 } }
+            let rn = cluster.HttpCallFollowRedirect(srv, b"PUT", pb[0..pp], tok.as_bytes(), b"application/octet-stream", payload, g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "get" && pn >= 2 {
+            var pb: [384]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/volumes/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            let vn = pos[0].as_bytes()
+            for k in 0usize..vn.len { if pp < 384 { pb[pp] = vn[k]; pp = pp + 1 } }
+            let p2 = b"/files/"
+            for k in 0usize..p2.len { if pp < 384 { pb[pp] = p2[k]; pp = pp + 1 } }
+            let fnm = pos[1].as_bytes()
+            for k in 0usize..fnm.len { if pp < 384 { pb[pp] = fnm[k]; pp = pp + 1 } }
+            let rn = cluster.HttpCallFollowRedirect(srv, b"GET", pb[0..pp], tok.as_bytes(), b"", b"", g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if st >= 200 && st < 300 {
+                if rn > 0 { print("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+                return 0
+            }
+            if rn > 0 { eprintln("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            return 1
+        }
+        if op == "snapshot" && pn >= 2 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_cli_body[0..512])
+            json.Key(&mut bw, g_v21_cli_body[0..512], b"id")
+            json.StrVal(&mut bw, g_v21_cli_body[0..512], pos[1].as_bytes())
+            json.ObjEnd(&mut bw, g_v21_cli_body[0..512])
+            var pb: [256]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/volumes/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            let vn = pos[0].as_bytes()
+            for k in 0usize..vn.len { if pp < 256 { pb[pp] = vn[k]; pp = pp + 1 } }
+            let p2 = b"/snapshot"
+            for k in 0usize..p2.len { if pp < 256 { pb[pp] = p2[k]; pp = pp + 1 } }
+            let rn = cluster.HttpCallFollowRedirect(srv, b"POST", pb[0..pp], tok.as_bytes(), b"application/json", g_v21_cli_body[0..bw.pos], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "clone" && pn >= 3 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_cli_body[0..512])
+            json.Key(&mut bw, g_v21_cli_body[0..512], b"snapshot")
+            json.StrVal(&mut bw, g_v21_cli_body[0..512], pos[1].as_bytes())
+            json.Key(&mut bw, g_v21_cli_body[0..512], b"target")
+            json.StrVal(&mut bw, g_v21_cli_body[0..512], pos[2].as_bytes())
+            json.ObjEnd(&mut bw, g_v21_cli_body[0..512])
+            var pb: [256]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/volumes/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            let vn = pos[0].as_bytes()
+            for k in 0usize..vn.len { if pp < 256 { pb[pp] = vn[k]; pp = pp + 1 } }
+            let p2 = b"/clone"
+            for k in 0usize..p2.len { if pp < 256 { pb[pp] = p2[k]; pp = pp + 1 } }
+            let rn = cluster.HttpCallFollowRedirect(srv, b"POST", pb[0..pp], tok.as_bytes(), b"application/json", g_v21_cli_body[0..bw.pos], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "sync" && pn >= 1 {
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_v21_cli_body[0..512])
+            json.Key(&mut bw, g_v21_cli_body[0..512], b"peer_id")
+            json.StrVal(&mut bw, g_v21_cli_body[0..512], peer_id.as_bytes())
+            json.Key(&mut bw, g_v21_cli_body[0..512], b"snapshot")
+            json.StrVal(&mut bw, g_v21_cli_body[0..512], snap_id.as_bytes())
+            json.ObjEnd(&mut bw, g_v21_cli_body[0..512])
+            var pb: [256]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/volumes/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            let vn = pos[0].as_bytes()
+            for k in 0usize..vn.len { if pp < 256 { pb[pp] = vn[k]; pp = pp + 1 } }
+            let p2 = b"/sync"
+            for k in 0usize..p2.len { if pp < 256 { pb[pp] = p2[k]; pp = pp + 1 } }
+            let rn = cluster.HttpCallFollowRedirect(srv, b"POST", pb[0..pp], tok.as_bytes(), b"application/json", g_v21_cli_body[0..bw.pos], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "rm" && pn >= 1 {
+            var pb: [256]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/volumes/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            let vn = pos[0].as_bytes()
+            for k in 0usize..vn.len { if pp < 256 { pb[pp] = vn[k]; pp = pp + 1 } }
+            let _ = cluster.HttpCallFollowRedirect(srv, b"DELETE", pb[0..pp], tok.as_bytes(), b"", b"", g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        eprintln("k8d vol: invalid arguments for {}", op)
+        return 2
+    }
+    let _ = cluster.LoadVolumes(dir)
+    if op == "list" {
         let n = cluster.VolWriteListJSON(g_v21_cli_out[0..g_v21_cli_out.len])
         println("{}", str.from_bytes(g_v21_cli_out[0..n]))
         return 0
@@ -372,12 +506,14 @@ func v21_cli_vol(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i
         println("{\"ok\":true,\"name\":\"{}\"}", pos[0])
         return 0
     }
-    if op == "put" && pn >= 2 {
-        var payload = pos[2].as_bytes()
+    if op == "put" && pn >= 2 && (from_file.len > 0 || pn >= 3) {
+        var payload: []u8 = b""
         if from_file.len > 0 {
             let fn_n = v21_read_file_all(from_file, g_v21_cli_file[0..g_v21_cli_file.len])
             if fn_n < 0 { eprintln("cannot read {}", from_file); return 1 }
             payload = g_v21_cli_file[0..fn_n as usize]
+        } else {
+            payload = pos[2].as_bytes()
         }
         if !cluster.VolPutFile(dir, pos[0].as_bytes(), pos[1].as_bytes(), payload, now_ms) { eprintln("vol put failed"); return 1 }
         println("{\"ok\":true}")
@@ -402,7 +538,6 @@ func v21_cli_vol(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i
     }
     if op == "sync" && pn >= 1 {
         let _ = cluster.LoadFedPeers(dir)
-        let _ = cluster.SetClientMtlsDirOpt(dir, false)
         var olen = 0usize
         let st = cluster.VolSyncFromPeer(dir, peer_id.as_bytes(), pos[0].as_bytes(), snap_id.as_bytes(), b"k8d-admin", now_ms, g_v21_cli_out[0..4096], &mut olen)
         println("{}", str.from_bytes(g_v21_cli_out[0..olen]))
@@ -436,6 +571,8 @@ func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i3
         if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
         if a == "--server" && i + 1 < argc { srv = os.argv(i + 1); i = i + 2; continue }
         if a == "--token" && i + 1 < argc { tok = os.argv(i + 1); i = i + 2; continue }
+        if a == "--local" || a == "--no-mtls" { i = i + 1; continue }
+        if (a == "--ca" || a == "--cert" || a == "--key") && i + 1 < argc { i = i + 2; continue }
         if a == "--name" && i + 1 < argc { name = os.argv(i + 1); i = i + 2; continue }
         if a == "--kind" && i + 1 < argc { kind = os.argv(i + 1); i = i + 2; continue }
         if a == "--target" && i + 1 < argc { target = os.argv(i + 1); i = i + 2; continue }
@@ -445,6 +582,62 @@ func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i3
         if a == "--require-mtls" { req_mtls = true; i = i + 1; continue }
         if name.len == 0 { name = a }
         i = i + 1
+    }
+    if srv.len > 0 {
+        var st = 0i32
+        if op == "list" {
+            let rn = cluster.HttpCallFollowRedirect(srv, b"GET", b"/api/v1/mesh/services", tok.as_bytes(), b"", b"", g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "register" {
+            var bw = json.JsonInit(2048)
+            json.ObjBegin(&mut bw, g_v21_cli_body[0..2048])
+            json.Key(&mut bw, g_v21_cli_body[0..2048], b"name")
+            json.StrVal(&mut bw, g_v21_cli_body[0..2048], name.as_bytes())
+            json.Key(&mut bw, g_v21_cli_body[0..2048], b"kind")
+            json.StrVal(&mut bw, g_v21_cli_body[0..2048], kind.as_bytes())
+            json.Key(&mut bw, g_v21_cli_body[0..2048], b"target")
+            json.StrVal(&mut bw, g_v21_cli_body[0..2048], target.as_bytes())
+            if peer.len > 0 { json.Key(&mut bw, g_v21_cli_body[0..2048], b"peer_id"); json.StrVal(&mut bw, g_v21_cli_body[0..2048], peer.as_bytes()) }
+            json.Key(&mut bw, g_v21_cli_body[0..2048], b"require_mtls")
+            json.BoolVal(&mut bw, g_v21_cli_body[0..2048], req_mtls)
+            if allow_cn.len > 0 {
+                json.Key(&mut bw, g_v21_cli_body[0..2048], b"allowed_callers")
+                json.ArrBegin(&mut bw, g_v21_cli_body[0..2048])
+                json.StrVal(&mut bw, g_v21_cli_body[0..2048], allow_cn.as_bytes())
+                json.ArrEnd(&mut bw, g_v21_cli_body[0..2048])
+            }
+            json.ObjEnd(&mut bw, g_v21_cli_body[0..2048])
+            let rn = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/mesh/services", tok.as_bytes(), b"application/json", g_v21_cli_body[0..bw.pos], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "call" {
+            var pb: [160]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/mesh/call/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            for k in 0usize..name.len { pb[pp] = name[k]; pp = pp + 1 }
+            let rn = cluster.HttpCallFollowRedirect(srv, b"POST", pb[0..pp], tok.as_bytes(), b"application/json", data.as_bytes(), g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if op == "rm" {
+            var pb: [160]u8
+            var pp = 0usize
+            let p1 = b"/api/v1/mesh/services/"
+            for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
+            for k in 0usize..name.len { pb[pp] = name[k]; pp = pp + 1 }
+            let _ = cluster.HttpCallFollowRedirect(srv, b"DELETE", pb[0..pp], tok.as_bytes(), b"", b"", g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        eprintln("k8d svc-mesh: invalid args for {}", op)
+        return 2
     }
     let _ = cluster.LoadSvcMesh(dir)
     if op == "list" {
@@ -503,6 +696,9 @@ func v21_cli_gpu(argc: usize, server_addr: str, token: str, now_ms: i64) -> i32 
         let a = os.argv(i)
         if a == "--server" && i + 1 < argc { srv = os.argv(i + 1); i = i + 2; continue }
         if a == "--token" && i + 1 < argc { tok = os.argv(i + 1); i = i + 2; continue }
+        if a == "--dir" && i + 1 < argc { i = i + 2; continue }
+        if a == "--local" || a == "--no-mtls" { i = i + 1; continue }
+        if (a == "--ca" || a == "--cert" || a == "--key") && i + 1 < argc { i = i + 2; continue }
         i = i + 1
     }
     if srv.len > 0 {
@@ -518,53 +714,139 @@ func v21_cli_gpu(argc: usize, server_addr: str, token: str, now_ms: i64) -> i32 
     return 0
 }
 
-func v21_cli_import(argc: usize, cdir: str, now_ms: i64) -> i32 uses /fs:rw, /io/stdout:wo, /io/stderr:wo {
+func v21_cli_import(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     if argc < 4 || os.argv(2) != "k8s" {
-        eprintln("usage: k8d import k8s <manifest.yaml> [--apply] [--dir <d>]")
+        eprintln("usage: k8d import k8s <manifest.yaml> [--apply] [--skip-secrets] [--dir <d>] [--server <s>]")
         return 2
     }
     let path = os.argv(3)
     var dir = cdir
+    var srv = server_addr
+    var tok = token
     var apply = false
+    var skip_secrets = false
     var i = 4usize
     while i < argc {
         let a = os.argv(i)
         if a == "--apply" { apply = true; i = i + 1; continue }
+        if a == "--skip-secrets" { skip_secrets = true; i = i + 1; continue }
         if a == "--dir" && i + 1 < argc { dir = os.argv(i + 1); i = i + 2; continue }
+        if a == "--server" && i + 1 < argc { srv = os.argv(i + 1); i = i + 2; continue }
+        if a == "--token" && i + 1 < argc { tok = os.argv(i + 1); i = i + 2; continue }
+        if a == "--local" || a == "--no-mtls" { i = i + 1; continue }
+        if (a == "--ca" || a == "--cert" || a == "--key") && i + 1 < argc { i = i + 2; continue }
         i = i + 1
     }
     let rn = v21_read_file_all(path, g_v21_cli_file[0..g_v21_cli_file.len])
     if rn <= 0 { eprintln("k8d import k8s: cannot read {}", path); return 1 }
-    let out_n = cluster.K8sImportYAML(g_v21_cli_file[0..rn as usize], g_v21_cli_out[0..g_v21_cli_out.len])
+    var out_n = 0usize
+    if srv.len > 0 && !apply {
+        var st = 0i32
+        out_n = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/import/k8s", tok.as_bytes(), b"application/yaml", g_v21_cli_file[0..rn as usize], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
+        if out_n > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..out_n])) }
+        if st >= 200 && st < 300 { return 0 }
+        return 1
+    }
+    out_n = cluster.K8sImportYAML(g_v21_cli_file[0..rn as usize], g_v21_cli_out[0..g_v21_cli_out.len])
     if out_n == 0 { eprintln("k8d import k8s: parse failed"); return 1 }
+    var apply_failed = false
     if apply {
+        let doc = g_v21_cli_out[0..out_n]
+        let rf = json.Field(doc, b"resources")
+        if rf.err != 0 || rf.val.start >= doc.len || doc[rf.val.start] != 91u8 {
+            eprintln("k8d import k8s --apply: invalid resources payload")
+            return 1
+        }
         var t: cluster.Tables
-        if cluster.LoadOrInit(dir, &mut t) {
+        if srv.len == 0 {
+            if !cluster.LoadOrInit(dir, &mut t) {
+                eprintln("k8d import k8s --apply: failed to load cluster state in {}", dir)
+                return 1
+            }
             let _ = cluster.LoadFunctions(dir)
-            let doc = g_v21_cli_out[0..out_n]
-            let rf = json.Field(doc, b"resources")
-            if rf.err == 0 && rf.val.start < doc.len && doc[rf.val.start] == 91u8 {
-                var p = json.SkipWs(doc, rf.val.start + 1)
-                while p < rf.val.end && doc[p] != 93u8 {
-                    if doc[p] == 44u8 { p = json.SkipWs(doc, p + 1); continue }
-                    let rv = json.ReadValue(doc, p)
-                    if rv.err != 0 { break }
-                    let robj = doc[rv.val.start..rv.val.end]
-                    p = json.SkipWs(doc, rv.val.end)
-                    let kf = json.Field(robj, b"kind")
-                    let sf = json.Field(robj, b"spec")
-                    if kf.err == 0 && sf.err == 0 {
-                        let kraw = robj[kf.val.start..kf.val.end]
-                        if kraw.len >= 10 && kraw[1] == 102u8 && kraw[2] == 117u8 { // "function"
-                            let _ = cluster.FnDeploy(dir, &mut t, robj[sf.val.start..sf.val.end], now_ms, g_v21_cli_body[0..g_v21_cli_body.len])
-                        }
+        }
+        var p = json.SkipWs(doc, rf.val.start + 1)
+        while p < rf.val.end && doc[p] != 93u8 {
+            if doc[p] == 44u8 { p = json.SkipWs(doc, p + 1); continue }
+            let rv = json.ReadValue(doc, p)
+            if rv.err != 0 { apply_failed = true; break }
+            let robj = doc[rv.val.start..rv.val.end]
+            p = json.SkipWs(doc, rv.val.end)
+            let kf = json.Field(robj, b"kind")
+            let sf = json.Field(robj, b"spec")
+            if kf.err != 0 || sf.err != 0 {
+                eprintln("k8d import k8s --apply: malformed resource entry")
+                apply_failed = true
+                continue
+            }
+            var kraw = robj[kf.val.start..kf.val.end]
+            if kraw.len >= 2 && kraw[0] == 34u8 && kraw[kraw.len - 1] == 34u8 {
+                kraw = kraw[1..kraw.len - 1]
+            }
+            let spec = robj[sf.val.start..sf.val.end]
+            let ks = str.from_bytes(kraw)
+            if ks == "function" {
+                if srv.len > 0 {
+                    var st = 0i32
+                    let _ = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/functions", tok.as_bytes(), b"application/json", spec, g_v21_cli_body[0..g_v21_cli_body.len], &mut st)
+                    if st < 200 || st >= 300 {
+                        eprintln("k8d import k8s --apply: function deploy failed (HTTP {})", st)
+                        apply_failed = true
+                    }
+                } else {
+                    g_v21_cli_body[0] = 0u8
+                    if cluster.FnDeploy(dir, &mut t, spec, now_ms, g_v21_cli_body[0..g_v21_cli_body.len]) != 0 {
+                        eprintln("k8d import k8s --apply: function deploy failed: {}", str.from_bytes(g_v21_cli_body[0..v21_cstr_len(g_v21_cli_body[0..g_v21_cli_body.len])]))
+                        apply_failed = true
                     }
                 }
+            } else if ks == "job" {
+                if srv.len > 0 {
+                    var st = 0i32
+                    let jr = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/jobs/submit", tok.as_bytes(), b"application/json", spec, g_v21_cli_body[0..g_v21_cli_body.len], &mut st)
+                    if st < 200 || st >= 300 || cluster.BytesHasSub(g_v21_cli_body[0..jr], b"\"status\":\"domain_failed\"") {
+                        eprintln("k8d import k8s --apply: job submit failed (HTTP {})", st)
+                        apply_failed = true
+                    }
+                } else {
+                    g_v21_cli_body[0] = 0u8
+                    if cluster.SubmitJobJSON(dir, &mut t, spec, now_ms, g_v21_cli_body[0..g_v21_cli_body.len]) != 0 {
+                        eprintln("k8d import k8s --apply: job submit failed: {}", str.from_bytes(g_v21_cli_body[0..v21_cstr_len(g_v21_cli_body[0..g_v21_cli_body.len])]))
+                        apply_failed = true
+                    }
+                }
+            } else if ks == "cron" {
+                var cname_b: [128]u8
+                var cname_n = 0usize
+                var civ_ms = 0i64
+                if srv.len > 0 {
+                    var st = 0i32
+                    let _ = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/cron", tok.as_bytes(), b"application/json", spec, g_v21_cli_body[0..g_v21_cli_body.len], &mut st)
+                    if st < 200 || st >= 300 {
+                        eprintln("k8d import k8s --apply: cron apply failed (HTTP {})", st)
+                        apply_failed = true
+                    }
+                } else if !cluster.CreateCronJobFromJSON(&mut t, spec, cname_b[0..128], &mut cname_n, &mut civ_ms) {
+                    eprintln("k8d import k8s --apply: cron resource requires explicit interval_ms/every_seconds and command/argv")
+                    apply_failed = true
+                }
+            } else if ks == "secret" {
+                if !skip_secrets {
+                    eprintln("k8d import k8s --apply: redacted secret requires manual `k8d secret set` (or pass --skip-secrets)")
+                    apply_failed = true
+                }
+            } else {
+                eprintln("k8d import k8s --apply: unsupported resource kind '{}'", ks)
+                apply_failed = true
             }
-            let _ = cluster.Save(dir)
+        }
+        if srv.len == 0 && !cluster.Save(dir) {
+            eprintln("k8d import k8s --apply: failed to persist cluster state")
+            apply_failed = true
         }
     }
     println("{}", str.from_bytes(g_v21_cli_out[0..out_n]))
+    if apply_failed { return 1 }
     return 0
 }
 
@@ -573,6 +855,6 @@ func cmd_v21_dispatch(sub: str, argc: usize, cdir: str, server_addr: str, token:
     if sub == "vol" { return v21_cli_vol(argc, cdir, server_addr, token, now_ms) }
     if sub == "svc-mesh" { return v21_cli_svcmesh(argc, cdir, server_addr, token) }
     if sub == "gpu" { return v21_cli_gpu(argc, server_addr, token, now_ms) }
-    if sub == "import" { return v21_cli_import(argc, cdir, now_ms) }
+    if sub == "import" { return v21_cli_import(argc, cdir, server_addr, token, now_ms) }
     return -1
 }

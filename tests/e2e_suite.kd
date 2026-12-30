@@ -3781,6 +3781,92 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         kill_all_bg(); eprintln("FAIL: v21 /metrics: st={} body={}", m21_st, str.from_bytes(g_e2e_body[0..out_n])); return 524
     }
 
+    // 35k. Astra FINDING-001: remote CLI `--server` MUST NOT touch local volumes or mesh state.
+    let v21_loc_dir = "/tmp/k8d_e2e_v21_local"
+    clean_tmp_dir(v21_loc_dir)
+    let _ = fs.mkdir_all(v21_loc_dir)
+    var vl_c: [5]str = ["vol", "create", "keep-local", "--dir", v21_loc_dir]
+    if run_bin(k8d, vl_c[0..5], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: local vol create keep-local"); return 531
+    }
+    var vl_rm_rem: [7]str = ["vol", "rm", "keep-local", "--dir", v21_loc_dir, "--server", v21_ep]
+    if run_bin(k8d, vl_rm_rem[0..7], 5000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: remote vol rm keep-local should have failed 404"); return 532
+    }
+    var vl_ls: [4]str = ["vol", "list", "--dir", v21_loc_dir]
+    if run_bin(k8d, vl_ls[0..4], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"keep-local") {
+        kill_all_bg(); eprintln("FAIL: local vol keep-local erased by remote rm!"); return 533
+    }
+    var vr_c: [5]str = ["vol", "create", "rem-vol", "--server", v21_ep]
+    var vr_p: [7]str = ["vol", "put", "rem-vol", "sub/f.txt", "nested-remote", "--server", v21_ep]
+    var vr_g: [6]str = ["vol", "get", "rem-vol", "sub/f.txt", "--server", v21_ep]
+    var vr_r: [5]str = ["vol", "rm", "rem-vol", "--server", v21_ep]
+    if run_bin(k8d, vr_c[0..5], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: remote vol create"); return 534
+    }
+    if run_bin(k8d, vr_p[0..7], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: remote vol put"); return 535
+    }
+    if run_bin(k8d, vr_g[0..6], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"nested-remote") {
+        kill_all_bg(); eprintln("FAIL: remote vol get"); return 536
+    }
+    if run_bin(k8d, vr_r[0..5], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: remote vol rm"); return 537
+    }
+    var mr_reg: [10]str = ["svc-mesh", "register", "--name", "rem-svc", "--kind", "function", "--target", "greeter", "--server", v21_ep]
+    var mr_ls: [4]str = ["svc-mesh", "list", "--server", v21_ep]
+    var mr_rm: [5]str = ["svc-mesh", "rm", "rem-svc", "--server", v21_ep]
+    if run_bin(k8d, mr_reg[0..10], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: remote svc-mesh register"); return 538
+    }
+    if run_bin(k8d, mr_ls[0..4], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"rem-svc") {
+        kill_all_bg(); eprintln("FAIL: remote svc-mesh list"); return 539
+    }
+    if run_bin(k8d, mr_rm[0..5], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: remote svc-mesh rm"); return 540
+    }
+
+    // 35l. Astra FINDING-003: nested volume mount + RW write-back across job execution.
+    if http_post(v21_ep, b"/api/v1/volumes/data1/files/config/app.json", b"", b"", b"{\"mode\":\"nested\"}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: nested vol put"); return 541
+    }
+    if http_post(v21_ep, b"/api/v1/volumes/data1/snapshot", b"", b"", b"{\"id\":\"s2\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: nested vol snap"); return 542
+    }
+    if http_post(v21_ep, b"/api/v1/volumes/data1/clone", b"", b"", b"{\"snapshot\":\"s2\",\"target\":\"data3\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: nested vol clone"); return 543
+    }
+    let nj_st = http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"nestjob\",\"volumes\":[{\"name\":\"data3\",\"mount\":\"mnt\",\"read_only\":false}],\"steps\":[{\"id\":\"n\",\"argv\":[\"/bin/sh\",\"-c\",\"mkdir -p mnt/nested && cat mnt/config/app.json > mnt/nested/out.txt && cat mnt/nested/out.txt\"]}]}", &mut out_n)
+    if nj_st != 200 || !b_has(g_e2e_body[0..out_n], b"nested") {
+        kill_all_bg(); eprintln("FAIL: nested vol job: st={} body={}", nj_st, str.from_bytes(g_e2e_body[0..out_n])); return 544
+    }
+    if http_get_st(v21_ep, b"/api/v1/volumes/data3/files/nested/out.txt", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"nested") {
+        kill_all_bg(); eprintln("FAIL: nested vol write-back missing: {}", str.from_bytes(g_e2e_body[0..out_n])); return 545
+    }
+
+    // 35m. Astra FINDING-008 & FINDING-009: k8d import k8s --apply without trailing newline + secret fail-closed.
+    let imp_path = "/tmp/k8d_e2e_v21_import.yaml"
+    let _ = fs.write_file(imp_path, b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: imp-fn\nspec:\n  template:\n    spec:\n      containers:\n      - name: imp-fn\n        command: [\"/bin/echo\",\"imported\"]\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: imp-sec\nstringData:\n  KEY: val")
+    var imp_fail: [6]str = ["import", "k8s", imp_path, "--apply", "--server", v21_ep]
+    if run_bin(k8d, imp_fail[0..6], 5000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: import --apply with redacted secret should fail non-zero"); return 546
+    }
+    var imp_ok: [7]str = ["import", "k8s", imp_path, "--apply", "--skip-secrets", "--server", v21_ep]
+    if run_bin(k8d, imp_ok[0..7], 5000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: import --apply --skip-secrets failed"); return 547
+    }
+    if http_get_st(v21_ep, b"/api/v1/functions", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"name\":\"imp-fn\"") {
+        kill_all_bg(); eprintln("FAIL: imported function missing"); return 548
+    }
+
+    // 35n. Astra FINDING-011: HTTP 400 on invalid GPU requests.
+    if http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"g9\",\"gpu\":9,\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut out_n) != 400 {
+        kill_all_bg(); eprintln("FAIL: gpu=9 should return HTTP 400"); return 549
+    }
+    if http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"gm1\",\"limits\":{\"gpu\":-1},\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut out_n) != 400 {
+        kill_all_bg(); eprintln("FAIL: limits.gpu=-1 should return HTTP 400"); return 550
+    }
+
     kill_all_bg()
     println("ALL KUDANETES E2E TESTS PASSED")
     return 0

@@ -308,30 +308,29 @@ func K8sImportYAML(yaml_bytes: []u8, mut out_json: []mut u8) -> usize {
     var count = 0i64
     var doc_start = 0usize
     var pos = 0usize
-    while pos <= yaml_bytes.len {
-        var is_sep = false
+    while pos < yaml_bytes.len {
         var line_end = pos
-        if pos == yaml_bytes.len {
-            is_sep = true
-        } else {
-            while line_end < yaml_bytes.len && yaml_bytes[line_end] != 10u8 {
-                line_end = line_end + 1
-            }
-            let lt = k8s_trim(yaml_bytes[pos..line_end])
-            if c_eq(lt, b"---") { is_sep = true }
+        while line_end < yaml_bytes.len && yaml_bytes[line_end] != 10u8 {
+            line_end = line_end + 1
         }
-        if is_sep {
+        let lt = k8s_trim(yaml_bytes[pos..line_end])
+        if c_eq(lt, b"---") {
             if pos > doc_start {
                 k8s_parse_doc(yaml_bytes[doc_start..pos], &mut g_k8s_doc)
                 if k8s_emit_doc_json(&g_k8s_doc, &mut w, out_json) {
                     count = count + 1i64
                 }
             }
-            if pos >= yaml_bytes.len { break }
             pos = line_end + 1
             doc_start = pos
         } else {
             pos = line_end + 1
+        }
+    }
+    if doc_start < yaml_bytes.len {
+        k8s_parse_doc(yaml_bytes[doc_start..yaml_bytes.len], &mut g_k8s_doc)
+        if k8s_emit_doc_json(&g_k8s_doc, &mut w, out_json) {
+            count = count + 1i64
         }
     }
 
