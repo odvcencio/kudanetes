@@ -800,6 +800,7 @@ func v21_cli_import(argc: usize, cdir: str, server_addr: str, token: str, now_ms
                 return 1
             }
             let _ = cluster.LoadFunctions(dir)
+            let _ = cluster.GpuProbeLocal()
         }
         var p = json.SkipWs(doc, rf.val.start + 1)
         while p < rf.val.end && doc[p] != 93u8 {

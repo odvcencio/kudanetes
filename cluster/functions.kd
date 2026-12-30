@@ -90,6 +90,9 @@ func FnTrafficSplitGate(weights: []i32, count: usize) -> bool {
 // FnScaleGate computes desired replicas clamped to [min_scale, max_scale], scaling
 // to zero when active == 0 && idle_ms >= idle_timeout_ms && min_scale == 0.
 func FnScaleGate(min_scale: i32, max_scale: i32, active: i32, idle_ms: i64, idle_timeout_ms: i64) -> i32 {
+    if max_scale <= 0 {
+        return 0
+    }
     var eff_min = min_scale
     if eff_min < 0 { eff_min = 0 }
     var eff_max = max_scale
@@ -541,14 +544,30 @@ func FnDeploy(
     let mf = json.Field(spec_json, b"min_scale")
     if mf.err == 0 {
         var ms = j_i64(spec_json, b"min_scale", 0i64) as i32
-        if ms < 0 { ms = 0 }
+        if ms < 0 {
+            if was_existing { g_funcs[idx] = g_fn_backup } else { g_funcs[idx].InUse = false; g_funcs[idx].NameLen = 0 }
+            let n = c_copy(out_json, b"{\"error\":\"min_scale must be >= 0\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -1
+        }
         g_funcs[idx].MinScale = ms
     }
     let xf = json.Field(spec_json, b"max_scale")
     if xf.err == 0 {
-        var xs = j_i64(spec_json, b"max_scale", 4i64) as i32
-        if xs < g_funcs[idx].MinScale { xs = g_funcs[idx].MinScale }
+        let xs = j_i64(spec_json, b"max_scale", 4i64) as i32
+        if xs <= 0 || xs < g_funcs[idx].MinScale {
+            if was_existing { g_funcs[idx] = g_fn_backup } else { g_funcs[idx].InUse = false; g_funcs[idx].NameLen = 0 }
+            let n = c_copy(out_json, b"{\"error\":\"max_scale must be >= 1 and >= min_scale\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -1
+        }
         g_funcs[idx].MaxScale = xs
+    }
+    if g_funcs[idx].MaxScale <= 0 || g_funcs[idx].MaxScale < g_funcs[idx].MinScale {
+        if was_existing { g_funcs[idx] = g_fn_backup } else { g_funcs[idx].InUse = false; g_funcs[idx].NameLen = 0 }
+        let n = c_copy(out_json, b"{\"error\":\"max_scale must be >= 1 and >= min_scale\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -1
     }
     let idf = json.Field(spec_json, b"idle_timeout_ms")
     if idf.err == 0 {

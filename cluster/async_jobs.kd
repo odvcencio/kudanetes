@@ -353,13 +353,18 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
         sec_envs[sec_n] = str.from_bytes(gpu_env_b[0..gp])
         sec_n = sec_n + 1
     }
+    var img_b: [256]u8
+    var img_n = 0usize
+    if g_async_jobs[slot_idx].Job.ImageLen > 0 {
+        img_n = c_copy(img_b[0..256], g_async_jobs[slot_idx].Job.Image[0..g_async_jobs[slot_idx].Job.ImageLen])
+    }
     var ok = false
     if ac == 0 {
         ok = true
     } else if is_rem {
-        ok = StartRemoteAsync(cluster_dir, str.from_bytes(naddr_b[0..naddr_n]), child_copy[0..child_n], eff_iso, b"", airgap, ckpt[0..64], args[0..ac])
+        ok = StartRemoteAsync(cluster_dir, str.from_bytes(naddr_b[0..naddr_n]), child_copy[0..child_n], eff_iso, img_b[0..img_n], airgap, ckpt[0..64], args[0..ac])
     } else {
-        ok = StartLocalAsync(cluster_dir, child_copy[0..child_n], eff_iso, b"", airgap, args[0..ac], sec_envs[0..sec_n])
+        ok = StartLocalAsync(cluster_dir, child_copy[0..child_n], eff_iso, img_b[0..img_n], airgap, args[0..ac], sec_envs[0..sec_n])
     }
     if !ok {
         terminate_branch_actor(cluster_dir, t, child_copy[0..child_n], nid_b[0..nid_n], naddr_b[0..naddr_n], is_rem, false)

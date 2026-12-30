@@ -3948,6 +3948,23 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         kill_all_bg(); eprintln("FAIL: remote fn deploy --gpu 0 did not clear gpu: {}", str.from_bytes(g_e2e_out[0..out_n])); return 565
     }
 
+    // 35t. Astra Round-4 FINDING-004: Local import k8s GPU Job with K8D_SIMULATED_GPUS=1 and zero peers.
+    let gpu_yaml = "/tmp/k8d_e2e_v21_gpujob.yaml"
+    let _ = fs.write_file(gpu_yaml, b"apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: imp-gpu-job\nspec:\n  template:\n    spec:\n      containers:\n      - name: g\n        resources:\n          limits:\n            nvidia.com/gpu: 1\n        command: [\"/bin/sh\", \"-c\", \"echo IGPU=$CUDA_VISIBLE_DEVICES\"]")
+    let gpu_loc_dir = "/tmp/k8d_e2e_v21_gpu_local"
+    clean_tmp_dir(gpu_loc_dir)
+    let _ = fs.mkdir_all(gpu_loc_dir)
+    var igpu_cmd: [9]str = ["K8D_SIMULATED_GPUS=1", k8d, "import", "k8s", gpu_yaml, "--apply", "--local", "--dir", gpu_loc_dir]
+    if run_bin("/usr/bin/env", igpu_cmd[0..9], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: local import k8s GPU job failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 566
+    }
+
+    // 35u. Astra Round-4 FINDING-003: Async job preserves image field on launch (accepted & completed).
+    let aj_img_st = http_post(v21_ep, b"/api/v1/jobs/submit?async=1", b"", b"", b"{\"name\":\"aj-img\",\"image\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"aj-img-ok\"]}]}", &mut out_n)
+    if aj_img_st != 202 {
+        kill_all_bg(); eprintln("FAIL: async job with image expected 202, got {}: {}", aj_img_st, str.from_bytes(g_e2e_body[0..out_n])); return 567
+    }
+
     kill_all_bg()
     println("ALL KUDANETES E2E TESTS PASSED")
     return 0

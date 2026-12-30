@@ -384,10 +384,20 @@ func VolGetFile(cluster_dir: str, name: []u8, rel_path: []u8, mut out: []mut u8)
     return read_file_bytes(fpath, out)
 }
 
+func vol_has_snap(vol: &VolumeDef, snap_id: []u8) -> bool {
+    for i in 0usize..vol.SnapCount {
+        if c_eq(vol.Snaps[i].ID[0..vol.Snaps[i].IDLen], snap_id) {
+            return true
+        }
+    }
+    return false
+}
+
 func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut dig_out64: []mut u8) -> bool uses /fs:rw {
     let idx_i = VolFind(name)
     if idx_i < 0 || !vol_valid_name(snap_id) { return false }
     let idx = idx_i as usize
+    if vol_has_snap(&g_volumes[idx], snap_id) { return false }
     if g_volumes[idx].SnapCount >= MAX_VOL_SNAPS { return false }
     let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
     var truncated = false
@@ -541,7 +551,12 @@ func VolSyncFromPeer(
         *out_len = c_copy(out_json, b"{\"error\":\"missing or invalid volume snapshot sha256\"}")
         return 502i32
     }
-    if VolFind(vol_name) < 0 {
+    let existing_vidx = VolFind(vol_name)
+    if existing_vidx >= 0 && vol_has_snap(&g_volumes[existing_vidx as usize], snap_id) {
+        *out_len = c_copy(out_json, b"{\"error\":\"snapshot already exists\"}")
+        return 409i32
+    }
+    if existing_vidx < 0 {
         if !VolCreate(cluster_dir, vol_name, owner_cn, false, 0i64, now_ms) {
             *out_len = c_copy(out_json, b"{\"error\":\"failed to create local volume\"}")
             return 500i32
@@ -590,7 +605,7 @@ func vol_trash_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
     let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
     var p = c_copy(dst, kdir.as_bytes())
     if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
-    p = p + c_copy(dst[p..dst.len], b"volumes/.deleting-")
+    p = p + c_copy(dst[p..dst.len], b"volumes_trash/")
     p = p + c_copy(dst[p..dst.len], name)
     return str.from_bytes(dst[0..p])
 }
@@ -598,6 +613,13 @@ func vol_trash_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
 func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
     let idx_i = VolFind(name)
     if idx_i < 0 { return false }
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    var troot_b: [512]u8
+    let troot = c_join(kdir, "volumes_trash", troot_b[0..512])
+    if fs.mkdir_all(troot).err != 0 {
+        return false
+    }
     var vroot_b: [512]u8
     var vtrash_b: [512]u8
     let vroot = vol_root_dir(cluster_dir, name, vroot_b[0..512])

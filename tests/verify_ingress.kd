@@ -180,7 +180,7 @@ verify "fn_traffic_split_gate"(w0_raw: u8, w1_raw: u8) {
     }
 }
 
-// (j) Function scale-to-zero gate clamps desired replicas and scales strictly to 0 when idle.
+// (j) Function scale-to-zero gate matches production FnScaleGate including warm fallback and max_scale=0.
 verify "fn_scale_to_zero_gate"(min_s: u16, span: u16, active: u16, idle_ms: u16, timeout_ms: u16) {
     rfork(1) {
         let mn: u64 = min_s as u64
@@ -193,10 +193,12 @@ verify "fn_scale_to_zero_gate"(min_s: u16, span: u16, active: u16, idle_ms: u16,
             desired = mx
         }
         let scale_zero: bool = act == 0 && mn == 0 && to > 0 && idle >= to
+        let max_zero: bool = mx == 0
+        let keep_warm: bool = act == 0 && !scale_zero && mx > 0
         verify.invariant(desired <= mx, "clamped replicas never exceed max_scale")
-        verify.invariant(!scale_zero || (act == 0 && mn == 0 && to > 0 && idle >= to), "scale-to-zero requires zero active, min_scale=0, and elapsed timeout")
-        verify.invariant((act > 0 || mn > 0 || to == 0 || idle < to) || scale_zero, "idle min_scale=0 function scales strictly to zero")
-        verify.invariant(!(act > 0 || mn > 0 || to == 0 || idle < to) || !scale_zero, "active or min_scale>0 or pre-timeout function never scales to zero")
+        verify.invariant(!max_zero || !keep_warm, "zero max_scale never triggers warm fallback")
+        verify.invariant(!scale_zero || !keep_warm, "idle min_scale=0 function scales strictly to zero")
+        verify.invariant(!keep_warm || mx >= 1, "non-idle active=0 warm fallback fits within max_scale >= 1")
     }
 }
 

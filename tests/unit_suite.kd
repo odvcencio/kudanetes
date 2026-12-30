@@ -1714,6 +1714,27 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     // When all 4 slots carry weight > 0, canary_weight:0 must fail closed (rc == -2).
     if cluster.FnSetTraffic(ev_dir, b"ev-fn", b"{\"r1\":25,\"r3\":25,\"r4\":25,\"r5\":25}", 1005i64, fn_resp[0..4096]) != 0 { return 1571 }
     if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"ev-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"e6\"]}", 1006i64, fn_resp[0..4096]) != -2 { return 1572 }
+
+    // Astra Round-4 FINDING-001: VolDelete("data") must NOT touch live volume ".deleting-data".
+    let vt_dir = "/tmp/k8d_unit_vtrash_disjoint"
+    let _ = stdfs.RemoveAll(vt_dir)
+    let _ = fs.mkdir_all(vt_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vt_dir, b"data", b"alice", false, 0i64, 1000i64) { return 1573 }
+    if !cluster.VolCreate(vt_dir, b".deleting-data", b"bob", false, 0i64, 1001i64) { return 1574 }
+    if !cluster.VolPutFile(vt_dir, b".deleting-data", b"keep.txt", b"bob-safe", 1002i64) { return 1575 }
+    if !cluster.VolSnapshot(vt_dir, b".deleting-data", b"bs1", 1003i64, sdig[0..64]) { return 1576 }
+    if !cluster.VolDelete(vt_dir, b"data") { return 1577 }
+    if cluster.VolGetFile(vt_dir, b".deleting-data", b"keep.txt", vdel_out[0..64]) != 8 { return 1578 }
+    if !cluster.VolClone(vt_dir, b".deleting-data", b"bs1", b"bob-clone", b"bob", 1004i64) { return 1579 }
+
+    // Astra Round-4 FINDING-002: Duplicate snapshot IDs rejected after reload.
+    if cluster.LoadVolumes(vt_dir) != 2 { return 1580 }
+    if cluster.VolSnapshot(vt_dir, b".deleting-data", b"bs1", 1005i64, sdig[0..64]) { return 1581 }
+
+    // Astra Round-4 FINDING-005: max_scale=0 yields 0 from FnScaleGate and is rejected by FnDeploy.
+    if cluster.FnScaleGate(0i32, 0i32, 0i32, 1000i64, 30000i64) != 0i32 { return 1582 }
+    if cluster.FnDeploy(ev_dir, &mut ft, b"{\"name\":\"zmax-fn\",\"min_scale\":0,\"max_scale\":0,\"argv\":[\"/bin/true\"]}", 1007i64, fn_resp[0..4096]) != -1 { return 1583 }
     return 0
 }
 
