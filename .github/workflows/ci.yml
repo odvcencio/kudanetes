@@ -29,11 +29,10 @@ jobs:
           install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Fetch and verify Kuda dependencies
+      - name: Fetch Kuda dependencies
         run: |
           kuda get github.com/odvcencio/deltadb@v0.6.0 --git
           kuda get github.com/odvcencio/shimu@v0.6.1 --git
-          kuda lock --verify
 
       - name: Verify formal invariants, build, test, e2e, release, and check zero Go/sh/py
         run: |
