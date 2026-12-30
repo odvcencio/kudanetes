@@ -172,22 +172,70 @@ func StartLocalAsync(
                 eff_out = str.from_bytes(abs_out_b[0..op])
             }
         }
-        var cargs: [40]str
+        if argv.len > 33 { return false }
+        var non_empty_envs = 0usize
+        for i in 0usize..extra_env.len {
+            if extra_env[i].len > 0 { non_empty_envs = non_empty_envs + 1 }
+        }
+        if non_empty_envs > 8 { return false }
+        var cargs: [64]str
         var ac = 0usize
         cargs[ac] = "run"; ac = ac + 1
         cargs[ac] = "--tier=2"; ac = ac + 1
         cargs[ac] = "--min-tier=2"; ac = ac + 1
         if airgap { cargs[ac] = "--network=none"; ac = ac + 1 }
         else { cargs[ac] = "--network=host"; ac = ac + 1 }
+        var abs_ws_b: [1024]u8
+        var eff_ws = ws
+        if eff_ws.len > 0 && eff_ws.as_bytes()[0] != 47u8 {
+            var cwd_b: [512]u8
+            let cwd_s = proc.cell_here(cwd_b[0..512])
+            if cwd_s.len > 0 {
+                var wp = c_copy(abs_ws_b[0..1024], cwd_s.as_bytes())
+                if wp > 0 && abs_ws_b[wp - 1] != 47u8 && wp < 1024 {
+                    abs_ws_b[wp] = 47u8
+                    wp = wp + 1
+                }
+                wp = wp + c_copy(abs_ws_b[wp..1024], eff_ws.as_bytes())
+                eff_ws = str.from_bytes(abs_ws_b[0..wp])
+            }
+        }
+        if eff_ws.len > 0 {
+            cargs[ac] = "--workspace"; ac = ac + 1
+            cargs[ac] = eff_ws; ac = ac + 1
+        }
+        let vm_home = os.env("HOME") ?? ""
+        let vm_kuda = os.env("KUDA_BIN") ?? ""
+        var has_kuda = (vm_kuda.len > 0 && fs.exists(vm_kuda)) || fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda")
+        if !has_kuda && vm_home.len > 0 {
+            var hbuf: [512]u8
+            var kbuf: [512]u8
+            let hloc = c_join(vm_home, ".local/bin", hbuf[0..512])
+            let kcand = c_join(hloc, "kuda", kbuf[0..512])
+            if fs.exists(kcand) { has_kuda = true }
+        }
+        if has_kuda {
+            cargs[ac] = "--kuda"; ac = ac + 1
+        }
+        for i in 0usize..extra_env.len {
+            if extra_env[i].len == 0 { continue }
+            cargs[ac] = "--env"; ac = ac + 1
+            cargs[ac] = extra_env[i]; ac = ac + 1
+        }
         cargs[ac] = "--"; ac = ac + 1
         for i in 0usize..argv.len {
-            if ac < 40 { cargs[ac] = argv[i]; ac = ac + 1 }
+            cargs[ac] = argv[i]; ac = ac + 1
         }
-        var vm_env: [4]str
+        var vm_env: [5]str
         var vm_ec: usize = 0
         vm_env[vm_ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; vm_ec = vm_ec + 1
+        var vm_kb_b: [512]u8
+        if vm_kuda.len > 0 {
+            var vp = c_copy(vm_kb_b[0..512], b"KUDA_BIN=")
+            vp = vp + c_copy(vm_kb_b[vp..512], vm_kuda.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_kb_b[0..vp]); vm_ec = vm_ec + 1
+        }
         var vm_home_b: [512]u8
-        let vm_home = os.env("HOME") ?? ""
         if vm_home.len > 0 {
             var vp = c_copy(vm_home_b[0..512], b"HOME=")
             vp = vp + c_copy(vm_home_b[vp..512], vm_home.as_bytes())
