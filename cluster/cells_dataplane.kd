@@ -77,7 +77,7 @@ var g_dp_cand: [512]u8
 var g_dp_zbin: [512]u8
 var g_dp_sbin: [512]u8
 var g_dp_cbin: [512]u8
-var g_dp_env_home: [640]u8
+var g_dp_env_home: [656]u8
 var g_dp_cwd: [512]u8
 
 var g_zygote_pid: i32 = 0
@@ -378,6 +378,18 @@ func ExecViaCellsVM(
         *out_len = c_copy(out_buf, b"cells vm: empty argv")
         return 127
     }
+    if argv.len > 33 {
+        *out_len = c_copy(out_buf, b"cells vm: too many argv entries (max 33)")
+        return 127
+    }
+    var non_empty_envs: usize = 0
+    for i in 0usize..env_extras.len {
+        if env_extras[i].len > 0 { non_empty_envs = non_empty_envs + 1 }
+    }
+    if non_empty_envs > 8 {
+        *out_len = c_copy(out_buf, b"cells vm: too many env entries (max 8)")
+        return 127
+    }
     let cbin = FindCellsCliBin(g_dp_cbin[0..512])
     if cbin.len == 0 {
         *out_len = c_copy(out_buf, b"cells vm: cells CLI binary not found")
@@ -398,7 +410,8 @@ func ExecViaCellsVM(
         args[ac] = "--workspace"; ac = ac + 1
         args[ac] = abs_ws; ac = ac + 1
     }
-    var has_kuda = fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda")
+    let kuda_ev = env.GetOr("KUDA_BIN", "")
+    var has_kuda = (kuda_ev.len > 0 && fs.exists(kuda_ev)) || fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda")
     if !has_kuda {
         let home = env.GetOr("HOME", "")
         if home.len > 0 {
@@ -412,20 +425,15 @@ func ExecViaCellsVM(
     if has_kuda {
         args[ac] = "--kuda"; ac = ac + 1
     }
-    var env_added: usize = 0
     for i in 0usize..env_extras.len {
-        if env_added >= 8 || ac + 2 >= 64 { break }
         if env_extras[i].len == 0 { continue }
         args[ac] = "--env"; ac = ac + 1
         args[ac] = env_extras[i]; ac = ac + 1
-        env_added = env_added + 1
     }
     args[ac] = "--"; ac = ac + 1
     for i in 0usize..argv.len {
-        if ac < 64 {
-            args[ac] = argv[i]
-            ac = ac + 1
-        }
+        args[ac] = argv[i]
+        ac = ac + 1
     }
     var n: usize = 0
     let rc = proc.run(cbin, args[0..ac], b"", g_dp_out_tmp[0..g_dp_out_tmp.len], &mut n, 60000) ?? -1i32
@@ -625,74 +633,89 @@ func dp_build_request(
     dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 56, temp_off)
     dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 64, out_off)
 
-    // Allow Landlock RO+X access on resolved_bin even outside standard /usr|/bin dirs,
-    // and expose host Kuda toolchain + module cache RO when installed under $HOME.
+    // Allow Landlock RO+X access on resolved_bin even outside standard /usr|/bin dirs.
+    // Expose ONLY the specific kuda binary + module cache RO when the job explicitly invokes kuda.
     var ro_cnt: usize = 0
     dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 224 + ro_cnt * 2, a0)
     ro_cnt = ro_cnt + 1
-    let home_dir = env.GetOr("HOME", "")
+    let wants_kuda = argv[0] == "kuda" || str.ends_with(argv[0], "/kuda") || resolved_bin == "kuda" || str.ends_with(resolved_bin, "/kuda")
     var kbin_dir_b: [512]u8
     var kbin_dir_n: usize = 0
-    if home_dir.len > 0 {
-        var hloc_b: [512]u8
-        var kexe_b: [512]u8
-        let hloc = c_join(home_dir, ".local/bin", hloc_b[0..512])
-        let kexe = c_join(hloc, "kuda", kexe_b[0..512])
-        if fs.exists(kexe) {
-            let off_k = dp_req_intern(hloc.as_bytes())
-            if off_k != 0u16 && ro_cnt < DP_CELL_MAX_MOUNTS {
-                dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 224 + ro_cnt * 2, off_k)
-                ro_cnt = ro_cnt + 1
-                kbin_dir_n = c_copy(kbin_dir_b[0..512], hloc.as_bytes())
+    if wants_kuda {
+        let home_dir = env.GetOr("HOME", "")
+        if home_dir.len > 0 {
+            var hloc_b: [512]u8
+            var kexe_b: [512]u8
+            let hloc = c_join(home_dir, ".local/bin", hloc_b[0..512])
+            let kexe = c_join(hloc, "kuda", kexe_b[0..512])
+            if fs.exists(kexe) {
+                let off_k = dp_req_intern(kexe.as_bytes())
+                if off_k != 0u16 && ro_cnt < DP_CELL_MAX_MOUNTS {
+                    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 224 + ro_cnt * 2, off_k)
+                    ro_cnt = ro_cnt + 1
+                    kbin_dir_n = c_copy(kbin_dir_b[0..512], hloc.as_bytes())
+                }
             }
-        }
-        var kmod_b: [512]u8
-        let kmod = c_join(home_dir, ".cache/kuda/mod", kmod_b[0..512])
-        if fs.exists(kmod) {
-            let off_m = dp_req_intern(kmod.as_bytes())
-            if off_m != 0u16 && ro_cnt < DP_CELL_MAX_MOUNTS {
-                dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 224 + ro_cnt * 2, off_m)
-                ro_cnt = ro_cnt + 1
+            var kmod_b: [512]u8
+            let kmod = c_join(home_dir, ".cache/kuda/mod", kmod_b[0..512])
+            if fs.exists(kmod) {
+                let off_m = dp_req_intern(kmod.as_bytes())
+                if off_m != 0u16 && ro_cnt < DP_CELL_MAX_MOUNTS {
+                    dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 224 + ro_cnt * 2, off_m)
+                    ro_cnt = ro_cnt + 1
+                }
             }
         }
     }
     dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 78, ro_cnt as u16)
 
-    // Build scrubbed envp: PATH, HOME, KUDANETES_ISOLATION=cells, plus caller extras.
+    // Build scrubbed envp: caller extras first (so overrides take effect), then defaults.
     var ec: usize = 0
-    var path_b: [640]u8
-    var e_path: u16 = 0u16
-    if kbin_dir_n > 0 {
-        var pp = c_copy(path_b[0..640], b"PATH=")
-        pp = pp + c_copy(path_b[pp..640], kbin_dir_b[0..kbin_dir_n])
-        pp = pp + c_copy(path_b[pp..640], b":/usr/local/bin:/usr/bin:/bin")
-        e_path = dp_req_intern(path_b[0..pp])
-    } else {
-        e_path = dp_req_intern(b"PATH=/usr/local/bin:/usr/bin:/bin")
+    var has_path = false
+    var has_home = false
+    var has_iso = false
+    for i in 0usize..env_extras.len {
+        let eb = env_extras[i].as_bytes()
+        if eb.len == 0 { continue }
+        if ec >= DP_CELL_MAX_ENVS { return false }
+        if str.starts_with(env_extras[i], "PATH=") { has_path = true }
+        if str.starts_with(env_extras[i], "HOME=") { has_home = true }
+        if str.starts_with(env_extras[i], "KUDANETES_ISOLATION=") { has_iso = true }
+        let eoff = dp_req_intern(eb)
+        if eoff == 0u16 { return false }
+        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, eoff)
+        ec = ec + 1
     }
-    if e_path != 0u16 {
+    if !has_path {
+        if ec >= DP_CELL_MAX_ENVS { return false }
+        var path_b: [640]u8
+        var e_path: u16 = 0u16
+        if kbin_dir_n > 0 {
+            var pp = c_copy(path_b[0..640], b"PATH=")
+            pp = pp + c_copy(path_b[pp..640], kbin_dir_b[0..kbin_dir_n])
+            pp = pp + c_copy(path_b[pp..640], b":/usr/local/bin:/usr/bin:/bin")
+            e_path = dp_req_intern(path_b[0..pp])
+        } else {
+            e_path = dp_req_intern(b"PATH=/usr/local/bin:/usr/bin:/bin")
+        }
+        if e_path == 0u16 { return false }
         dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, e_path)
         ec = ec + 1
     }
-    var hp = c_copy(g_dp_env_home[0..640], b"HOME=")
-    hp = hp + c_copy(g_dp_env_home[hp..640], abs_ws.as_bytes())
-    let e_home = dp_req_intern(g_dp_env_home[0..hp])
-    if e_home != 0u16 && ec < DP_CELL_MAX_ENVS {
+    if !has_home {
+        if ec >= DP_CELL_MAX_ENVS { return false }
+        var hp = c_copy(g_dp_env_home[0..656], b"HOME=")
+        hp = hp + c_copy(g_dp_env_home[hp..656], abs_ws.as_bytes())
+        let e_home = dp_req_intern(g_dp_env_home[0..hp])
+        if e_home == 0u16 { return false }
         dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, e_home)
         ec = ec + 1
     }
-    let e_iso = dp_req_intern(b"KUDANETES_ISOLATION=cells")
-    if e_iso != 0u16 && ec < DP_CELL_MAX_ENVS {
+    if !has_iso {
+        if ec >= DP_CELL_MAX_ENVS { return false }
+        let e_iso = dp_req_intern(b"KUDANETES_ISOLATION=cells")
+        if e_iso == 0u16 { return false }
         dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, e_iso)
-        ec = ec + 1
-    }
-    for i in 0usize..env_extras.len {
-        if ec >= DP_CELL_MAX_ENVS { break }
-        let eb = env_extras[i].as_bytes()
-        if eb.len == 0 { continue }
-        let eoff = dp_req_intern(eb)
-        if eoff == 0u16 { continue }
-        dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 160 + ec * 2, eoff)
         ec = ec + 1
     }
     dp_put_u16le(g_dp_req[0..DP_CELL_REQ_SIZE], 76, ec as u16)

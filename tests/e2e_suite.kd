@@ -4440,23 +4440,23 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         var kv_c: [5]str = ["vol", "create", "kuda-vm-vol", "--server", s36_ep]
         if run_bin(k8d, kv_c[0..5], 10000u32, &mut out_n) != 0 {
             let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
-            kill_all_bg(); eprintln("FAIL: 36e vol create failed"); return 612
+            kill_all_bg(); unmount_e2e_overlays("/tmp/k8d_e2e_"); clean_e2e_prefix_in_tmp(); eprintln("FAIL: 36e vol create failed"); return 612
         }
         var kv_p: [7]str = ["vol", "put", "kuda-vm-vol", "main.kd", "pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"K8D_VM_VOL_KUDA_OK\")\n    return 0\n}\n", "--server", s36_ep]
         if run_bin(k8d, kv_p[0..7], 10000u32, &mut out_n) != 0 {
             let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
-            kill_all_bg(); eprintln("FAIL: 36e vol put main.kd failed"); return 613
+            kill_all_bg(); unmount_e2e_overlays("/tmp/k8d_e2e_"); clean_e2e_prefix_in_tmp(); eprintln("FAIL: 36e vol put main.kd failed"); return 613
         }
         let kv_job = b"{\"name\":\"vm-kuda-vol\",\"isolation\":\"vm\",\"volumes\":[{\"name\":\"kuda-vm-vol\",\"mount\":\"proj\",\"read_only\":false}],\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test ! -f /etc/os-release && kuda build -o /workspace/proj/outbin /workspace/proj/main.kd 2>&1 && /workspace/proj/outbin && echo VM_VOL_DONE > /workspace/proj/result.txt\"]}]}"
         let kv_st = http_post(s36_ep, b"/api/v1/jobs/submit", b"", b"", kv_job, &mut out_n)
         if kv_st != 200 || !b_has(g_e2e_body[0..out_n], b"K8D_VM_VOL_KUDA_OK") {
             let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
-            kill_all_bg(); eprintln("FAIL: 36e vm kuda vol job got {} body={}", kv_st, str.from_bytes(g_e2e_body[0..out_n])); return 614
+            kill_all_bg(); unmount_e2e_overlays("/tmp/k8d_e2e_"); clean_e2e_prefix_in_tmp(); eprintln("FAIL: 36e vm kuda vol job got {} body={}", kv_st, str.from_bytes(g_e2e_body[0..out_n])); return 614
         }
         var kv_g: [6]str = ["vol", "get", "kuda-vm-vol", "result.txt", "--server", s36_ep]
         if run_bin(k8d, kv_g[0..6], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"VM_VOL_DONE") {
             let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
-            kill_all_bg(); eprintln("FAIL: 36e vol get result.txt failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 615
+            kill_all_bg(); unmount_e2e_overlays("/tmp/k8d_e2e_"); clean_e2e_prefix_in_tmp(); eprintln("FAIL: 36e vol get result.txt failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 615
         }
     }
 
