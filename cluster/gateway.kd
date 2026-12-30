@@ -28,6 +28,8 @@ var g_srv_mtls_only: bool = false
 var g_srv_no_mtls: bool = false
 var g_srv_peer_cn: [256]u8
 var g_srv_peer_cn_len: usize = 0
+var g_srv_peer_sha: [64]u8
+var g_srv_peer_sha_len: usize = 0
 var g_srv_ch_rec: [16645]u8
 var g_srv_tx_hdr: [4096]u8
 var g_srv_file_chunk: [16384]u8
@@ -155,6 +157,7 @@ func gw_close_conn(conn: i32) uses /net:rw, /clock:ro {
         tls.Close(&mut g_srv_tls, conn)
         g_srv_is_tls = false
         g_srv_peer_cn_len = 0
+        g_srv_peer_sha_len = 0
     }
     net.close(conn)
 }
@@ -446,7 +449,7 @@ func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) 
 // SubmitJob lowers a standalone JobSpec (kudanetes.io/v1alpha1) into DeltaDB
 // resources (Gateway, WorkerPool, ActorTemplate, WorkflowRun, SandboxClaim) and
 // runs `race` branches and DAG waves in parallel across Ready cluster nodes.
-func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     if out_json.len > 0 { out_json[0] = 0u8 }
     let pipe = job.Name[0..job.NameLen]
     let phash = job.PlanHash[0..job.PlanHashLen]
@@ -663,7 +666,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             if rc == 0 { break }
         }
         if created_lease {
-            LeaseRevoke(actor_id_b[0..actor_id_n])
+            LeaseRevokeWithTable(t, actor_id_b[0..actor_id_n], now_ms)
         }
         if rc == 0 {
             SnapshotStepNamespaceOutput(cluster_dir, actor_id_b[0..actor_id_n], stp.ID[0..stp.IDLen], g_gw_out[0..slen])
@@ -735,7 +738,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     return 0
 }
 
-func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     if !ParseJobSpecJSON(raw_json, &mut g_job) {
         let msg = b"{\"error\":\"invalid kudanetes job JSON (expected non-empty steps array)\"}"
         let n = c_copy(out_json, msg)
@@ -806,6 +809,9 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/ingress/routes" ||
         ps == "/api/v1/mesh/status" ||
         ps == "/api/v1/ca/issue" ||
+        ps == "/api/v1/ca/revoke" ||
+        ps == "/api/v1/ca/rotate" ||
+        ps == "/api/v1/ca/join-token" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -1036,6 +1042,7 @@ func srv_read_exact_net(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> usize 
 func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
     g_srv_is_tls = false
     g_srv_peer_cn_len = 0
+    g_srv_peer_sha_len = 0
     var hdr5: [5]u8
     let got5 = srv_read_exact_net(conn, hdr5[0..5], timeout_ms)
     if got5 == 0 { return none }
@@ -1072,6 +1079,11 @@ func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32)
         g_srv_is_tls = true
         let pcn = tls.PeerCommonName(&g_srv_tls)
         g_srv_peer_cn_len = c_copy(g_srv_peer_cn[0..256], pcn)
+        let psha = tls.PeerCertSha256(&g_srv_tls)
+        if psha.len == 32 {
+            let er = hex.Encode(psha, g_srv_peer_sha[0..64])
+            if er.err == 0 && er.val == 64 { g_srv_peer_sha_len = 64 }
+        }
 
         var total = 0usize
         while total < buf.len {
@@ -1114,12 +1126,20 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         eprintln("kudanetes server: failed to load cluster state from {}", cluster_dir)
         return 1
     }
+    let boot_ms = (clock.wall_ns() / 1000000u64) as i64
     if LoadVaultConfig(cluster_dir) {
-        println("kudanetes vault: initialized (sealed — run `k8d vault unseal`)")
+        if VaultAutoUnseal(cluster_dir, boot_ms) {
+            println("kudanetes vault: auto-unsealed via configured KEK")
+        } else {
+            println("kudanetes vault: initialized (sealed — run `k8d vault unseal`)")
+        }
     }
     let _ = LoadSecretVersions(cluster_dir)
     if !g_srv_no_mtls {
-        if EnsureClusterPKI(cluster_dir) {
+        if VaultIsSealed() {
+            println("kudanetes mTLS: waiting for Vault unseal")
+        } else if EnsureClusterPKI(cluster_dir) {
+            let _ = SetClientMtlsDirOpt(cluster_dir, g_srv_mtls_only)
             println("kudanetes mTLS (default): https://{} (Keyless X25519MLKEM768, CA: {})", listen_addr, PkiCaPemPath())
         } else {
             eprintln("kudanetes server: warning - failed to initialize cluster PKI")
@@ -1127,7 +1147,6 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
     }
     // Auto-apply declarative manifests from <cluster_dir>/manifests on startup.
     let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
-    let boot_ms = (clock.wall_ns() / 1000000u64) as i64
     if SyncManifestsDir(cluster_dir, man_dir, &mut t, boot_ms) > 0 {
         let _ = Save(cluster_dir)
     }
@@ -1174,6 +1193,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
+        if g_srv_is_tls && g_srv_peer_sha_len > 0 && IsCertRevoked(&t, g_srv_peer_sha[0..g_srv_peer_sha_len], g_srv_peer_cn[0..g_srv_peer_cn_len]) {
+            let _ = EmitClusterEvent(now_ms, b"ca.revoked_rejected", g_srv_peer_cn[0..g_srv_peer_cn_len], g_srv_peer_sha[0..g_srv_peer_sha_len])
+            let _ = gw_send_json(conn, 401, b"", b"{\"error\":\"certificate revoked\"}")
+            gw_close_conn(conn)
+            continue
+        }
 
         if ps == "/healthz" {
             var hw = json.JsonInit(256)
@@ -1185,7 +1210,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut hw, g_http_resp[0..256], b"runtime")
             json.StrVal(&mut hw, g_http_resp[0..256], b"kudanetes")
             json.Key(&mut hw, g_http_resp[0..256], b"version")
-            json.StrVal(&mut hw, g_http_resp[0..256], b"0.18.0")
+            json.StrVal(&mut hw, g_http_resp[0..256], b"0.19.0")
             json.Key(&mut hw, g_http_resp[0..256], b"mtls")
             json.BoolVal(&mut hw, g_http_resp[0..256], g_srv_is_tls)
             json.Key(&mut hw, g_http_resp[0..256], b"pq_group")
@@ -1212,6 +1237,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if ps == "/api/v1/ca/status" && req.method == http.Method.Get {
             let cn = WriteCaStatusJSON(g_srv_mtls_only, g_srv_peer_cn[0..g_srv_peer_cn_len], g_http_resp[0..1024])
             let _ = gw_write_json(conn, 200, g_http_resp[0..cn])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/ca/crl" && req.method == http.Method.Get {
+            let rn = ListRevokedCertsJSON(&t, g_http_resp[0..g_http_resp.len])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..rn])
             gw_close_conn(conn)
             continue
         }
@@ -1266,7 +1297,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         var req_role_b: [32]u8
         var req_role_n = 0usize
         let has_tok = extract_request_token(g_srv_req[0..g_srv_req.len], req.headersOff).len > 0
-        let needs_auth = (req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/")) ||
+        let join_tok_hdr = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Join-Token")
+        let needs_auth = (req.method == http.Method.Post && !str.starts_with(ps, "/api/v1/webhooks/") && !(ps == "/api/v1/cluster/join" && join_tok_hdr.len > 0)) ||
             req.method == http.Method.Delete ||
             ps == "/api/v1/events" ||
             ps == "/api/v1/secrets" ||
@@ -1302,6 +1334,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
 
         if ps == "/api/v1/ca/issue" && req.method == http.Method.Post {
+            if VaultIsSealed() {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
+                continue
+            }
             if !PkiIsInitialized() {
                 let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"cluster PKI not initialized\"}")
                 gw_close_conn(conn)
@@ -1312,8 +1349,10 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if isan.len == 0 { isan = icn }
             let is_srv = gw_j_bool(req.body, b"server", false)
             let is_cli = gw_j_bool(req.body, b"client", true)
+            let ttl_sec = j_i64(req.body, b"ttl_sec", 31536000i64)
             var ikey: [32]u8
-            let ipem_n = PkiIssueLeafCert(icn, isan, is_srv, is_cli, now_unix, g_ca_issue_pem[0..g_ca_issue_pem.len], ikey[0..32])
+            var isha: [64]u8
+            let ipem_n = PkiIssueLeafCertWithTTL(icn, isan, is_srv, is_cli, ttl_sec, now_unix, g_ca_issue_pem[0..g_ca_issue_pem.len], ikey[0..32], isha[0..64])
             if ipem_n == 0 {
                 zero_slice(ikey[0..32])
                 let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to issue leaf certificate\"}")
@@ -1331,9 +1370,160 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.StrVal(&mut iw, g_http_resp[0..g_http_resp.len], g_ca_issue_pem[0..ipem_n])
             json.Key(&mut iw, g_http_resp[0..g_http_resp.len], b"key_hex")
             json.StrVal(&mut iw, g_http_resp[0..g_http_resp.len], ihex[0..64])
+            json.Key(&mut iw, g_http_resp[0..g_http_resp.len], b"cert_sha256")
+            json.StrVal(&mut iw, g_http_resp[0..g_http_resp.len], isha[0..64])
             json.ObjEnd(&mut iw, g_http_resp[0..g_http_resp.len])
             zero_slice(ihex[0..64])
             let _ = gw_send_json(conn, 200, b"", g_http_resp[0..iw.pos])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/ca/revoke" && req.method == http.Method.Post {
+            let prev_rev = t.Revision
+            let rsha = j_str(req.body, b"cert_sha256")
+            let rcn = j_str(req.body, b"cn")
+            let rsn = j_str(req.body, b"reason")
+            if !RevokeCert(&mut t, rsha, rcn, rsn, now_ms) {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"cert_sha256 required\"}")
+            } else {
+                let _ = Save(cluster_dir)
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+                let _ = EmitClusterEvent(now_ms, b"ca.cert_revoked", rcn, rsha)
+                let _ = gw_send_json(conn, 200, b"", b"{\"revoked\":true}")
+            }
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/ca/rotate" && req.method == http.Method.Post {
+            if VaultIsSealed() || !PkiIsInitialized() {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed or PKI uninitialized\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            let prev_rev = t.Revision
+            let ttl_sec = j_i64(req.body, b"ttl_sec", 86400i64)
+            let revoke_old = gw_j_bool(req.body, b"revoke_old", false)
+            var old_s: [64]u8
+            var new_s: [64]u8
+            if !PkiRotateServerCert(cluster_dir, ttl_sec, now_unix, old_s[0..64], new_s[0..64]) {
+                let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"server cert rotation failed\"}")
+            } else {
+                if revoke_old {
+                    let _ = RevokeCert(&mut t, old_s[0..64], PKI_SRV_CN.as_bytes(), b"rotated", now_ms)
+                    let _ = Save(cluster_dir)
+                    let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+                }
+                let _ = EmitClusterEvent(now_ms, b"ca.cert_rotated", PKI_SRV_CN.as_bytes(), new_s[0..64])
+                var rw = json.JsonInit(512)
+                json.ObjBegin(&mut rw, g_http_resp[0..512])
+                json.Key(&mut rw, g_http_resp[0..512], b"old_sha256")
+                json.StrVal(&mut rw, g_http_resp[0..512], old_s[0..64])
+                json.Key(&mut rw, g_http_resp[0..512], b"new_sha256")
+                json.StrVal(&mut rw, g_http_resp[0..512], new_s[0..64])
+                json.Key(&mut rw, g_http_resp[0..512], b"rotated")
+                json.BoolVal(&mut rw, g_http_resp[0..512], true)
+                json.ObjEnd(&mut rw, g_http_resp[0..512])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..rw.pos])
+            }
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/ca/join-token" && req.method == http.Method.Post {
+            let hint = j_str(req.body, b"node_hint")
+            let ttl_sec = j_i64(req.body, b"ttl_sec", 600i64)
+            var tok_hex: [64]u8
+            if !CreateJoinToken(hint, ttl_sec * 1000i64, now_ms, tok_hex[0..64]) {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"join token table full\"}")
+            } else {
+                var jw = json.JsonInit(256)
+                json.ObjBegin(&mut jw, g_http_resp[0..256])
+                json.Key(&mut jw, g_http_resp[0..256], b"join_token")
+                json.StrVal(&mut jw, g_http_resp[0..256], tok_hex[0..64])
+                json.Key(&mut jw, g_http_resp[0..256], b"expires_ms")
+                json.I64Val(&mut jw, g_http_resp[0..256], now_ms + ttl_sec * 1000i64)
+                json.ObjEnd(&mut jw, g_http_resp[0..256])
+                zero_slice(tok_hex[0..64])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..jw.pos])
+            }
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/cluster/join" && req.method == http.Method.Post {
+            if VaultIsSealed() || !PkiIsInitialized() {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed or PKI uninitialized\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            let is_admin = c_eq(req_role_b[0..req_role_n], b"admin")
+            if !is_admin && !ConsumeJoinToken(join_tok_hdr, now_ms) {
+                let _ = gw_send_json(conn, 401, b"", b"{\"error\":\"invalid or expired join token\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            let jnid = j_str(req.body, b"node_id")
+            if jnid.len == 0 {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"node_id required\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            var jaddr = j_str(req.body, b"addr")
+            var jiso = j_str(req.body, b"isolation")
+            if jiso.len == 0 { jiso = b"local" }
+            let jcap = j_i64(req.body, b"capacity", 8i64)
+            let jmesh = j_str(req.body, b"mesh_pub")
+            var wcn: [160]u8
+            var wp = c_copy(wcn[0..160], b"worker-")
+            wp = wp + c_copy(wcn[wp..160], jnid)
+            var wkey: [32]u8
+            var wsha: [64]u8
+            let wpem_n = PkiIssueLeafCertWithTTL(wcn[0..wp], b"localhost", true, true, 86400i64, now_unix, g_ca_issue_pem[0..g_ca_issue_pem.len], wkey[0..32], wsha[0..64])
+            if wpem_n == 0 {
+                zero_slice(wkey[0..32])
+                let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"failed to mint worker cert\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            var whex: [64]u8
+            let _ = hex.Encode(wkey[0..32], whex[0..64])
+            zero_slice(wkey[0..32])
+            let prev_rev = t.Revision
+            var eaddr_b: [160]u8
+            var eaddr = jaddr
+            if jaddr.len > 0 && !str.starts_with(str.from_bytes(jaddr), "https://") && !str.starts_with(str.from_bytes(jaddr), "http://") {
+                var ep = c_copy(eaddr_b[0..160], b"https://")
+                ep = ep + c_copy(eaddr_b[ep..160], jaddr)
+                eaddr = eaddr_b[0..ep]
+            }
+            let _ = UpsertNode(&mut t, jnid, eaddr, jcap, 0, jiso, now_ms, b"Ready")
+            var stats: ReconcileStats
+            let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
+            let _ = Save(cluster_dir)
+            let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
+            let _ = EmitClusterEvent(now_ms, b"node.joined", jnid, jmesh)
+            var jw = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut jw, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut jw, g_http_resp[0..g_http_resp.len], b"node_id")
+            json.StrVal(&mut jw, g_http_resp[0..g_http_resp.len], jnid)
+            json.Key(&mut jw, g_http_resp[0..g_http_resp.len], b"ca_pem")
+            json.StrVal(&mut jw, g_http_resp[0..g_http_resp.len], PkiCaPem())
+            json.Key(&mut jw, g_http_resp[0..g_http_resp.len], b"cert_pem")
+            json.StrVal(&mut jw, g_http_resp[0..g_http_resp.len], g_ca_issue_pem[0..wpem_n])
+            json.Key(&mut jw, g_http_resp[0..g_http_resp.len], b"key_hex")
+            json.StrVal(&mut jw, g_http_resp[0..g_http_resp.len], whex[0..64])
+            json.Key(&mut jw, g_http_resp[0..g_http_resp.len], b"cert_sha256")
+            json.StrVal(&mut jw, g_http_resp[0..g_http_resp.len], wsha[0..64])
+            var mp_b: [512]u8
+            let mp_p = vault_file_path(cluster_dir, "mesh.pub", mp_b[0..512])
+            if fs.exists(mp_p) {
+                let mpn = read_file_bytes(mp_p, g_ca_issue_pem[0..g_ca_issue_pem.len])
+                if mpn > 0 {
+                    json.Key(&mut jw, g_http_resp[0..g_http_resp.len], b"mesh_pub")
+                    json.StrVal(&mut jw, g_http_resp[0..g_http_resp.len], ing_trim_ws(g_ca_issue_pem[0..mpn as usize]))
+                }
+            }
+            json.ObjEnd(&mut jw, g_http_resp[0..g_http_resp.len])
+            zero_slice(whex[0..64])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..jw.pos])
             gw_close_conn(conn)
             continue
         }

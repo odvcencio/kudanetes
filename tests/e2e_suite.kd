@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.18.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.19.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -23,6 +23,9 @@ var g_e2e_wk_pem: [4096]u8
 var g_e2e_wk_der: [4096]u8
 var g_e2e_cli_key: [32]u8
 var g_e2e_wk_key: [32]u8
+var g_e2e_sv_der: [4096]u8
+var g_e2e_sv_key: [32]u8
+var g_e2e_sv_pem: [4096]u8
 
 var g_e2e_out: [262144]u8
 var g_e2e_body: [262144]u8
@@ -403,7 +406,7 @@ func run_mock_spool(spool_dir: str, resp_status: str, resp_body: str) -> i32 use
 
 // --- Main E2E suite ---
 
-func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc >= 4 && os.argv(1) == "--mock-oci" {
         return run_mock_oci(os.argv(2), os.argv(3))
@@ -440,11 +443,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     let base_port = 21000i64 + ((os.pid() as i64) % 5000i64)
 
-    // 0. version, doctor, self-check (15 tables, landlock_abi, userns_available)
+    // 0. version, doctor, self-check (16 tables, landlock_abi, userns_available)
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.18.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.19.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -454,7 +457,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         return 11
     }
     a1[0] = "self-check"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"15 tables") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"16 tables") {
         eprintln("FAIL: self-check: {}", str.from_bytes(g_e2e_out[0..out_n]))
         return 12
     }
@@ -789,7 +792,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.18.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.19.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2883,7 +2886,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
     tls.Close(&mut g_e2e_tls, fd_adm.val)
     net.close(fd_adm.val)
-    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.18.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
+    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.19.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
         kill_all_bg(); eprintln("FAIL: mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..m_tot])); return 406
     }
     // Auto-mTLS CLI: `k8d ps --dir`, `k8d ca status --dir`, `k8d ca cert --dir`, `k8d ca issue`!
@@ -3017,6 +3020,338 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
        !b_has(seen_s, b"X-Kudanetes-mTLS: verified") ||
        !b_has(seen_s, b"X-Kudanetes-Peer-CN: k8d-admin") {
         kill_all_bg(); eprintln("FAIL: ingress mTLS header sanitization failed seen={}", str.from_bytes(seen_s)); return 421
+    }
+
+    // 33. v0.19.0: Vault-sealed PKI, auto-unseal, live cert rotation, CRL (HTTP + 9P),
+    // same-CN re-issue, zero-token `k8d join` with mTLS kudlet, and double-keyless SPIFFE SVID mTLS.
+    var rot_a2: [7]str
+    rot_a2[0] = "ca"; rot_a2[1] = "rotate"; rot_a2[2] = "--revoke-old"
+    rot_a2[3] = "--ttl-sec"; rot_a2[4] = "86400"; rot_a2[5] = "--dir"; rot_a2[6] = mtls_dir
+    if run_bin(k8d, rot_a2[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"rotated\":true") {
+        kill_all_bg(); eprintln("FAIL: k8d ca rotate: {}", str.from_bytes(g_e2e_out[0..out_n])); return 422
+    }
+    // Issue fresh cert with CN=rev-test, get SHA-256, revoke it, verify 401 on revoked & 200 on new same-CN cert!
+    var iss_r1: [7]str
+    iss_r1[0] = "ca"; iss_r1[1] = "issue"; iss_r1[2] = "--cn"; iss_r1[3] = "rev-test"
+    iss_r1[4] = "--client"; iss_r1[5] = "--dir"; iss_r1[6] = mtls_dir
+    if run_bin(k8d, iss_r1[0..7], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: issue rev-test #1"); return 423
+    }
+    let sha1_raw = jstr_val(g_e2e_out[0..out_n], b"cert_sha256")
+    var sha1_b: [64]u8
+    if sha1_raw.len != 64 {
+        kill_all_bg(); eprintln("FAIL: missing cert_sha256 in ca issue"); return 424
+    }
+    for i in 0usize..64 { sha1_b[i] = sha1_raw[i] }
+    let rev1_raw_p = jstr_val(g_e2e_out[0..out_n], b"cert_pem")
+    let rev1_raw_k = jstr_val(g_e2e_out[0..out_n], b"key_hex")
+    var r1_pn = 0usize
+    var r1_si = 0usize
+    while r1_si < rev1_raw_p.len && r1_pn < 4096 {
+        if rev1_raw_p[r1_si] == 92u8 && r1_si + 1 < rev1_raw_p.len && rev1_raw_p[r1_si + 1] == 110u8 {
+            g_e2e_sv_pem[r1_pn] = 10u8; r1_pn = r1_pn + 1; r1_si = r1_si + 2; continue
+        }
+        g_e2e_sv_pem[r1_pn] = rev1_raw_p[r1_si]; r1_pn = r1_pn + 1; r1_si = r1_si + 1
+    }
+    var r1_pos = 0usize
+    let rev1_der_n = x509.NextPem(g_e2e_sv_pem[0..r1_pn], &mut r1_pos, g_e2e_sv_der[0..4096]) ?? 0usize
+    let rev1_kd = hex.Decode(rev1_raw_k, g_e2e_sv_key[0..32])
+    if rev1_der_n == 0 || rev1_kd.err != 0 || rev1_kd.val != 32 {
+        kill_all_bg(); eprintln("FAIL: decode rev-test #1 cert/key"); return 425
+    }
+    var rvk_a2: [10]str
+    rvk_a2[0] = "ca"; rvk_a2[1] = "revoke"; rvk_a2[2] = "--sha256"; rvk_a2[3] = str.from_bytes(sha1_b[0..64])
+    rvk_a2[4] = "--cn"; rvk_a2[5] = "rev-test"; rvk_a2[6] = "--reason"; rvk_a2[7] = "e2e"
+    rvk_a2[8] = "--dir"; rvk_a2[9] = mtls_dir
+    if run_bin(k8d, rvk_a2[0..10], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"revoked\":true") {
+        kill_all_bg(); eprintln("FAIL: k8d ca revoke: {}", str.from_bytes(g_e2e_out[0..out_n])); return 426
+    }
+    // Check CRL via HTTP CLI and 9P2000.L /ca/crl.
+    var crl_a: [4]str
+    crl_a[0] = "ca"; crl_a[1] = "crl"; crl_a[2] = "--dir"; crl_a[3] = mtls_dir
+    if run_bin(k8d, crl_a[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], sha1_b[0..64]) {
+        kill_all_bg(); eprintln("FAIL: k8d ca crl missing sha: {}", str.from_bytes(g_e2e_out[0..out_n])); return 427
+    }
+    var p9_crl: [5]str
+    p9_crl[0] = "9p"; p9_crl[1] = "cat"; p9_crl[2] = "/ca/crl"; p9_crl[3] = "--p9"; p9_crl[4] = mtls_p9
+    if run_bin(k8d, p9_crl[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], sha1_b[0..64]) {
+        kill_all_bg(); eprintln("FAIL: 9p cat /ca/crl missing sha: {}", str.from_bytes(g_e2e_out[0..out_n])); return 428
+    }
+    // Revoked cert MUST get 401!
+    let fd_rv1 = net.dial(mtls_addr)
+    if fd_rv1.err != 0 || fd_rv1.val < 0 { kill_all_bg(); return 429 }
+    let ch_rv1 = tls.ConnectHybridMtls(&mut g_e2e_tls, fd_rv1.val, b"localhost", g_e2e_ca_pem[0..ca_len], g_e2e_sv_der[0..rev1_der_n], g_e2e_sv_key[0..32], 5000u32)
+    if ch_rv1.err != 0 {
+        net.close(fd_rv1.val); kill_all_bg(); eprintln("FAIL: ConnectHybridMtls revoked cert"); return 430
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_rv1.val, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    var rv1_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_rv1.val, g_e2e_body[rv1_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        rv1_tot = rv1_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_rv1.val); net.close(fd_rv1.val)
+    if !b_has(g_e2e_body[0..rv1_tot], b"HTTP/1.1 401") {
+        kill_all_bg(); eprintln("FAIL: expected 401 for revoked cert, got={}", str.from_bytes(g_e2e_body[0..rv1_tot])); return 431
+    }
+    // Newly issued cert with SAME CN=rev-test MUST get 200!
+    if run_bin(k8d, iss_r1[0..7], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: issue rev-test #2"); return 432
+    }
+    let rev2_raw_p = jstr_val(g_e2e_out[0..out_n], b"cert_pem")
+    let rev2_raw_k = jstr_val(g_e2e_out[0..out_n], b"key_hex")
+    r1_pn = 0; r1_si = 0
+    while r1_si < rev2_raw_p.len && r1_pn < 4096 {
+        if rev2_raw_p[r1_si] == 92u8 && r1_si + 1 < rev2_raw_p.len && rev2_raw_p[r1_si + 1] == 110u8 {
+            g_e2e_sv_pem[r1_pn] = 10u8; r1_pn = r1_pn + 1; r1_si = r1_si + 2; continue
+        }
+        g_e2e_sv_pem[r1_pn] = rev2_raw_p[r1_si]; r1_pn = r1_pn + 1; r1_si = r1_si + 1
+    }
+    r1_pos = 0
+    let rev2_der_n = x509.NextPem(g_e2e_sv_pem[0..r1_pn], &mut r1_pos, g_e2e_sv_der[0..4096]) ?? 0usize
+    let _ = hex.Decode(rev2_raw_k, g_e2e_sv_key[0..32])
+    let fd_rv2 = net.dial(mtls_addr)
+    if fd_rv2.err != 0 || fd_rv2.val < 0 { kill_all_bg(); return 433 }
+    let ch_rv2 = tls.ConnectHybridMtls(&mut g_e2e_tls, fd_rv2.val, b"localhost", g_e2e_ca_pem[0..ca_len], g_e2e_sv_der[0..rev2_der_n], g_e2e_sv_key[0..32], 5000u32)
+    if ch_rv2.err != 0 {
+        net.close(fd_rv2.val); kill_all_bg(); return 434
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_rv2.val, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    var rv2_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_rv2.val, g_e2e_body[rv2_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        rv2_tot = rv2_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_rv2.val); net.close(fd_rv2.val)
+    if !b_has(g_e2e_body[0..rv2_tot], b"HTTP/1.1 200") {
+        kill_all_bg(); eprintln("FAIL: expected 200 for renewed same-CN cert, got={}", str.from_bytes(g_e2e_body[0..rv2_tot])); return 435
+    }
+
+    // 33b. Double-keyless Hybrid PQ X25519MLKEM768 mTLS using per-actor SPIFFE SVID
+    // sealed in scoped factotum.sock ("svid" slot), then revoke SHA-256 -> 401!
+    let e2e_svid_dir = "/tmp/k8d_e2e_svid"
+    let _ = fs.mkdir_all(e2e_svid_dir)
+    if !cluster.EnsureClusterPKI(mtls_dir) { kill_all_bg(); return 451 }
+    var es_names: [1]str; es_names[0] = "KEY_A"
+    let es_now_ms = (clock.wall_ns() / 1000000u64) as i64
+    let es_sock = cluster.LeaseCreate(e2e_svid_dir, b"e2e-act", es_names[0..1], 60000i64, es_now_ms)
+    if es_sock.len == 0 { kill_all_bg(); eprintln("FAIL: LeaseCreate for e2e-act"); return 452 }
+    let es_pem = cluster.LeaseSvidPem(b"e2e-act")
+    var es_sha: [64]u8
+    let es_sha_s = cluster.LeaseSvidSha256(b"e2e-act")
+    if es_pem.len < 100 || es_sha_s.len != 64 { kill_all_bg(); return 453 }
+    for i in 0usize..64 { es_sha[i] = es_sha_s[i] }
+    var es_pos = 0usize
+    let es_der_n = x509.NextPem(es_pem, &mut es_pos, g_e2e_sv_der[0..4096]) ?? 0usize
+    let fd_sv1 = net.dial(mtls_addr)
+    if fd_sv1.err != 0 || fd_sv1.val < 0 { kill_all_bg(); return 454 }
+    var sv_dig: [32]u8
+    let sv_b1 = tls.ConnectMtlsBegin(&mut g_e2e_tls, fd_sv1.val, b"localhost", g_e2e_ca_pem[0..ca_len], g_e2e_sv_der[0..es_der_n], sv_dig[0..32], false, 5000u32)
+    if sv_b1.err != 0 || !sv_b1.val {
+        net.close(fd_sv1.val); kill_all_bg(); eprintln("FAIL: ConnectMtlsBegin SVID err={}", sv_b1.err); return 455
+    }
+    var sv_sig: [96]u8
+    let sv_sn = cluster.LeaseSignSvidP256(b"e2e-act", sv_dig[0..32], sv_sig[0..96])
+    if sv_sn == 0 { net.close(fd_sv1.val); kill_all_bg(); return 456 }
+    let sv_c1 = tls.ConnectMtlsComplete(&mut g_e2e_tls, fd_sv1.val, sv_sig[0..sv_sn], 5000u32)
+    if sv_c1.err != 0 {
+        net.close(fd_sv1.val); kill_all_bg(); eprintln("FAIL: ConnectMtlsComplete SVID"); return 457
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_sv1.val, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    var sv1_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_sv1.val, g_e2e_body[sv1_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        sv1_tot = sv1_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_sv1.val); net.close(fd_sv1.val)
+    if !b_has(g_e2e_body[0..sv1_tot], b"\"peer_cn\":\"spiffe://k8d.local/actor/e2e-act\"") {
+        kill_all_bg(); eprintln("FAIL: SVID mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..sv1_tot])); return 458
+    }
+    // Revoke SVID SHA-256 on control plane and confirm 401!
+    var sv_rvk: [8]str
+    sv_rvk[0] = "ca"; sv_rvk[1] = "revoke"; sv_rvk[2] = "--sha256"; sv_rvk[3] = str.from_bytes(es_sha[0..64])
+    sv_rvk[4] = "--cn"; sv_rvk[5] = "spiffe://k8d.local/actor/e2e-act"; sv_rvk[6] = "--dir"; sv_rvk[7] = mtls_dir
+    if run_bin(k8d, sv_rvk[0..8], 10000u32, &mut out_n) != 0 { kill_all_bg(); return 459 }
+    let fd_sv2 = net.dial(mtls_addr)
+    if fd_sv2.err != 0 || fd_sv2.val < 0 { kill_all_bg(); return 460 }
+    let sv_b2 = tls.ConnectMtlsBegin(&mut g_e2e_tls, fd_sv2.val, b"localhost", g_e2e_ca_pem[0..ca_len], g_e2e_sv_der[0..es_der_n], sv_dig[0..32], false, 5000u32)
+    if sv_b2.err != 0 || !sv_b2.val { net.close(fd_sv2.val); kill_all_bg(); return 461 }
+    let sv_sn2 = cluster.LeaseSignSvidP256(b"e2e-act", sv_dig[0..32], sv_sig[0..96])
+    let sv_c2 = tls.ConnectMtlsComplete(&mut g_e2e_tls, fd_sv2.val, sv_sig[0..sv_sn2], 5000u32)
+    if sv_c2.err != 0 {
+        net.close(fd_sv2.val); kill_all_bg(); return 462
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_sv2.val, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    var sv2_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_sv2.val, g_e2e_body[sv2_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        sv2_tot = sv2_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_sv2.val); net.close(fd_sv2.val)
+    cluster.LeaseRevoke(b"e2e-act")
+    if !b_has(g_e2e_body[0..sv2_tot], b"HTTP/1.1 401") {
+        kill_all_bg(); eprintln("FAIL: expected 401 after SVID revoke, got={}", str.from_bytes(g_e2e_body[0..sv2_tot])); return 463
+    }
+
+    // 33c. Vault-sealed PKI + Zero-token `k8d join` on a multiplexed server.
+    let v6_dir = "/tmp/k8d_e2e_v6"
+    let v6_wk = "/tmp/k8d_e2e_v6_wk"
+    let v6_addr = "127.0.0.1:19540"
+    let v6_wk_addr = "127.0.0.1:19541"
+    let _ = fs.mkdir_all(v6_dir)
+    let _ = fs.mkdir_all(v6_wk)
+    var v6_srv: [7]str
+    v6_srv[0] = k8d; v6_srv[1] = "up"; v6_srv[2] = "--dir"; v6_srv[3] = v6_dir
+    v6_srv[4] = "--listen"; v6_srv[5] = v6_addr; v6_srv[6] = "--no-auth"
+    if !spawn_bg("/tmp/k8d_e2e_v6_srv.pid", v6_srv[0..7]) {
+        kill_all_bg(); eprintln("FAIL: spawn v6 server"); return 436
+    }
+    var v6_up = false
+    for _ in 0usize..50 {
+        if fs.exists("/tmp/k8d_e2e_v6/.k8d/pki/ca.key") && http_get_st(v6_addr, b"/healthz", &mut out_n) == 200 {
+            v6_up = true; break
+        }
+        clock.sleep_ms(100u64)
+    }
+    if !v6_up { kill_all_bg(); eprintln("FAIL: v6 server did not start"); return 437 }
+    // Mint join token and join worker with ZERO bearer token!
+    var jt_a: [6]str
+    jt_a[0] = "ca"; jt_a[1] = "join-token"; jt_a[2] = "--node-hint"; jt_a[3] = "wk-join"
+    jt_a[4] = "--dir"; jt_a[5] = v6_dir
+    if run_bin(k8d, jt_a[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d ca join-token: {}", str.from_bytes(g_e2e_out[0..out_n])); return 438
+    }
+    let jt_raw = jstr_val(g_e2e_out[0..out_n], b"join_token")
+    var jt_buf: [64]u8
+    if jt_raw.len != 64 { kill_all_bg(); eprintln("FAIL: bad join_token len"); return 439 }
+    for i in 0usize..64 { jt_buf[i] = jt_raw[i] }
+    var j_args: [12]str
+    j_args[0] = k8d; j_args[1] = "join"; j_args[2] = "--server"; j_args[3] = v6_addr
+    j_args[4] = "--node-id"; j_args[5] = "wk-join"; j_args[6] = "--join-token"; j_args[7] = str.from_bytes(jt_buf[0..64])
+    j_args[8] = "--dir"; j_args[9] = v6_wk; j_args[10] = "--listen"; j_args[11] = v6_wk_addr
+    if !spawn_bg("/tmp/k8d_e2e_v6_wk.pid", j_args[0..12]) {
+        kill_all_bg(); eprintln("FAIL: spawn k8d join"); return 440
+    }
+    var wk_joined = false
+    for _ in 0usize..50 {
+        if fs.exists("/tmp/k8d_e2e_v6_wk/.k8d/pki/server.crt") && http_get_st(v6_addr, b"/api/v1/nodes", &mut out_n) == 200 {
+            if b_has(g_e2e_body[0..out_n], b"wk-join") && b_has(g_e2e_body[0..out_n], b"https://127.0.0.1:19541") {
+                wk_joined = true; break
+            }
+        }
+        clock.sleep_ms(100u64)
+    }
+    if !wk_joined { kill_all_bg(); eprintln("FAIL: wk-join did not register over HTTPS"); return 441 }
+    // Verify encrypted mTLS call directly to joined worker's /kudlet/v1/exec!
+    let wca_fd = fs.open_ro("/tmp/k8d_e2e_v6_wk/.k8d/pki/ca.pem") ?? -1i32
+    let wca_n = fs.pread(wca_fd, 0u64, g_e2e_ca_pem[0..4096]) ?? 0usize
+    fs.close(wca_fd)
+    let wcc_fd = fs.open_ro("/tmp/k8d_e2e_v6_wk/.k8d/pki/client.crt") ?? -1i32
+    let wcc_n = fs.pread(wcc_fd, 0u64, g_e2e_cli_pem[0..4096]) ?? 0usize
+    fs.close(wcc_fd)
+    var wcc_pos = 0usize
+    let wcc_dn = x509.NextPem(g_e2e_cli_pem[0..wcc_n], &mut wcc_pos, g_e2e_cli_der[0..4096]) ?? 0usize
+    let wck_fd = fs.open_ro("/tmp/k8d_e2e_v6_wk/.k8d/pki/client.key") ?? -1i32
+    var wck_hx: [128]u8
+    let wck_hn = fs.pread(wck_fd, 0u64, wck_hx[0..128]) ?? 0usize
+    fs.close(wck_fd)
+    let _ = hex.Decode(wck_hx[0..wck_hn], g_e2e_cli_key[0..32])
+    let fd_je = net.dial(v6_wk_addr)
+    if fd_je.err != 0 || fd_je.val < 0 { kill_all_bg(); return 442 }
+    let ch_je = tls.ConnectHybridMtls(&mut g_e2e_tls, fd_je.val, b"localhost", g_e2e_ca_pem[0..wca_n], g_e2e_cli_der[0..wcc_dn], g_e2e_cli_key[0..32], 5000u32)
+    if ch_je.err != 0 {
+        net.close(fd_je.val); kill_all_bg(); eprintln("FAIL: mTLS dial joined kudlet"); return 443
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_je.val, b"POST /kudlet/v1/exec HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 60\r\nConnection: close\r\n\r\n{\"actor_id\":\"join-a1\",\"argv\":[\"/bin/echo\",\"mtls-kudlet-ok\"]}")
+    var je_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_je.val, g_e2e_body[je_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        je_tot = je_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_je.val); net.close(fd_je.val)
+    if !b_has(g_e2e_body[0..je_tot], b"mtls-kudlet-ok") {
+        kill_all_bg(); eprintln("FAIL: mTLS /kudlet/v1/exec body={}", str.from_bytes(g_e2e_body[0..je_tot])); return 444
+    }
+    // Vault init -> ca.key encrypted -> seal -> POST /api/v1/ca/issue returns 503 -> unseal -> 200!
+    let vi_st = http_post(v6_addr, b"/api/v1/vault/init", b"", b"", b"{\"shares\":3,\"threshold\":2}", &mut out_n)
+    if vi_st != 200 { kill_all_bg(); eprintln("FAIL: v6 vault init st={}", vi_st); return 445 }
+    var v6_sh_buf: [2048]u8
+    let v6_sh_n = out_n
+    for i in 0usize..v6_sh_n { if i < 2048 { v6_sh_buf[i] = g_e2e_body[i] } }
+    var cak_hdr: [16]u8
+    let ckf = fs.open_ro("/tmp/k8d_e2e_v6/.k8d/pki/ca.key") ?? -1i32
+    let ckn = fs.pread(ckf, 0u64, cak_hdr[0..16]) ?? 0usize
+    fs.close(ckf)
+    if ckn < 7 || !b_has(cak_hdr[0..ckn], b"v1:enc:") {
+        kill_all_bg(); eprintln("FAIL: ca.key not encrypted after vault init"); return 446
+    }
+    let vs_st = http_post(v6_addr, b"/api/v1/vault/seal", b"", b"", b"{}", &mut out_n)
+    if vs_st != 200 { kill_all_bg(); eprintln("FAIL: v6 vault seal"); return 447 }
+    let ci_sealed = http_post(v6_addr, b"/api/v1/ca/issue", b"", b"", b"{\"cn\":\"sealed-test\"}", &mut out_n)
+    if ci_sealed != 503 { kill_all_bg(); eprintln("FAIL: expected 503 on ca/issue while sealed, got={}", ci_sealed); return 448 }
+    let v6_sf = json.Field(v6_sh_buf[0..v6_sh_n], b"unseal_shares")
+    var v6_sp = json.SkipWs(v6_sh_buf[0..v6_sh_n], v6_sf.val.start + 1)
+    for si in 0usize..2 {
+        if v6_sh_buf[v6_sp] == 44u8 { v6_sp = json.SkipWs(v6_sh_buf[0..v6_sh_n], v6_sp + 1) }
+        let vv = json.ReadValue(v6_sh_buf[0..v6_sh_n], v6_sp)
+        var ureq: [128]u8
+        var up = 0usize
+        let pre = b"{\"share\":\""
+        for k in 0usize..pre.len { ureq[up] = pre[k]; up = up + 1 }
+        for k in vv.val.start + 1..vv.val.end - 1 { ureq[up] = v6_sh_buf[k]; up = up + 1 }
+        let suf = b"\"}"
+        for k in 0usize..suf.len { ureq[up] = suf[k]; up = up + 1 }
+        let ust = http_post(v6_addr, b"/api/v1/vault/unseal", b"", b"", ureq[0..up], &mut out_n)
+        if ust != 200 { kill_all_bg(); eprintln("FAIL: v6 vault unseal #{} st={}", si, ust); return 449 }
+        v6_sp = json.SkipWs(v6_sh_buf[0..v6_sh_n], vv.val.end)
+    }
+    let ci_open = http_post(v6_addr, b"/api/v1/ca/issue", b"", b"", b"{\"cn\":\"unsealed-test\"}", &mut out_n)
+    if ci_open != 200 || !b_has(g_e2e_body[0..out_n], b"cert_sha256") {
+        kill_all_bg(); eprintln("FAIL: expected 200 on ca/issue after unseal, got={}", ci_open); return 450
+    }
+
+    // 33d. Vault auto-unseal via KUDANETES_AUTO_UNSEAL_KEY across server restart!
+    let au_dir = "/tmp/k8d_e2e_au"
+    let au_addr = "127.0.0.1:19542"
+    let _ = fs.mkdir_all(au_dir)
+    var au_srv: [10]str
+    au_srv[0] = "/usr/bin/env"; au_srv[1] = "KUDANETES_AUTO_UNSEAL_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+    au_srv[2] = k8d; au_srv[3] = "up"; au_srv[4] = "--dir"; au_srv[5] = au_dir
+    au_srv[6] = "--listen"; au_srv[7] = au_addr; au_srv[8] = "--no-auth"; au_srv[9] = "--no-mtls"
+    if !spawn_bg("/tmp/k8d_e2e_au_1.pid", au_srv[0..9]) { kill_all_bg(); return 464 }
+    var au_up = false
+    for _ in 0usize..50 {
+        if http_get_st(au_addr, b"/healthz", &mut out_n) == 200 { au_up = true; break }
+        clock.sleep_ms(100u64)
+    }
+    if !au_up { kill_all_bg(); eprintln("FAIL: auto-unseal server #1 did not start"); return 465 }
+    if http_post(au_addr, b"/api/v1/vault/init", b"", b"", b"{\"shares\":3,\"threshold\":2}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: auto-unseal vault init"); return 466
+    }
+    // Restart server #1 with the same KUDANETES_AUTO_UNSEAL_KEY env.
+    let au_pfd = fs.open_ro("/tmp/k8d_e2e_au_1.pid") ?? -1i32
+    var au_pb: [32]u8
+    let au_pn = fs.pread(au_pfd, 0u64, au_pb[0..32]) ?? 0usize
+    fs.close(au_pfd)
+    let au_pid = (text.ParseInt(au_pb[0..au_pn]) ?? 0i64) as i32
+    if au_pid > 0 { kill_pid(au_pid) }
+    clock.sleep_ms(200u64)
+    if !spawn_bg("/tmp/k8d_e2e_au_2.pid", au_srv[0..9]) { kill_all_bg(); return 467 }
+    var au_re = false
+    for _ in 0usize..50 {
+        if http_get_st(au_addr, b"/api/v1/vault/status", &mut out_n) == 200 {
+            if b_has(g_e2e_body[0..out_n], b"\"sealed\":false") { au_re = true; break }
+        }
+        clock.sleep_ms(100u64)
+    }
+    if !au_re { kill_all_bg(); eprintln("FAIL: auto-unseal did not unseal on restart"); return 468 }
+    if http_get_st(au_addr, b"/api/v1/ca/status", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"initialized\":true") {
+        kill_all_bg(); eprintln("FAIL: PKI not restored after auto-unseal"); return 469
     }
 
     kill_all_bg()

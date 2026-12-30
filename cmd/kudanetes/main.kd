@@ -13,7 +13,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.18.0"
+const K8D_VERSION: str = "0.19.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -3023,7 +3023,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.6.0, 15 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets verified)")
+        println("kudanetes self-check ok (deltadb-v0.6.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
         return 0
     }
 
@@ -3099,6 +3099,13 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     var out_dir_arg = ""
     var ca_client_flag = false
     var ca_server_flag = false
+    var revoke_old_flag = false
+    var listen_set = false
+    var join_token_arg = ""
+    var node_hint_arg = ""
+    var sha256_arg = ""
+    var reason_arg = ""
+    var ttl_sec_arg = 0i64
     var saw_dashdash = false
     var iso_set = false
     var pos_args: [32]str
@@ -3339,6 +3346,46 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             i = i + 1
             continue
         }
+        if flags && arg == "--revoke-old" {
+            revoke_old_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--join-token" {
+            i = i + 1
+            if i >= argc { return 2 }
+            join_token_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--node-hint" {
+            i = i + 1
+            if i >= argc { return 2 }
+            node_hint_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--sha256" {
+            i = i + 1
+            if i >= argc { return 2 }
+            sha256_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--reason" {
+            i = i + 1
+            if i >= argc { return 2 }
+            reason_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--ttl-sec" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ttl_sec_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 0i64
+            i = i + 1
+            continue
+        }
         if flags && arg == "--mtls-only" {
             mtls_only_flag = true
             i = i + 1
@@ -3432,7 +3479,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         else if flags && arg == "--listen" {
             i = i + 1
             if i >= argc { return 2 }
-            listen = os.argv(i) }
+            listen = os.argv(i)
+            listen_set = true }
         else if flags && arg == "--use-pod-ip" {
             use_pod_ip = true
         }
@@ -3930,6 +3978,10 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
                 json.BoolVal(&mut bw, g_doc[0..1024], want_srv)
                 json.Key(&mut bw, g_doc[0..1024], b"client")
                 json.BoolVal(&mut bw, g_doc[0..1024], want_cli)
+                if ttl_sec_arg > 0 {
+                    json.Key(&mut bw, g_doc[0..1024], b"ttl_sec")
+                    json.I64Val(&mut bw, g_doc[0..1024], ttl_sec_arg)
+                }
                 json.ObjEnd(&mut bw, g_doc[0..1024])
                 let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/ca/issue", token.as_bytes(), b"application/json", g_doc[0..bw.pos], g_out[0..g_out.len], &mut st)
                 if st < 200 || st >= 300 {
@@ -3983,8 +4035,9 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             }
             var lpem: [4096]u8
             var lkey: [32]u8
+            var lsha: [64]u8
             let now_s = ((clock.wall_ns() / 1000000u64) as i64) / 1000i64
-            let pn = cluster.PkiIssueLeafCert(eff_cn.as_bytes(), eff_san.as_bytes(), want_srv, want_cli, now_s, lpem[0..4096], lkey[0..32])
+            let pn = cluster.PkiIssueLeafCertWithTTL(eff_cn.as_bytes(), eff_san.as_bytes(), want_srv, want_cli, ttl_sec_arg, now_s, lpem[0..4096], lkey[0..32], lsha[0..64])
             if pn == 0 {
                 eprintln("k8d ca issue: failed to issue leaf cert")
                 return 1
@@ -4020,13 +4073,177 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             json.StrVal(&mut iw, g_out[0..g_out.len], lpem[0..pn])
             json.Key(&mut iw, g_out[0..g_out.len], b"key_hex")
             json.StrVal(&mut iw, g_out[0..g_out.len], kh[0..64])
+            json.Key(&mut iw, g_out[0..g_out.len], b"cert_sha256")
+            json.StrVal(&mut iw, g_out[0..g_out.len], lsha[0..64])
             json.ObjEnd(&mut iw, g_out[0..g_out.len])
             for zi in 0usize..64 { kh[zi] = 0u8 }
             println("{}", str.from_bytes(g_out[0..iw.pos]))
             return 0
         }
-        eprintln("usage: k8d ca <status|cert|issue> [options]")
+        if cop == "join-token" {
+            if server_addr.len == 0 { eprintln("k8d ca join-token: requires --server"); return 1 }
+            var bw = json.JsonInit(512)
+            json.ObjBegin(&mut bw, g_doc[0..512])
+            json.Key(&mut bw, g_doc[0..512], b"node_hint")
+            json.StrVal(&mut bw, g_doc[0..512], node_hint_arg.as_bytes())
+            if ttl_sec_arg > 0 {
+                json.Key(&mut bw, g_doc[0..512], b"ttl_sec")
+                json.I64Val(&mut bw, g_doc[0..512], ttl_sec_arg)
+            }
+            json.ObjEnd(&mut bw, g_doc[0..512])
+            let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/ca/join-token", token.as_bytes(), b"application/json", g_doc[0..bw.pos], g_out[0..g_out.len], &mut st)
+            if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+            if st >= 200 && st < 300 { return 0 }
+            return 1
+        }
+        if cop == "revoke" {
+            if sha256_arg.len == 0 { eprintln("k8d ca revoke: requires --sha256"); return 2 }
+            if server_addr.len > 0 {
+                var bw = json.JsonInit(512)
+                json.ObjBegin(&mut bw, g_doc[0..512])
+                json.Key(&mut bw, g_doc[0..512], b"cert_sha256")
+                json.StrVal(&mut bw, g_doc[0..512], sha256_arg.as_bytes())
+                json.Key(&mut bw, g_doc[0..512], b"cn")
+                json.StrVal(&mut bw, g_doc[0..512], cn_arg.as_bytes())
+                json.Key(&mut bw, g_doc[0..512], b"reason")
+                json.StrVal(&mut bw, g_doc[0..512], reason_arg.as_bytes())
+                json.ObjEnd(&mut bw, g_doc[0..512])
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/ca/revoke", token.as_bytes(), b"application/json", g_doc[0..bw.pos], g_out[0..g_out.len], &mut st)
+                if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+                if st >= 200 && st < 300 { return 0 }
+                return 1
+            }
+            var tr: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut tr) { return 1 }
+            let now_ms = (clock.wall_ns() / 1000000u64) as i64
+            if !cluster.RevokeCert(&mut tr, sha256_arg.as_bytes(), cn_arg.as_bytes(), reason_arg.as_bytes(), now_ms) { return 1 }
+            let _ = cluster.Save(cdir)
+            println("{\"revoked\":true}")
+            return 0
+        }
+        if cop == "crl" {
+            if server_addr.len > 0 {
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/ca/crl", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+                if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+                if st >= 200 && st < 300 { return 0 }
+                return 1
+            }
+            var tc: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut tc) { return 1 }
+            let rn = cluster.ListRevokedCertsJSON(&tc, g_out[0..g_out.len])
+            println("{}", str.from_bytes(g_out[0..rn]))
+            return 0
+        }
+        if cop == "rotate" {
+            if server_addr.len > 0 {
+                var bw = json.JsonInit(256)
+                json.ObjBegin(&mut bw, g_doc[0..256])
+                if ttl_sec_arg > 0 {
+                    json.Key(&mut bw, g_doc[0..256], b"ttl_sec")
+                    json.I64Val(&mut bw, g_doc[0..256], ttl_sec_arg)
+                }
+                json.Key(&mut bw, g_doc[0..256], b"revoke_old")
+                json.BoolVal(&mut bw, g_doc[0..256], revoke_old_flag)
+                json.ObjEnd(&mut bw, g_doc[0..256])
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/ca/rotate", token.as_bytes(), b"application/json", g_doc[0..bw.pos], g_out[0..g_out.len], &mut st)
+                if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+                if st >= 200 && st < 300 { return 0 }
+                return 1
+            }
+            if !cluster.EnsureClusterPKI(cdir) { return 1 }
+            var old_s: [64]u8
+            var new_s: [64]u8
+            let now_s = ((clock.wall_ns() / 1000000u64) as i64) / 1000i64
+            if !cluster.PkiRotateServerCert(cdir, ttl_sec_arg, now_s, old_s[0..64], new_s[0..64]) { return 1 }
+            println("{\"old_sha256\":\"{}\",\"new_sha256\":\"{}\",\"rotated\":true}", str.from_bytes(old_s[0..64]), str.from_bytes(new_s[0..64]))
+            return 0
+        }
+        eprintln("usage: k8d ca <status|cert|issue|join-token|revoke|crl|rotate> [options]")
         return 2
+    }
+
+    if sub == "join" {
+        if server_addr.len == 0 || join_token_arg.len == 0 {
+            eprintln("usage: k8d join --server <addr> --node-id <id> --join-token <tok> --dir <dir> [--listen <addr>] [--isolation <iso>] [--capacity N]")
+            return 2
+        }
+        var fp: [64]u8
+        let _ = cluster.MeshKeygen(dir, fp[0..64])
+        var mpub_b: [4096]u8
+        var mp_path_b: [512]u8
+        let mp_path = join_dir(dir, b".k8d/mesh.pub", mp_path_b[0..512])
+        let mpub_n = read_all(mp_path, mpub_b[0..4096])
+        var eff_al = ""
+        if listen_set { eff_al = expand_listen_pod_ip(listen, use_pod_ip) }
+        var bw = json.JsonInit(8192)
+        json.ObjBegin(&mut bw, g_doc[0..8192])
+        json.Key(&mut bw, g_doc[0..8192], b"node_id")
+        json.StrVal(&mut bw, g_doc[0..8192], node_id.as_bytes())
+        json.Key(&mut bw, g_doc[0..8192], b"addr")
+        json.StrVal(&mut bw, g_doc[0..8192], eff_al.as_bytes())
+        json.Key(&mut bw, g_doc[0..8192], b"isolation")
+        json.StrVal(&mut bw, g_doc[0..8192], isolation.as_bytes())
+        json.Key(&mut bw, g_doc[0..8192], b"capacity")
+        json.I64Val(&mut bw, g_doc[0..8192], capacity)
+        if mpub_n > 0 {
+            json.Key(&mut bw, g_doc[0..8192], b"mesh_pub")
+            json.StrVal(&mut bw, g_doc[0..8192], mpub_b[0..mpub_n as usize])
+        }
+        json.ObjEnd(&mut bw, g_doc[0..8192])
+        var jhdr: [192]u8
+        var jhp = b_copy(jhdr[0..192], b"X-Kudanetes-Join-Token: ")
+        jhp = jhp + b_copy(jhdr[jhp..192], join_token_arg.as_bytes())
+        jhp = jhp + b_copy(jhdr[jhp..192], b"\r\n")
+        var jst = 0i32
+        let jrn = cluster.HttpCallWithHeaders(server_addr, b"POST", b"/api/v1/cluster/join", b"", b"application/json", jhdr[0..jhp], g_doc[0..bw.pos], g_out[0..g_out.len], &mut jst)
+        if jst < 200 || jst >= 300 {
+            if jrn > 0 { eprintln("{}", str.from_bytes(g_out[0..jrn])) }
+            return 1
+        }
+        var jpki_b: [512]u8
+        let jpki = join_dir(dir, b".k8d/pki", jpki_b[0..512])
+        let _ = stdfs.EnsureDir(jpki)
+        let ca_raw = j_str_cli(g_out[0..jrn], b"ca_pem")
+        let crt_raw = j_str_cli(g_out[0..jrn], b"cert_pem")
+        let key_raw = j_str_cli(g_out[0..jrn], b"key_hex")
+        let cp_mesh = j_str_cli(g_out[0..jrn], b"mesh_pub")
+        var pem_b: [4096]u8
+        var wp: [512]u8
+        var pn = 0usize
+        var si = 0usize
+        while si < ca_raw.len && pn < 4096 {
+            if ca_raw[si] == 92u8 && si + 1 < ca_raw.len && (ca_raw[si + 1] == 110u8 || ca_raw[si + 1] == 114u8) {
+                if ca_raw[si + 1] == 110u8 { pem_b[pn] = 10u8 } else { pem_b[pn] = 13u8 }
+                pn = pn + 1; si = si + 2; continue
+            }
+            pem_b[pn] = ca_raw[si]; pn = pn + 1; si = si + 1
+        }
+        let _ = stdfs.WriteFileAtomic(join_dir(jpki, b"ca.pem", wp[0..512]), pem_b[0..pn])
+        pn = 0; si = 0
+        while si < crt_raw.len && pn < 4096 {
+            if crt_raw[si] == 92u8 && si + 1 < crt_raw.len && (crt_raw[si + 1] == 110u8 || crt_raw[si + 1] == 114u8) {
+                if crt_raw[si + 1] == 110u8 { pem_b[pn] = 10u8 } else { pem_b[pn] = 13u8 }
+                pn = pn + 1; si = si + 2; continue
+            }
+            pem_b[pn] = crt_raw[si]; pn = pn + 1; si = si + 1
+        }
+        let _ = stdfs.WriteFileAtomic(join_dir(jpki, b"client.crt", wp[0..512]), pem_b[0..pn])
+        let _ = stdfs.WriteFileAtomic(join_dir(jpki, b"server.crt", wp[0..512]), pem_b[0..pn])
+        let ck_p = join_dir(jpki, b"client.key", wp[0..512])
+        let _ = stdfs.WriteFileAtomic(ck_p, key_raw)
+        let _ = fs.chmod(ck_p, 0o600u32)
+        let sk_p = join_dir(jpki, b"server.key", wp[0..512])
+        let _ = stdfs.WriteFileAtomic(sk_p, key_raw)
+        let _ = fs.chmod(sk_p, 0o600u32)
+        if cp_mesh.len > 0 {
+            let _ = stdfs.WriteFileAtomic(join_dir(dir, b".k8d/cp-mesh.pub", wp[0..512]), cp_mesh)
+        }
+        let _ = cluster.SetClientMtlsDir(dir)
+        println("joined node_id={} pki={}", node_id, jpki)
+        if listen_set {
+            return cluster.ServeAgent(cdir, eff_al, server_addr, node_id, isolation, capacity, "")
+        }
+        return 0
     }
 
     if sub == "mesh" {

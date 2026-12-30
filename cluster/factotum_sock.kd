@@ -34,6 +34,12 @@ struct FactotumLease {
     RxLen: usize,
     RxBuf: [32768]u8,
     State: factotum.ServerState,
+    SvidCertPem: [1536]u8,
+    SvidCertPemLen: usize,
+    SvidSha256: [64]u8,
+    SvidSha256Len: usize,
+    SvidSpiffeId: [128]u8,
+    SvidSpiffeIdLen: usize,
 }
 
 var g_fact_srv_fd: i32 = -1i32
@@ -44,6 +50,7 @@ var g_fact_cfg_path_len: usize = 0
 var g_fact_conns: [8]FactotumConn
 var g_fact_conns_init: bool = false
 var g_fact_leases: [16]FactotumLease
+var g_fact_lease_svid_vaults: [16]factotum.Vault
 var g_fact_leases_init: bool = false
 var g_fact_resp: [32768]u8
 var g_fact_req_vault: factotum.Vault
@@ -62,8 +69,12 @@ func fact_ensure_leases_init() {
         g_fact_leases[i].ListenFd = -1i32
         g_fact_leases[i].ConnFd = -1i32
         g_fact_leases[i].RxLen = 0
+        g_fact_leases[i].SvidCertPemLen = 0
+        g_fact_leases[i].SvidSha256Len = 0
+        g_fact_leases[i].SvidSpiffeIdLen = 0
         factotum.PolicyInit(&mut g_fact_leases[i].Scope)
         factotum.ServerInit(&mut g_fact_leases[i].State)
+        factotum.VaultInit(&mut g_fact_lease_svid_vaults[i])
     }
     g_fact_leases_init = true
 }
@@ -487,6 +498,35 @@ func LeaseSockPath(actor_id: []u8) -> str {
     return str.from_bytes(g_fact_leases[i].SockPath[0..g_fact_leases[i].SockPathLen])
 }
 
+func LeaseSvidPem(actor_id: []u8) -> []u8 {
+    let idx = find_lease_idx(actor_id)
+    if idx < 0 { return b"" }
+    let i = idx as usize
+    return g_fact_leases[i].SvidCertPem[0..g_fact_leases[i].SvidCertPemLen]
+}
+
+func LeaseSvidSha256(actor_id: []u8) -> []u8 {
+    let idx = find_lease_idx(actor_id)
+    if idx < 0 { return b"" }
+    let i = idx as usize
+    return g_fact_leases[i].SvidSha256[0..g_fact_leases[i].SvidSha256Len]
+}
+
+func LeaseSvidSpiffeId(actor_id: []u8) -> []u8 {
+    let idx = find_lease_idx(actor_id)
+    if idx < 0 { return b"" }
+    let i = idx as usize
+    return g_fact_leases[i].SvidSpiffeId[0..g_fact_leases[i].SvidSpiffeIdLen]
+}
+
+func LeaseSignSvidP256(actor_id: []u8, dig32: []u8, mut der_sig_out: []mut u8) -> usize uses /factotum:ctl {
+    let idx = find_lease_idx(actor_id)
+    if idx < 0 || dig32.len != 32 { return 0 }
+    let sr = factotum.VaultSignP256(&g_fact_lease_svid_vaults[idx as usize], "svid", dig32[0..32], der_sig_out)
+    if sr.err != 0 || sr.val == 0 { return 0 }
+    return sr.val
+}
+
 func LeaseHandleFrame(
     idx: usize,
     v_hmac: &mut factotum.Vault,
@@ -528,8 +568,29 @@ func LeaseRevoke(actor_id: []u8) uses /fs:rw, /net:rw {
     g_fact_leases[i].ActorIDLen = 0
     g_fact_leases[i].SockPathLen = 0
     g_fact_leases[i].RxLen = 0
+    g_fact_leases[i].SvidCertPemLen = 0
+    g_fact_leases[i].SvidSha256Len = 0
+    g_fact_leases[i].SvidSpiffeIdLen = 0
+    factotum.VaultWipe(&mut g_fact_lease_svid_vaults[i])
     factotum.PolicyInit(&mut g_fact_leases[i].Scope)
     factotum.ServerInit(&mut g_fact_leases[i].State)
+}
+
+func LeaseRevokeWithTable(t: &mut Tables, actor_id: []u8, now_ms: i64) uses /fs:rw, /net:rw {
+    let idx = find_lease_idx(actor_id)
+    if idx >= 0 {
+        let i = idx as usize
+        if g_fact_leases[i].SvidSha256Len == 64 {
+            let _ = RevokeCert(
+                t,
+                g_fact_leases[i].SvidSha256[0..64],
+                g_fact_leases[i].SvidSpiffeId[0..g_fact_leases[i].SvidSpiffeIdLen],
+                b"lease_revoked",
+                now_ms,
+            )
+        }
+    }
+    LeaseRevoke(actor_id)
 }
 
 func LeaseCreate(
@@ -538,7 +599,7 @@ func LeaseCreate(
     allowed_names: []str,
     ttl_ms: i64,
     now_ms: i64,
-) -> str uses /fs:rw, /net:rw {
+) -> str uses /fs:rw, /net:rw, /rand:ro, /factotum:ctl {
     fact_ensure_leases_init()
     if actor_id.len == 0 { return "" }
     LeaseRevoke(actor_id)
@@ -578,6 +639,38 @@ func LeaseCreate(
     }
     if ttl_ms > 0 {
         g_fact_leases[i].Scope.ExpiresMs = now_ms + ttl_ms
+    }
+    g_fact_leases[i].SvidCertPemLen = 0
+    g_fact_leases[i].SvidSha256Len = 0
+    g_fact_leases[i].SvidSpiffeIdLen = 0
+    factotum.VaultInit(&mut g_fact_lease_svid_vaults[i])
+    if PkiIsInitialized() {
+        var sp = c_copy(g_fact_leases[i].SvidSpiffeId[0..128], b"spiffe://k8d.local/actor/")
+        sp = sp + c_copy(g_fact_leases[i].SvidSpiffeId[sp..128], actor_id)
+        g_fact_leases[i].SvidSpiffeIdLen = sp
+        var svid_priv: [32]u8
+        let spem_n = PkiIssueLeafCertWithTTL(
+            g_fact_leases[i].SvidSpiffeId[0..sp],
+            g_fact_leases[i].SvidSpiffeId[0..sp],
+            false,
+            true,
+            3600i64,
+            now_ms / 1000i64,
+            g_fact_leases[i].SvidCertPem[0..1536],
+            svid_priv[0..32],
+            g_fact_leases[i].SvidSha256[0..64],
+        )
+        if spem_n > 0 {
+            let pr = factotum.VaultPutVersion(&mut g_fact_lease_svid_vaults[i], "svid", "default", factotum.KEY_P256, 1u32, svid_priv[0..32])
+            if pr.err == 0 {
+                g_fact_leases[i].SvidCertPemLen = spem_n
+                g_fact_leases[i].SvidSha256Len = 64
+                if allowed_names.len > 0 {
+                    let _ = factotum.PolicyAllowName(&mut g_fact_leases[i].Scope, b"svid")
+                }
+            }
+        }
+        zero_slice(svid_priv[0..32])
     }
     return str.from_bytes(g_fact_leases[i].SockPath[0..g_fact_leases[i].SockPathLen])
 }
