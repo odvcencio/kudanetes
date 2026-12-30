@@ -44,7 +44,7 @@ version = "0.19.0"
 source = "root"
 commit = ""
 manifest_sha256 = "137117836896d31b76777402bc5e0e0fc0258af8f1a518018fd7332b5afb7bf7"
-tree_sha256 = "8da25d83e9c3c579ecd6cea7c1fa9b5500669b1220338ac03ef06b1d9061a8d8"
+tree_sha256 = "2e3882d6914a18edd18e402bf1b19a875bcf5d868b36ecbc8360a6e41a6cd587"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
@@ -81,7 +81,7 @@ unsafe_rows = []
 "cluster/vault.kd" = "6e1cbad4957ff5323e2efe1e5b72a20c13a44e51b6590b2ee7f7dfd186157224"
 "cluster/webhooks.kd" = "b4ca911368787ea153b6a30d16ee2c995164e9ef0b44cd52bad2b3ecf6c91880"
 "cmd/kudanetes/main.kd" = "dfee9237ce9619f2d7821feaed59bdecf873888befc4f7f7599deb4d0c23c330"
-"tests/e2e_suite.kd" = "83c838344100930d83f78ab37b5e0c3793de0aafe07f1ad3803c637b26061625"
+"tests/e2e_suite.kd" = "af531bc6151c65aa4b69c9d818442a2fb325430c343ecee15b971b77266965bd"
 "tests/unit_suite.kd" = "e46a0f76c865b0318c8ebb747addbac7a2e0bd72265feb3981228fd165ac8a76"
 "tests/verify_ingress.kd" = "acfbdd1bf33965c88f781673d686b9f42cd4bffae88ab408c191cfdf213f0d87"
 

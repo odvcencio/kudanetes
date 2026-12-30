@@ -32,7 +32,7 @@ var g_e2e_body: [262144]u8
 var g_e2e_req: [262144]u8
 var g_e2e_tar: [65536]u8
 var g_e2e_gz: [65536]u8
-var g_e2e_pids: [32]i32
+var g_e2e_pids: [64]i32
 var g_e2e_pid_cnt: usize = 0
 var g_e2e_big_blk: [65536]u8
 var g_e2e_dl_chunk: [32768]u8
@@ -266,7 +266,7 @@ func spawn_bg(pid_file: str, cmd_args: []str) -> bool uses /fs:rw, /proc:exec {
     let pn = read_file_all(pid_file, pb[0..32])
     if pn > 0 {
         let pid = (text.ParseInt(pb[0..pn as usize]) ?? 0i64) as i32
-        if pid > 0 && g_e2e_pid_cnt < 32 {
+        if pid > 0 && g_e2e_pid_cnt < 64 {
             g_e2e_pids[g_e2e_pid_cnt] = pid
             g_e2e_pid_cnt = g_e2e_pid_cnt + 1
         }
@@ -283,6 +283,14 @@ func kill_pid(pid: i32) uses /proc:exec {
     ka[1] = ps
     var n = 0usize
     let _ = proc.run("/bin/kill", ka[0..2], b"", g_e2e_out[0..256], &mut n, 2000u32) ?? -1i32
+}
+
+func clean_tmp_dir(path: str) uses /proc:exec {
+    var rm_args: [2]str
+    rm_args[0] = "-rf"
+    rm_args[1] = path
+    var n = 0usize
+    let _ = proc.run("/bin/rm", rm_args[0..2], b"", g_e2e_out[0..256], &mut n, 5000u32)
 }
 
 func kill_all_bg() uses /proc:exec {
@@ -2168,6 +2176,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     // 27. v0.14.0: Live 9P2000.L cluster FS, factotum HMAC-SHA256 signing,
     //     compiler-sealed sandbox tier (isolation: "sealed"), and Eusocia "namespace" step binds.
     let p9_dir = "/tmp/k8d_e2e_p9"
+    clean_tmp_dir(p9_dir)
     let p9_sock = "/tmp/k8d_e2e_p9.sock"
     let p9_addr = "unix:/tmp/k8d_e2e_p9.sock"
     let p9_http = "127.0.0.1:19489"
@@ -2294,6 +2303,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     // Live isolation: "sealed" E2E using `kuda build --seal`
     let seal_dir = "/tmp/k8d_e2e_seal"
+    clean_tmp_dir(seal_dir)
     let _ = fs.mkdir_all(seal_dir)
     let ok_src = "/tmp/k8d_e2e_seal/ok.kd"
     let ok_bin = "/tmp/k8d_e2e_seal/ok"
@@ -2428,6 +2438,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     // Live k8d cpu --mount <local_dir> (RO + RW)
     let cpu_dir = "/tmp/k8d_e2e_cpu"
+    clean_tmp_dir(cpu_dir)
     let _ = fs.mkdir_all(cpu_dir)
     fs.unlink("/tmp/k8d_e2e_cpu/out.txt")
     let _ = fs.write_file("/tmp/k8d_e2e_cpu/hello.txt", b"hello-from-cpu-mount\n")
@@ -2458,6 +2469,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     // Live /net/egress/clone -> denied domain (403) + allowed local HTTP upstream (200)
     let up_dir = "/tmp/k8d_e2e_eg_up"
     let up_http = "127.0.0.1:19490"
+    clean_tmp_dir(up_dir)
     let _ = fs.mkdir_all(up_dir)
     var up_args: [6]str
     up_args[0] = k8d; up_args[1] = "server"; up_args[2] = "--dir"; up_args[3] = up_dir
@@ -2499,6 +2511,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     //     and zero-downtime service rollout (`k8d rollout <svc> --image <new_img>`).
     let v_dir = "/tmp/k8d_e2e_vault"
     let v_http = "127.0.0.1:19495"
+    clean_tmp_dir(v_dir)
     let _ = fs.mkdir_all(v_dir)
     fs.unlink("/tmp/k8d_e2e_vault/.k8d/vault.json")
     fs.unlink("/tmp/k8d_e2e_vault/.k8d/secret_versions.json")
@@ -2645,6 +2658,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let ing_p9 = "127.0.0.1:19497"
     let ing_tls = "127.0.0.1:19498"
     let ing_cert = "/tmp/k8d_e2e_ing/cert.pem"
+    clean_tmp_dir(ing_dir)
     let _ = fs.mkdir_all(ing_dir)
     fs.unlink(ing_cert)
     var ing_srv_args: [10]str
@@ -2742,6 +2756,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     // 31. v0.17.0: Live Post-Quantum Zero-Trust UDP Mesh (X25519+ML-KEM-768+ML-DSA-65+ChaCha20-Poly1305).
     let mesh_a_dir = "/tmp/k8d_e2e_mesh_a"
     let mesh_b_dir = "/tmp/k8d_e2e_mesh_b"
+    clean_tmp_dir(mesh_a_dir)
+    clean_tmp_dir(mesh_b_dir)
     let _ = fs.mkdir_all(mesh_a_dir)
     let _ = fs.mkdir_all(mesh_b_dir)
     var mka: [5]str
@@ -2790,6 +2806,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let mtls_p9 = "127.0.0.1:19521"
     let mtls_ing = "127.0.0.1:19522"
     let mtls_echo = "127.0.0.1:19523"
+    clean_tmp_dir(mtls_dir)
+    clean_tmp_dir(mtls_wk_dir)
     let _ = fs.mkdir_all(mtls_dir)
     let _ = fs.mkdir_all(mtls_wk_dir)
     var mtls_srv_args: [10]str
@@ -3202,6 +3220,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let v6_wk = "/tmp/k8d_e2e_v6_wk"
     let v6_addr = "127.0.0.1:19540"
     let v6_wk_addr = "127.0.0.1:19541"
+    clean_tmp_dir(v6_dir)
+    clean_tmp_dir(v6_wk)
     let _ = fs.mkdir_all(v6_dir)
     let _ = fs.mkdir_all(v6_wk)
     var v6_srv: [7]str
@@ -3318,6 +3338,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     // 33d. Vault auto-unseal via KUDANETES_AUTO_UNSEAL_KEY across server restart!
     let au_dir = "/tmp/k8d_e2e_au"
     let au_addr = "127.0.0.1:19542"
+    clean_tmp_dir(au_dir)
     let _ = fs.mkdir_all(au_dir)
     var au_srv: [10]str
     au_srv[0] = "/usr/bin/env"; au_srv[1] = "KUDANETES_AUTO_UNSEAL_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
