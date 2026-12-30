@@ -3,7 +3,9 @@ pkg main
 
 import (
     kudanetes.cluster
+    std.crypto
     std.http
+    std.plan9 as p9
 )
 
 func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
@@ -116,7 +118,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.13.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.14.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -281,11 +283,11 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (20 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") { return 977 }
 
-    // v0.7.0/v0.13.0: 20-tool MCP schema + run_oneshot_job + version 0.13.0.
+    // v0.7.0/v0.14.0: 20-tool MCP schema + run_oneshot_job + version 0.14.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.13.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.14.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -510,6 +512,132 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var flen = 0usize
     while flen < 512 && full_out[flen] != 0u8 { flen = flen + 1 }
     if flen == 0 || flen >= 512 || !cluster.BytesHasSub(full_out[0..flen], b"no ready node capacity") || cluster.BytesHasSub(full_out[0..flen], b"STALE_GARBAGE") { return 1071 }
+
+    // v0.14.0: FactotumSignHMAC, JobSpec "namespace" parsing, sealed_runtime doctor flag, and 9P2000.L dispatcher.
+    var t_p9: cluster.Tables
+    if !cluster.Init(&mut t_p9) { return 1080 }
+    if cluster.UpsertNode(&mut t_p9, b"ut-p9-node", b"127.0.0.1", 8, 0, b"local", 1000i64, b"Ready") < 0 { return 1081 }
+    if cluster.UpsertSecret(&mut t_p9, b"FACT_UT", b"default", b"ut-hmac-super-secret", 1000i64) < 0 { return 1082 }
+    var want_hex: [64]u8
+    let wh_n = crypto.HmacSha256Hex(b"ut-hmac-super-secret", b"payload-1", want_hex[0..64]) ?? 0usize
+    if wh_n != 64 { return 1083 }
+    var got_hex: [64]u8
+    let gh_n = cluster.FactotumSignHMAC(&t_p9, b"FACT_UT", b"", b"payload-1", got_hex[0..64])
+    if gh_n != 64 || !cluster.BytesHasSub(got_hex[0..64], want_hex[0..64]) { return 1084 }
+    if cluster.FactotumSignHMAC(&t_p9, b"NO_SUCH_SECRET", b"default", b"payload-1", got_hex[0..64]) != 0 { return 1085 }
+    if cluster.FactotumSignHMAC(&t_p9, b"FACT_UT", b"other-ns", b"payload-1", got_hex[0..64]) != 0 { return 1086 }
+
+    // JobSpec "namespace" parsing (binds, out, factotum).
+    let jns = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"nsj\",\"steps\":[{\"id\":\"s2\",\"after\":[\"s1\"],\"argv\":[\"/bin/cat\",\"in/s1/a.txt\"],\"namespace\":{\"binds\":[{\"from\":\"s1\",\"target\":\"/in/s1\",\"mode\":\"ro\"}],\"out\":\"/out\",\"factotum\":[\"FACT_UT\"]}}]}"
+    if !cluster.ParseJobSpecJSON(jns, &mut cluster.g_job) { return 1087 }
+    if !cluster.g_job.Steps[0].NsHasOut || cluster.g_job.Steps[0].NsBindCount != 1 || cluster.g_job.Steps[0].NsFactotumCount != 1 { return 1088 }
+    if !cluster.BytesHasSub(cluster.g_job.Steps[0].NsBinds[0].From[0..cluster.g_job.Steps[0].NsBinds[0].FromLen], b"s1") { return 1089 }
+    if !cluster.BytesHasSub(cluster.g_job.Steps[0].NsFactotum[0][0..cluster.g_job.Steps[0].NsFactotumLens[0]], b"FACT_UT") { return 1090 }
+
+    // Doctor reports sealed_runtime: true.
+    let doc14_n = cluster.ProbeDoctorJSON(doc_buf[0..2048])
+    if !cluster.BytesHasSub(doc_buf[0..doc14_n], b"\"sealed_runtime\":true") { return 1091 }
+
+    // 9P2000.L in-memory dispatcher checks.
+    cluster.P9ResetState()
+    var fids: p9.FidTable
+    p9.FidInit(&mut fids)
+    var msize: u32 = 32768u32
+    var req_b: [4096]u8
+    var resp_b: [32768]u8
+    var mut_flag = false
+    let p9_dir = "/tmp/k8d_ut_p9"
+
+    var rl = p9.EncodeTversion(req_b[0..4096], p9.P9_NOTAG, 32768u32, p9.P9_PROTO_9P2000L.as_bytes()) ?? 0usize
+    var rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if rn == 0 || (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RVERSION { return 1092 }
+
+    rl = p9.EncodeTattach(req_b[0..4096], 1u16, 1u32, p9.P9_NOFID, b"ut", b"", 0u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if rn == 0 || (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RATTACH { return 1093 }
+
+    // /status
+    var w_st: [1]str; w_st[0] = "status"
+    rl = p9.EncodeTwalk(req_b[0..4096], 2u16, 1u32, 2u32, w_st[0..1]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1094 }
+    rl = p9.EncodeTread(req_b[0..4096], 3u16, 2u32, 0u64, 4096u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.6.0") { return 1095 }
+
+    // /secrets metadata only (no raw secret leak!)
+    var w_sec: [1]str; w_sec[0] = "secrets"
+    rl = p9.EncodeTwalk(req_b[0..4096], 4u16, 1u32, 3u32, w_sec[0..1]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTread(req_b[0..4096], 5u16, 3u32, 0u64, 4096u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    let sec_bytes = p9.DecodeRread(resp_b[0..rn]) ?? b""
+    if !cluster.BytesHasSub(sec_bytes, b"FACT_UT") || cluster.BytesHasSub(sec_bytes, b"ut-hmac-super-secret") { return 1096 }
+
+    // /ctl reconcile
+    var w_ctl: [1]str; w_ctl[0] = "ctl"
+    rl = p9.EncodeTwalk(req_b[0..4096], 6u16, 1u32, 4u32, w_ctl[0..1]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTwrite(req_b[0..4096], 7u16, 4u32, 0u64, b"reconcile\n") ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE || !mut_flag { return 1097 }
+
+    // /nodes/ut-p9-node/ctl cordon + uncordon
+    var w_nctl: [3]str; w_nctl[0] = "nodes"; w_nctl[1] = "ut-p9-node"; w_nctl[2] = "ctl"
+    rl = p9.EncodeTwalk(req_b[0..4096], 8u16, 1u32, 5u32, w_nctl[0..3]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTwrite(req_b[0..4096], 9u16, 5u32, 0u64, b"cordon") ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE { return 1098 }
+    var w_nst: [3]str; w_nst[0] = "nodes"; w_nst[1] = "ut-p9-node"; w_nst[2] = "status"
+    rl = p9.EncodeTwalk(req_b[0..4096], 10u16, 1u32, 6u32, w_nst[0..3]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTread(req_b[0..4096], 11u16, 6u32, 0u64, 1024u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"Cordoned") { return 1099 }
+    rl = p9.EncodeTwrite(req_b[0..4096], 12u16, 5u32, 0u64, b"uncordon") ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE { return 1100 }
+
+    // /jobs/clone -> /jobs/0/ctl -> /jobs/0/stdout
+    var w_jc: [2]str; w_jc[0] = "jobs"; w_jc[1] = "clone"
+    rl = p9.EncodeTwalk(req_b[0..4096], 13u16, 1u32, 7u32, w_jc[0..2]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTread(req_b[0..4096], 14u16, 7u32, 0u64, 32u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"0\n") { return 1101 }
+    var w_jctl: [3]str; w_jctl[0] = "jobs"; w_jctl[1] = "0"; w_jctl[2] = "ctl"
+    rl = p9.EncodeTwalk(req_b[0..4096], 15u16, 1u32, 8u32, w_jctl[0..3]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    let p9_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"p9ut\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"p9-job-ok\"]}]}"
+    rl = p9.EncodeTwrite(req_b[0..4096], 16u16, 8u32, 0u64, p9_job) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE { return 1102 }
+    var w_jout: [3]str; w_jout[0] = "jobs"; w_jout[1] = "0"; w_jout[2] = "stdout"
+    rl = p9.EncodeTwalk(req_b[0..4096], 17u16, 1u32, 9u32, w_jout[0..3]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTread(req_b[0..4096], 18u16, 9u32, 0u64, 4096u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"p9-job-ok") { return 1103 }
+
+    // /factotum/sign/FACT_UT write+read
+    var w_fac: [3]str; w_fac[0] = "factotum"; w_fac[1] = "sign"; w_fac[2] = "FACT_UT"
+    rl = p9.EncodeTwalk(req_b[0..4096], 19u16, 1u32, 10u32, w_fac[0..3]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    rl = p9.EncodeTwrite(req_b[0..4096], 20u16, 10u32, 0u64, b"payload-1") ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE { return 1104 }
+    rl = p9.EncodeTread(req_b[0..4096], 21u16, 10u32, 0u64, 128u32) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    let f_out = p9.DecodeRread(resp_b[0..rn]) ?? b""
+    if !cluster.BytesHasSub(f_out, want_hex[0..64]) || cluster.BytesHasSub(f_out, b"ut-hmac-super-secret") { return 1105 }
+
+    // Unknown path -> Rlerror(P9_ENOENT)
+    var w_bad: [1]str; w_bad[0] = "does-not-exist"
+    rl = p9.EncodeTwalk(req_b[0..4096], 22u16, 1u32, 11u32, w_bad[0..1]) ?? 0usize
+    rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RLERROR { return 1106 }
+    if (p9.DecodeRlerror(resp_b[0..rn]) ?? 0u32) != p9.P9_ENOENT { return 1107 }
     return 0
 }
 

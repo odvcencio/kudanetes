@@ -18,7 +18,16 @@ var g_srv_node_out: [64][4096]u8
 var g_srv_node_out_lens: [64]usize
 var g_srv_man_dir: [512]u8
 var g_srv_last_reconcile_ms: i64 = 0
+var g_srv_p9_addr: [160]u8
+var g_srv_p9_addr_len: usize = 0
+var g_factotum_payload: [65536]u8
 var g_sse_hdr: [128]u8
+
+// SetServerP9Addr configures the optional 9P2000.L listener address (TCP
+// host:port or unix:/path) started alongside ServeHTTP.
+func SetServerP9Addr(addr: str) {
+    g_srv_p9_addr_len = c_copy(g_srv_p9_addr[0..160], addr.as_bytes())
+}
 var g_redir_hdr: [256]u8
 var g_gw_exec_argv_b: [31][256]u8
 var g_gw_exec_argv_l: [31]usize
@@ -430,6 +439,9 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         }
         if rcnt == 0 { break }
         if rcnt >= 2 {
+            for b in 0usize..rcnt {
+                MaterializeStepNamespace(cluster_dir, actor_id_b[0..actor_id_n], &job.Steps[ready_idxs[b]])
+            }
             var olens: [16]usize
             for k in 0usize..16 { olens[k] = 0 }
             let wrc = ExecuteClusterWaveWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], job, sec_envs[0..sec_env_n], sec_vals[0..sec_val_n], ready_idxs[0..rcnt], now_ms, olens[0..16], &mut total_cost)
@@ -439,6 +451,9 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
                 let bl = olens[b]
                 if ni < 64 {
                     g_srv_node_out_lens[ni] = c_copy(g_srv_node_out[ni][0..4096], g_par_branch_out[b][0..bl])
+                }
+                if wrc == 0 {
+                    SnapshotStepNamespaceOutput(cluster_dir, actor_id_b[0..actor_id_n], job.Steps[ni].ID[0..job.Steps[ni].IDLen], g_par_branch_out[b][0..bl])
                 }
                 var wst = b"failed"
                 var wrc_i = 1i64
@@ -456,6 +471,10 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
 
         let i = ready_idxs[0]
         let stp = &job.Steps[i]
+        MaterializeStepNamespace(cluster_dir, actor_id_b[0..actor_id_n], stp)
+        var step_sec_vals: [8]str
+        for svi in 0usize..sec_val_n { step_sec_vals[svi] = sec_vals[svi] }
+        let step_val_n = ResolveFactotumScrubValues(t, stp, step_sec_vals[0..8], sec_val_n)
         var args: [16]str
         let ac = StepArgvStrs(stp, args[0..16])
         var woke = false
@@ -465,9 +484,12 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         while att <= stp.MaxRetries {
             att = att + 1
             if ac > 0 {
-                rc = InvokeActorWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], stp.CostMicros, b"", sec_envs[0..sec_env_n], sec_vals[0..sec_val_n], now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
+                rc = InvokeActorWithSecrets(cluster_dir, t, actor_id_b[0..actor_id_n], args[0..ac], stp.CostMicros, b"", sec_envs[0..sec_env_n], step_sec_vals[0..step_val_n], now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
             }
             if rc == 0 { break }
+        }
+        if rc == 0 {
+            SnapshotStepNamespaceOutput(cluster_dir, actor_id_b[0..actor_id_n], stp.ID[0..stp.IDLen], g_gw_out[0..slen])
         }
         if i < 64 {
             g_srv_node_out_lens[i] = c_copy(g_srv_node_out[i][0..4096], g_gw_out[0..slen])
@@ -584,6 +606,7 @@ func is_admin_route(ps: str) -> bool {
         str.starts_with(ps, "/api/v1/cron/") ||
         ps == "/api/v1/secrets" ||
         str.starts_with(ps, "/api/v1/secrets/") ||
+        ps == "/api/v1/factotum/sign" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -816,12 +839,26 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let _ = Save(cluster_dir)
     }
     g_srv_last_reconcile_ms = boot_ms
+    let p9_enabled = g_srv_p9_addr_len > 0
+    if p9_enabled {
+        let p9_addr = str.from_bytes(g_srv_p9_addr[0..g_srv_p9_addr_len])
+        if P9ServerStart(p9_addr) {
+            println("kudanetes 9P2000.L: {}", p9_addr)
+        } else {
+            eprintln("kudanetes server: warning - failed to bind 9P2000.L on {}", p9_addr)
+        }
+    }
     println("kudanetes control plane: http://{}", listen_addr)
     while true {
         let tick_ms = (clock.wall_ns() / 1000000u64) as i64
         ServerTick(cluster_dir, &mut t, tick_ms)
+        if p9_enabled {
+            let _ = P9ServerStep(cluster_dir, &mut t, tick_ms)
+        }
 
-        let conn = net.accept_timeout(listener.fd, 50u32) ?? -1i32
+        var accept_ms = 50u32
+        if p9_enabled { accept_ms = 10u32 }
+        let conn = net.accept_timeout(listener.fd, accept_ms) ?? -1i32
         if conn < 0 { continue }
         let req_opt = srv_read_http_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
         if req_opt.is_none() {
@@ -833,7 +870,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.13.0\"}")
+            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.14.0\"}")
             net.close(conn)
             continue
         }
@@ -975,6 +1012,40 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = EmitClusterEvent(now_ms, b"image.gc", b"registry", g_http_resp[0..gn])
             }
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..gn])
+            net.close(conn)
+            continue
+        }
+
+        if ps == "/api/v1/factotum/sign" && req.method == http.Method.Post {
+            var fname_b: [128]u8
+            let fname_n = json_unescape_copy(j_str(req.body, b"secret"), fname_b[0..128])
+            var fns_b: [128]u8
+            var fns_n = json_unescape_copy(j_str(req.body, b"namespace"), fns_b[0..128])
+            if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
+            let pf = json.Field(req.body, b"payload")
+            if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || pf.err != 0 {
+                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum sign request (valid secret and payload required)\"}")
+                net.close(conn)
+                continue
+            }
+            let pay_raw = strip_quotes(req.body[pf.val.start..pf.val.end])
+            let pay_n = json_unescape_copy(pay_raw, g_factotum_payload[0..g_factotum_payload.len])
+            var sig_hex: [64]u8
+            let hn = FactotumSignHMAC(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_payload[0..pay_n], sig_hex[0..64])
+            if hn != 64 {
+                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                net.close(conn)
+                continue
+            }
+            let _ = EmitClusterEvent(now_ms, b"factotum.signed", fname_b[0..fname_n], fns_b[0..fns_n])
+            var w = json.JsonInit(512)
+            json.ObjBegin(&mut w, g_http_resp[0..512])
+            json.Key(&mut w, g_http_resp[0..512], b"secret")
+            json.StrVal(&mut w, g_http_resp[0..512], fname_b[0..fname_n])
+            json.Key(&mut w, g_http_resp[0..512], b"hmac_sha256")
+            json.StrVal(&mut w, g_http_resp[0..512], sig_hex[0..64])
+            json.ObjEnd(&mut w, g_http_resp[0..512])
+            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
             net.close(conn)
             continue
         }
@@ -1392,8 +1463,14 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.ObjEnd(&mut w, g_http_resp[0..256])
             let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/artifacts" && req.method == http.Method.Post {
-            let key = query_param(req.target, b"key")
-            let rid = query_param(req.target, b"run_id")
+            let key_raw = query_param(req.target, b"key")
+            var key_dec: [256]u8
+            let key_n = URLDecodeCopy(key_raw, key_dec[0..256])
+            let key = key_dec[0..key_n]
+            let rid_raw = query_param(req.target, b"run_id")
+            var rid_dec: [128]u8
+            let rid_n = URLDecodeCopy(rid_raw, rid_dec[0..128])
+            let rid = rid_dec[0..rid_n]
             var ct_raw = query_param(req.target, b"content_type")
             var ct_dec: [128]u8
             var ct = ct_raw

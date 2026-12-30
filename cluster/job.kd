@@ -7,6 +7,15 @@ import (
     std.json
 )
 
+struct StepNsBind {
+    From: [128]u8,
+    FromLen: usize,
+    Target: [128]u8,
+    TargetLen: usize,
+    Mode: [8]u8,
+    ModeLen: usize,
+}
+
 struct JobStep {
     ID: [128]u8,
     IDLen: usize,
@@ -25,6 +34,14 @@ struct JobStep {
     LoopMax: i32,
     UntilContains: [128]u8,
     UntilContainsLen: usize,
+    NsHasOut: bool,
+    NsOut: [128]u8,
+    NsOutLen: usize,
+    NsBindCount: usize,
+    NsBinds: [8]StepNsBind,
+    NsFactotumCount: usize,
+    NsFactotum: [8][128]u8,
+    NsFactotumLens: [8]usize,
 }
 
 struct JobEdge {
@@ -224,6 +241,68 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
             job.Steps[si].UntilContainsLen = json_unescape_copy(uc_raw, job.Steps[si].UntilContains[0..128])
         } else {
             job.Steps[si].UntilContainsLen = 0
+        }
+
+        // Optional Plan 9 per-step declarative "namespace" contract.
+        job.Steps[si].NsHasOut = false
+        job.Steps[si].NsOutLen = 0
+        job.Steps[si].NsBindCount = 0
+        job.Steps[si].NsFactotumCount = 0
+        let nsf = json.Field(sobj, b"namespace")
+        if nsf.err == 0 && nsf.val.start < sobj.len && sobj[nsf.val.start] == 123u8 {
+            let nobj = sobj[nsf.val.start..nsf.val.end]
+            let nout = j_str(nobj, b"out")
+            if nout.len > 0 {
+                job.Steps[si].NsOutLen = json_unescape_copy(nout, job.Steps[si].NsOut[0..128])
+                job.Steps[si].NsHasOut = job.Steps[si].NsOutLen > 0
+            }
+            let bf = json.Field(nobj, b"binds")
+            if bf.err == 0 && bf.val.start < nobj.len && nobj[bf.val.start] == 91u8 {
+                var bp = json.SkipWs(nobj, bf.val.start + 1)
+                while bp < bf.val.end && nobj[bp] != 93u8 && job.Steps[si].NsBindCount < 8 {
+                    if nobj[bp] == 44u8 {
+                        bp = json.SkipWs(nobj, bp + 1)
+                        continue
+                    }
+                    let bv = json.ReadValue(nobj, bp)
+                    if bv.err != 0 { break }
+                    let bobj = nobj[bv.val.start..bv.val.end]
+                    let bidx = job.Steps[si].NsBindCount
+                    let bfrom = j_str(bobj, b"from")
+                    let btgt = j_str(bobj, b"target")
+                    let bmode = j_str(bobj, b"mode")
+                    job.Steps[si].NsBinds[bidx].FromLen = json_unescape_copy(bfrom, job.Steps[si].NsBinds[bidx].From[0..128])
+                    job.Steps[si].NsBinds[bidx].TargetLen = json_unescape_copy(btgt, job.Steps[si].NsBinds[bidx].Target[0..128])
+                    if bmode.len > 0 {
+                        job.Steps[si].NsBinds[bidx].ModeLen = json_unescape_copy(bmode, job.Steps[si].NsBinds[bidx].Mode[0..8])
+                    } else {
+                        job.Steps[si].NsBinds[bidx].ModeLen = c_copy(job.Steps[si].NsBinds[bidx].Mode[0..8], b"ro")
+                    }
+                    if job.Steps[si].NsBinds[bidx].FromLen > 0 {
+                        job.Steps[si].NsBindCount = bidx + 1
+                    }
+                    bp = json.SkipWs(nobj, bv.val.end)
+                }
+            }
+            let ff = json.Field(nobj, b"factotum")
+            if ff.err == 0 && ff.val.start < nobj.len && nobj[ff.val.start] == 91u8 {
+                var fp = json.SkipWs(nobj, ff.val.start + 1)
+                while fp < ff.val.end && nobj[fp] != 93u8 && job.Steps[si].NsFactotumCount < 8 {
+                    if nobj[fp] == 44u8 {
+                        fp = json.SkipWs(nobj, fp + 1)
+                        continue
+                    }
+                    let fv = json.ReadValue(nobj, fp)
+                    if fv.err != 0 { break }
+                    let fitem = strip_quotes(nobj[fv.val.start..fv.val.end])
+                    if fitem.len > 0 {
+                        let fidx = job.Steps[si].NsFactotumCount
+                        job.Steps[si].NsFactotumLens[fidx] = json_unescape_copy(fitem, job.Steps[si].NsFactotum[fidx][0..128])
+                        job.Steps[si].NsFactotumCount = fidx + 1
+                    }
+                    fp = json.SkipWs(nobj, fv.val.end)
+                }
+            }
         }
 
         job.Steps[si].ArgvCount = 0

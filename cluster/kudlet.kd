@@ -440,6 +440,163 @@ func EvictActorWorkspace(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:ex
     unlink_dir_files(ws)
 }
 
+var g_ns_ws: [512]u8
+var g_ns_p1: [512]u8
+var g_ns_p2: [512]u8
+var g_ns_p3: [512]u8
+var g_ns_p4: [512]u8
+var g_ns_list: [65536]u8
+var g_ns_file: [524288]u8
+
+func ns_strip_leading_slash(p: []u8) -> []u8 {
+    var i = 0usize
+    while i < p.len && p[i] == 47u8 { i = i + 1 }
+    return p[i..p.len]
+}
+
+func ns_parent_dir(path: []u8) -> []u8 {
+    var last = -1i64
+    for i in 0usize..path.len {
+        if path[i] == 47u8 { last = i as i64 }
+    }
+    if last <= 0 { return b"" }
+    return path[0..last as usize]
+}
+
+func ns_copy_file(src_path: str, dst_path: str, make_ro: bool) -> bool uses /fs:rw {
+    let n = read_file_bytes(src_path, g_ns_file[0..g_ns_file.len])
+    if n < 0 { return false }
+    if fs.exists(dst_path) {
+        let _ = fs.chmod(dst_path, 0o644)
+        fs.unlink(dst_path)
+    }
+    let wrote = fs.write_file(dst_path, g_ns_file[0..n as usize]) ?? 0usize
+    if wrote != (n as usize) { return false }
+    if make_ro {
+        let _ = fs.chmod(dst_path, 0o444)
+    }
+    return true
+}
+
+func ns_copy_dir_files(src_dir: str, dst_dir: str, make_ro: bool) uses /fs:rw {
+    let _ = fs.mkdir_all(dst_dir)
+    let raw_n = fs.list(src_dir, g_ns_list[0..g_ns_list.len]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = get_u16le(g_ns_list[0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { break }
+        let dtype = g_ns_list[off + 18]
+        var end = off + 19
+        while end < off + reclen && g_ns_list[end] != 0u8 { end = end + 1 }
+        let nm = g_ns_list[off + 19..end]
+        off = off + reclen
+        if nm.len == 0 || c_eq(nm, b".") || c_eq(nm, b"..") { continue }
+        if dtype == 8u8 || dtype == 0u8 {
+            var sp_b: [512]u8
+            var dp_b: [512]u8
+            let sp = c_join(src_dir, str.from_bytes(nm), sp_b[0..512])
+            let dp = c_join(dst_dir, str.from_bytes(nm), dp_b[0..512])
+            let _ = ns_copy_file(sp, dp, make_ro)
+        }
+    }
+}
+
+func ns_is_dir_entry_present(dir_path: str) -> bool uses /fs:ro {
+    let raw_n = fs.list(dir_path, g_ns_list[0..g_ns_list.len]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = get_u16le(g_ns_list[0..raw_n], off + 16) as usize
+        if reclen < 19 || off + reclen > raw_n { break }
+        var end = off + 19
+        while end < off + reclen && g_ns_list[end] != 0u8 { end = end + 1 }
+        let nm = g_ns_list[off + 19..end]
+        off = off + reclen
+        if nm.len > 0 && !c_eq(nm, b".") && !c_eq(nm, b"..") {
+            return true
+        }
+    }
+    return false
+}
+
+// MaterializeStepNamespace creates <ws>/out (when declared) and binds upstream
+// step snapshots (<ws>/.k8d_steps/<from>/{out,stdout.txt}) into <ws>/<target>
+// (default <ws>/in/<from>) with read-only permissions when mode is "ro".
+func MaterializeStepNamespace(cluster_dir: str, actor_id: []u8, stp: &JobStep) uses /fs:rw {
+    if !stp.NsHasOut && stp.NsBindCount == 0 { return }
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ns_ws[0..512])
+    if stp.NsHasOut {
+        let rel_out = ns_strip_leading_slash(stp.NsOut[0..stp.NsOutLen])
+        var out_rel: []u8 = b"out"
+        if rel_out.len > 0 && is_safe_rel_path(rel_out) {
+            out_rel = rel_out
+        }
+        let out_dir = c_join(ws, str.from_bytes(out_rel), g_ns_p1[0..512])
+        let _ = fs.mkdir_all(out_dir)
+    }
+    var blim = stp.NsBindCount
+    if blim > 8 { blim = 8 }
+    for bi in 0usize..blim {
+        let bnd = &stp.NsBinds[bi]
+        let from_id = bnd.From[0..bnd.FromLen]
+        if from_id.len == 0 || !is_safe_rel_path(from_id) || has_byte(from_id, 47u8) {
+            continue
+        }
+        let make_ro = bnd.ModeLen == 0 || c_eq(bnd.Mode[0..bnd.ModeLen], b"ro")
+        var raw_tgt = ns_strip_leading_slash(bnd.Target[0..bnd.TargetLen])
+        var def_tgt: [160]u8
+        if raw_tgt.len == 0 {
+            var dp = c_copy(def_tgt[0..160], b"in/")
+            dp = dp + c_copy(def_tgt[dp..160], from_id)
+            raw_tgt = def_tgt[0..dp]
+        }
+        if !is_safe_rel_path(raw_tgt) { continue }
+        let step_root = c_join(ws, ".k8d_steps", g_ns_p1[0..512])
+        let from_dir = c_join(step_root, str.from_bytes(from_id), g_ns_p2[0..512])
+        let from_out = c_join(from_dir, "out", g_ns_p3[0..512])
+        let from_stdout = c_join(from_dir, "stdout.txt", g_ns_p4[0..512])
+        var tgt_b: [512]u8
+        let tgt_abs = c_join(ws, str.from_bytes(raw_tgt), tgt_b[0..512])
+        if fs.exists(from_out) && ns_is_dir_entry_present(from_out) {
+            ns_copy_dir_files(from_out, tgt_abs, make_ro)
+            continue
+        }
+        if fs.exists(from_stdout) {
+            let parent_dir = ns_parent_dir(raw_tgt)
+            if parent_dir.len > 0 {
+                var pd_b: [512]u8
+                let pd = c_join(ws, str.from_bytes(parent_dir), pd_b[0..512])
+                let _ = fs.mkdir_all(pd)
+            }
+            let _ = ns_copy_file(from_stdout, tgt_abs, make_ro)
+        }
+    }
+}
+
+// SnapshotStepNamespaceOutput saves stdout and any files placed in <ws>/out into
+// <ws>/.k8d_steps/<step_id>/ so downstream steps can bind them declaratively.
+func SnapshotStepNamespaceOutput(
+    cluster_dir: str,
+    actor_id: []u8,
+    step_id: []u8,
+    stdout_data: []u8,
+) uses /fs:rw {
+    if step_id.len == 0 || !is_safe_rel_path(step_id) || has_byte(step_id, 47u8) {
+        return
+    }
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, g_ns_ws[0..512])
+    let step_root = c_join(ws, ".k8d_steps", g_ns_p1[0..512])
+    let snap_dir = c_join(step_root, str.from_bytes(step_id), g_ns_p2[0..512])
+    let _ = fs.mkdir_all(snap_dir)
+    let stdout_p = c_join(snap_dir, "stdout.txt", g_ns_p3[0..512])
+    let _ = fs.write_file(stdout_p, stdout_data)
+    let ws_out = c_join(ws, "out", g_ns_p4[0..512])
+    if fs.exists(ws_out) && ns_is_dir_entry_present(ws_out) {
+        var so_b: [512]u8
+        let snap_out = c_join(snap_dir, "out", so_b[0..512])
+        ns_copy_dir_files(ws_out, snap_out, false)
+    }
+}
+
 // --- Gateway Policy (Default-Deny Egress + Exact Micro-USD Budgets) ---
 
 func HostAllowedByGateway(allowlist_csv: []u8, host: []u8) -> bool {
@@ -706,6 +863,9 @@ func ExecInActorWithSecrets(
         } else {
             eff_rc = exec_via_crun_oci(cluster_dir, actor_id, ws, rf_buf[0..rf_n], argv, extra_env[0..ec], airgap, out_buf, out_len)
         }
+    } else if eff_iso == "sealed" {
+        ran_special = true
+        eff_rc = ExecViaSealedCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
     } else if eff_iso == "cell" {
         ran_special = true
         eff_rc = ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)

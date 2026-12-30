@@ -7,11 +7,12 @@ import (
     std.env
     std.fs as stdfs
     std.json
+    std.plan9 as p9
     std.text
     std.url
 )
 
-const K8D_VERSION: str = "0.13.0"
+const K8D_VERSION: str = "0.14.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -528,6 +529,15 @@ func run_up_detached(
     let pid_path = join_dir(kdir, b"server.pid", pid_path_b[0..512])
     var ep_path_b: [512]u8
     let ep_path = join_dir(kdir, b"endpoint", ep_path_b[0..512])
+    var p9_sock_b: [512]u8
+    let p9_sock = join_dir(kdir, b"k8d.9p.sock", p9_sock_b[0..512])
+    var p9_addr_b: [160]u8
+    var p9_addr = ""
+    if p9_sock.len > 0 && p9_sock.len < 104 {
+        var p9p = b_copy(p9_addr_b[0..160], b"unix:")
+        p9p = p9p + b_copy(p9_addr_b[p9p..160], p9_sock.as_bytes())
+        p9_addr = str.from_bytes(p9_addr_b[0..p9p])
+    }
 
     var exe_b: [512]u8
     let self_bin = resolve_self_exe(exe_b[0..512])
@@ -547,6 +557,10 @@ func run_up_detached(
     cargs[ac] = eff_listen; ac = ac + 1
     cargs[ac] = "--node-num"; ac = ac + 1
     cargs[ac] = nn_s; ac = ac + 1
+    if p9_addr.len > 0 && ac + 2 <= 24 {
+        cargs[ac] = "--p9"; ac = ac + 1
+        cargs[ac] = p9_addr; ac = ac + 1
+    }
     for pi in 0usize..peers.len {
         if ac + 2 <= 24 {
             cargs[ac] = "--peer"; ac = ac + 1
@@ -657,6 +671,9 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     }
     let _ = stdfs.RemoveIfExists(pid_path)
     let _ = stdfs.RemoveIfExists(ep_path)
+    var p9_sock_b: [512]u8
+    let p9_sock = join_dir(dir, b".k8d/k8d.9p.sock", p9_sock_b[0..512])
+    let _ = stdfs.RemoveIfExists(p9_sock)
     println("stopped k8d server (pid={})", pid)
     return 0
 }
@@ -2168,10 +2185,240 @@ func run_secret_cmd(
     return 2
 }
 
-func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+var g_p9_cli_dir_buf: [16384]u8
+var g_p9_cli_data: [65536]u8
+
+func p9_cli_discover_addr(dir: str, explicit: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    if explicit.len > 0 { return explicit }
+    let env_p9 = env.GetOr("KUDANETES_P9", "")
+    if env_p9.len > 0 {
+        let en = b_copy(dst, env_p9.as_bytes())
+        return str.from_bytes(dst[0..en])
+    }
+    var abs_b: [512]u8
+    let abs_dir = absolutize_path(dir, abs_b[0..512])
+    var sock_b: [512]u8
+    let sock_p = join_dir(abs_dir, b".k8d/k8d.9p.sock", sock_b[0..512])
+    if fs.exists(sock_p) {
+        var p = b_copy(dst, b"unix:")
+        p = p + b_copy(dst[p..dst.len], sock_p.as_bytes())
+        return str.from_bytes(dst[0..p])
+    }
+    return ""
+}
+
+func p9_cli_walk_path(c: &mut p9.Client, path: str, timeout_ms: u32) -> !u32 uses /net:rw, /clock:ro {
+    var cur = c.root_fid
+    var owned = false
+    var batch: [16]str
+    var batch_len: usize = 0
+    var i: usize = 0
+    while i <= path.len {
+        let seg_start = i
+        while i < path.len && path[i] != 47u8 { i = i + 1 }
+        if i > seg_start {
+            let seg = str.slice(path, seg_start, i)
+            if seg != "." {
+                if seg == ".." {
+                    if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+                    fail p9.P9_EINVAL as i32
+                }
+                batch[batch_len] = seg
+                batch_len = batch_len + 1
+                if batch_len == 16 {
+                    let nf = p9.ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+                    if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+                    cur = nf?
+                    owned = true
+                    batch_len = 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    if batch_len > 0 || !owned {
+        let nf = p9.ClientWalk(c, cur, batch[0..batch_len], timeout_ms)
+        if owned { let _ = p9.ClientClunk(c, cur, timeout_ms) }
+        cur = nf?
+    }
+    return cur
+}
+
+func p9_read_stdin_all(mut dst: []mut u8) -> usize uses /io/stdin:ro {
+    var total = 0usize
+    while total < dst.len {
+        let got = io.read_stdin_some(dst[total..dst.len]) ?? 0usize
+        if got == 0 { break }
+        total = total + got
+    }
+    return total
+}
+
+func run_9p_cmd(
+    dir: str,
+    p9_addr_arg: str,
+    pos_args: []str,
+) -> i32 uses /fs:ro, /net:rw, /env:ro, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+    if pos_args.len == 0 {
+        eprintln("usage: k8d 9p <ls|cat|write|submit> [args...] [--p9 <addr|unix:path>] [--dir <dir>]")
+        return 2
+    }
+    var addr_b: [160]u8
+    let addr = p9_cli_discover_addr(dir, p9_addr_arg, addr_b[0..160])
+    if addr.len == 0 {
+        eprintln("k8d 9p: no 9P endpoint found (pass --p9 <addr|unix:path> or run k8d up)")
+        return 1
+    }
+    let cr = p9.ClientDial(addr, 5000u32)
+    if cr.err != 0 {
+        eprintln("k8d 9p: dial {} failed (err={})", addr, cr.err)
+        return 1
+    }
+    var cli = cr.val
+    defer p9.ClientClose(&mut cli)
+    let hr = p9.ClientHandshake(&mut cli, 32768u32, b"k8d", b"", 5000u32)
+    if hr.err != 0 {
+        eprintln("k8d 9p: handshake failed (err={})", hr.err)
+        return 1
+    }
+    let op = pos_args[0]
+    if op == "ls" {
+        var target = "/"
+        if pos_args.len > 1 { target = pos_args[1] }
+        let fid_r = p9_cli_walk_path(&mut cli, target, 5000u32)
+        if fid_r.err != 0 {
+            eprintln("k8d 9p ls: walk {} failed (err={})", target, fid_r.err)
+            return 1
+        }
+        let fid = fid_r.val
+        defer { let _ = p9.ClientClunk(&mut cli, fid, 5000u32) }
+        let opr = p9.ClientOpen(&mut cli, fid, p9.P9_DOTL_RDONLY, 5000u32)
+        if opr.err != 0 {
+            eprintln("k8d 9p ls: open {} failed (err={})", target, opr.err)
+            return 1
+        }
+        var d_off: u64 = 0u64
+        while true {
+            let rn = p9.ClientReaddir(&mut cli, fid, d_off, g_p9_cli_dir_buf[0..g_p9_cli_dir_buf.len], 5000u32)
+            if rn.err != 0 {
+                eprintln("k8d 9p ls: readdir failed (err={})", rn.err)
+                return 1
+            }
+            if rn.val == 0 { break }
+            var pos: usize = 0
+            while pos < rn.val {
+                let er = p9.ReadDirent(g_p9_cli_dir_buf[0..rn.val], pos, &mut pos)
+                if er.err != 0 { break }
+                let nm = p9.DirentName(g_p9_cli_dir_buf[0..rn.val], &er.val)
+                println("{}", str.from_bytes(nm))
+                d_off = er.val.offset
+            }
+        }
+        return 0
+    }
+    if op == "cat" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d 9p cat <path>")
+            return 2
+        }
+        let rn = p9.ClientReadFile(&mut cli, pos_args[1], g_out[0..g_out.len], 5000u32)
+        if rn.err != 0 {
+            eprintln("k8d 9p cat: {} failed (err={})", pos_args[1], rn.err)
+            return 1
+        }
+        print("{}", str.from_bytes(g_out[0..rn.val]))
+        return 0
+    }
+    if op == "write" {
+        if pos_args.len < 2 {
+            eprintln("usage: k8d 9p write <path> [value...]")
+            return 2
+        }
+        var wlen = 0usize
+        if pos_args.len > 2 {
+            for k in 2usize..pos_args.len {
+                if k > 2 && wlen < g_p9_cli_data.len {
+                    g_p9_cli_data[wlen] = 32u8
+                    wlen = wlen + 1
+                }
+                wlen = wlen + b_copy(g_p9_cli_data[wlen..g_p9_cli_data.len], pos_args[k].as_bytes())
+            }
+        } else {
+            wlen = p9_read_stdin_all(g_p9_cli_data[0..g_p9_cli_data.len])
+        }
+        let wn = p9.ClientWriteFile(&mut cli, pos_args[1], g_p9_cli_data[0..wlen], 5000u32)
+        if wn.err != 0 {
+            eprintln("k8d 9p write: {} failed (err={})", pos_args[1], wn.err)
+            return 1
+        }
+        return 0
+    }
+    if op == "submit" {
+        var jlen = 0usize
+        if pos_args.len > 1 {
+            let rn = read_all(pos_args[1], g_doc[0..MAX_DOC])
+            if rn < 0 {
+                eprintln("k8d 9p submit: cannot read {}", pos_args[1])
+                return 1
+            }
+            jlen = rn as usize
+        } else {
+            jlen = p9_read_stdin_all(g_doc[0..MAX_DOC])
+        }
+        if jlen == 0 {
+            eprintln("k8d 9p submit: empty job JSON")
+            return 2
+        }
+        var slot_b: [32]u8
+        let sn = p9.ClientReadFile(&mut cli, "/jobs/clone", slot_b[0..32], 5000u32)
+        if sn.err != 0 || sn.val == 0 {
+            eprintln("k8d 9p submit: /jobs/clone failed (err={})", sn.err)
+            return 1
+        }
+        var sid_end = sn.val
+        while sid_end > 0 && (slot_b[sid_end - 1] == 10u8 || slot_b[sid_end - 1] == 13u8 || slot_b[sid_end - 1] == 32u8) {
+            sid_end = sid_end - 1
+        }
+        var ctl_p: [64]u8
+        var cp = b_copy(ctl_p[0..64], b"/jobs/")
+        cp = cp + b_copy(ctl_p[cp..64], slot_b[0..sid_end])
+        cp = cp + b_copy(ctl_p[cp..64], b"/ctl")
+        let wn = p9.ClientWriteFile(&mut cli, str.from_bytes(ctl_p[0..cp]), g_doc[0..jlen], 60000u32)
+        if wn.err != 0 {
+            eprintln("k8d 9p submit: write {} failed (err={})", str.from_bytes(ctl_p[0..cp]), wn.err)
+            return 1
+        }
+        var out_p: [64]u8
+        var op_l = b_copy(out_p[0..64], b"/jobs/")
+        op_l = op_l + b_copy(out_p[op_l..64], slot_b[0..sid_end])
+        op_l = op_l + b_copy(out_p[op_l..64], b"/stdout")
+        let on = p9.ClientReadFile(&mut cli, str.from_bytes(out_p[0..op_l]), g_out[0..g_out.len], 5000u32)
+        if on.err != 0 {
+            eprintln("k8d 9p submit: read {} failed (err={})", str.from_bytes(out_p[0..op_l]), on.err)
+            return 1
+        }
+        print("{}", str.from_bytes(g_out[0..on.val]))
+        var st_p: [64]u8
+        var sp = b_copy(st_p[0..64], b"/jobs/")
+        sp = sp + b_copy(st_p[sp..64], slot_b[0..sid_end])
+        sp = sp + b_copy(st_p[sp..64], b"/status")
+        let stn = p9.ClientReadFile(&mut cli, str.from_bytes(st_p[0..sp]), g_p9_cli_data[0..g_p9_cli_data.len], 5000u32)
+        if stn.err == 0 && stn.val > 0 {
+            let sraw = g_p9_cli_data[0..stn.val]
+            if cluster.BytesHasSub(sraw, b"domain_failed") || cluster.BytesHasSub(sraw, b"\"error\"") {
+                return 1
+            }
+        }
+        return 0
+    }
+    eprintln("usage: k8d 9p <ls|cat|write|submit> [args...] [--p9 <addr|unix:path>] [--dir <dir>]")
+    return 2
+}
+
+func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cron|secret|image|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cron|secret|image|9p|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -2203,6 +2450,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var dir = "."
     var format = "text"
     var listen = "127.0.0.1:6443"
+    var p9_addr_arg = ""
     var use_pod_ip = false
     var pod_name = ""
     var ss_peers_spec = ""
@@ -2358,6 +2606,18 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             i = i + 1
             if i >= argc { return 2 }
             ttl_sec_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 3600i64
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--p9" {
+            i = i + 1
+            if i >= argc { return 2 }
+            p9_addr_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && str.starts_with(arg, "--p9=") {
+            p9_addr_arg = str.slice(arg, 5, arg.len)
             i = i + 1
             continue
         }
@@ -2612,12 +2872,29 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         if detach_mode {
             return run_up_detached(dir, eff_listen, eff_iso, eff_tok, tok_path_disp, node_num, peers[0..peer_cnt])
         }
+        var up_abs_b: [512]u8
+        let up_abs = absolutize_path(dir, up_abs_b[0..512])
+        var up_p9_sock_b: [512]u8
+        let up_p9_sock = join_dir(up_abs, b".k8d/k8d.9p.sock", up_p9_sock_b[0..512])
+        var up_p9_addr_b: [160]u8
+        var eff_p9 = p9_addr_arg
+        if eff_p9.len == 0 && up_p9_sock.len > 0 && up_p9_sock.len < 104 {
+            var up9p = b_copy(up_p9_addr_b[0..160], b"unix:")
+            up9p = up9p + b_copy(up_p9_addr_b[up9p..160], up_p9_sock.as_bytes())
+            eff_p9 = str.from_bytes(up_p9_addr_b[0..up9p])
+        }
+        if eff_p9.len > 0 {
+            cluster.SetServerP9Addr(eff_p9)
+        }
         println("============================================================")
         println("  k8d v{} — Zero-Ceremony Agent Orchestrator", K8D_VERSION)
         println("  Isolation      : {}", eff_iso)
         println("  Control Center : http://{}/ui", eff_listen)
         println("  OCI Registry   : http://{}/v2/", eff_listen)
         println("  MCP Endpoint   : http://{}/mcp", eff_listen)
+        if eff_p9.len > 0 {
+            println("  9P2000.L FS    : {}", eff_p9)
+        }
         println("  Endpoint File  : <dir>/.k8d/endpoint")
         println("  Cluster Token  : {}", tok_path_disp)
         println("  Quickstart     : k8d image push demo:v1 ./dir")
@@ -2746,8 +3023,15 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         return run_quick_job(cdir, &mut t_run, server_addr, token, image_arg, run_iso, allowlist_arg, budget_arg, pos_args[0..pos_cnt], run_ms)
     }
 
+    if sub == "9p" {
+        return run_9p_cmd(dir, p9_addr_arg, pos_args[0..pos_cnt])
+    }
+
     if sub == "server" || sub == "serve" {
         let eff_listen = expand_listen_pod_ip(listen, use_pod_ip)
+        if p9_addr_arg.len > 0 {
+            cluster.SetServerP9Addr(p9_addr_arg)
+        }
         if ss_peers_spec.len > 0 {
             var eff_pod = pod_name
             if eff_pod.len == 0 { eff_pod = "k8d-server-0" }

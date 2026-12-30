@@ -6,12 +6,14 @@ pkg cluster
 
 import (
     std.env
+    std.plan9 as p9
 )
 
 const (
     LL_ALL_V1: usize = 0x1fff
     LL_ALL_V2: usize = 0x3fff
     LL_ALL_V3: usize = 0x7fff
+    LL_RO_FILE_RX: usize = 5 // EXECUTE (1) | READ_FILE (4)
     LL_RO_RX: usize = 13 // EXECUTE (1) | READ_FILE (4) | READ_DIR (8)
     RLIMIT_CPU: i32 = 0
     RLIMIT_FSIZE: i32 = 1
@@ -23,7 +25,9 @@ var g_cell_p1: [512]u8
 var g_cell_p2: [512]u8
 var g_cell_self: [512]u8
 var g_cell_bin: [512]u8
+var g_seal_bin: [512]u8
 var g_cell_lim_env: [4][64]u8
+var g_seal_manifest: [65536]u8
 
 func append_lim_env(key: []u8, val: u64, slot: usize, mut env_strs: []mut str, mut count: &mut usize) {
     if val == 0u64 || slot >= 4 || *count >= env_strs.len { return }
@@ -60,7 +64,8 @@ func CellAvailable() -> bool uses /proc:exec {
 
 func cell_has_rlimit_env(env_extras: []str) -> bool {
     for i in 0usize..env_extras.len {
-        if str.starts_with(env_extras[i], "KUDANETES_CELL_RLIMIT_") {
+        if str.starts_with(env_extras[i], "KUDANETES_CELL_RLIMIT_") ||
+            str.starts_with(env_extras[i], "KUDANETES_CELL_SEAL_RO=") {
             return true
         }
     }
@@ -144,6 +149,7 @@ func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/
     // Landlock restrict_self requires PR_SET_NO_NEW_PRIVS (cell_drop) FIRST.
     let _ = proc.cell_drop()
 
+    let seal_ro = env.Bool("KUDANETES_CELL_SEAL_RO", false)
     var llv = proc.cell_landlock()
     if llv > 0 {
         var known = LL_ALL_V1
@@ -153,10 +159,15 @@ func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/
         if rr.err == 0 {
             let rfd = rr.val
             if fs.exists(ws) {
-                let wr = proc.cell_allow(rfd, ws, known)
+                var ws_rights = known
+                if seal_ro { ws_rights = LL_RO_RX }
+                let wr = proc.cell_allow(rfd, ws, ws_rights)
                 if wr.err != 0 {
                     eprintln("k8d _cell-exec: warning cell_allow(ws) err={}", wr.err)
                 }
+            }
+            if seal_ro && fs.exists(bin) {
+                let _ = proc.cell_allow(rfd, bin, LL_RO_FILE_RX)
             }
             var ro_paths: [7]str
             ro_paths[0] = "/usr"
@@ -192,6 +203,62 @@ func RunCellExecChild(argc: usize) -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/
     let er = proc.exec(bin, exec_args[0..ec])
     eprintln("k8d _cell-exec: exec {} failed err={}", bin, er.err)
     return 127
+}
+
+// ExecViaSealedCell verifies an ELF64 .kuda.seal manifest and SHA-256 digest
+// via std.plan9.VerifyElfSeal before executing inside the confined native cell.
+// Fails closed with exit code 71 on missing/tampered seals or when a /net-sealed
+// binary targets an airgapped gateway. Grants read-only Landlock access on <ws>
+// when the sealed manifest declares no /fs write capability.
+func ExecViaSealedCell(
+    cluster_dir: str,
+    actor_id: []u8,
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    *out_len = 0
+    if argv.len == 0 {
+        *out_len = c_copy(out_buf, b"sealed binary verification failed: missing executable")
+        return 71
+    }
+    let resolved_bin = cell_resolve_bin(argv[0], g_seal_bin[0..512])
+    var man_len: usize = 0
+    let sr = p9.VerifyElfSeal(resolved_bin, g_seal_manifest[0..65536], &mut man_len)
+    if sr.err != 0 || !sr.val.Valid || !sr.val.ShaVerified {
+        *out_len = c_copy(out_buf, b"sealed binary verification failed")
+        return 71
+    }
+    let seal = sr.val
+    if airgap && seal.Network {
+        *out_len = c_copy(out_buf, b"sealed binary requires /net on airgapped gateway")
+        return 71
+    }
+    var sealed_env: [38]str
+    var ec = 0usize
+    for i in 0usize..env_extras.len {
+        if ec < 36 {
+            sealed_env[ec] = env_extras[i]
+            ec = ec + 1
+        }
+    }
+    if !seal.FsWrite && ec < 38 {
+        sealed_env[ec] = "KUDANETES_CELL_SEAL_RO=1"
+        ec = ec + 1
+    }
+    var run_argv: [32]str
+    run_argv[0] = resolved_bin
+    var ac = 1usize
+    for i in 1usize..argv.len {
+        if ac < 32 {
+            run_argv[ac] = argv[i]
+            ac = ac + 1
+        }
+    }
+    return ExecViaNativeCell(cluster_dir, actor_id, ws, run_argv[0..ac], sealed_env[0..ec], airgap, out_buf, out_len)
 }
 
 // ExecViaNativeCell runs argv inside a native Landlock-confined child process
