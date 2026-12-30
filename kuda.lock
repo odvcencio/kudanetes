@@ -112,7 +112,7 @@ version = "0.21.0"
 source = "root"
 commit = ""
 manifest_sha256 = "0bb5be3b80b2627876e6aede98022d4a2ef25259b8a960f4686c41002e11e24d"
-tree_sha256 = "9499a461696dd8f6b17da2f4ffa2fab8ad32d033b5ff346e992aa907a6e209ef"
+tree_sha256 = "c0955b9d8bf4e0640ed14b83312e3eedba4d28e62e5ba57196698ab7ddb7539c"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
@@ -156,7 +156,7 @@ unsafe_rows = []
 "cluster/vault.kd" = "6e1cbad4957ff5323e2efe1e5b72a20c13a44e51b6590b2ee7f7dfd186157224"
 "cluster/volumes.kd" = "a8b9a296c3c92c7b5014bb8486d7954190d126e344f8aa034908135cf0694474"
 "cluster/webhooks.kd" = "b4ca911368787ea153b6a30d16ee2c995164e9ef0b44cd52bad2b3ecf6c91880"
-"cmd/kudanetes/main.kd" = "fefbd98563e086652aebff64a2408ef7b24cc9e599bf744b566e194c576d7fe7"
+"cmd/kudanetes/main.kd" = "749278bd3b198f7e019622a5abb61c7a6291e70bdc2b55518d847ad8ebd97f86"
 "cmd/kudanetes/v21_cli.kd" = "f35dff9727f920b0c016e5e915a0b6dca4164c0f1309189e3efe1ee16e42985d"
 "tests/e2e_suite.kd" = "a341e639df9978b17c3b83d8022299141caa14bbcb18bb9ee637f137a51d1f76"
 "tests/unit_suite.kd" = "11408c0da804bc601003e680feac5631ce0f5948624063292acbfd54b067a978"
