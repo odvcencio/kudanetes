@@ -8,7 +8,9 @@ import (
     std.factotum
     std.http
     std.json
+    std.mesh
     std.plan9 as p9
+    std.pqc
 )
 
 func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
@@ -121,7 +123,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.16.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.17.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -286,11 +288,11 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (20 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") { return 977 }
 
-    // v0.7.0/v0.16.0: 20-tool MCP schema + run_oneshot_job + version 0.16.0.
+    // v0.7.0/v0.17.0: 20-tool MCP schema + run_oneshot_job + version 0.17.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.16.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.17.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -914,6 +916,112 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if warm_c != 1 || term_c != 1 { return 1257 }
     evn = cluster.WriteClusterEventsJSON(0u64, 128usize, ev_j[0..8192], &mut ev_last)
     if !cluster.BytesHasSub(ev_j[0..evn], b"service.rolled_out") { return 1258 }
+
+    // v0.17.0: IngressRouteTable set/match/longest-prefix/delete/JSON.
+    var rtbl: cluster.IngressRouteTable
+    cluster.RouteInit(&mut rtbl)
+    if !cluster.RouteSet(&mut rtbl, b"/", b"127.0.0.1:6443") { return 1260 }
+    if !cluster.RouteSet(&mut rtbl, b"/api", b"127.0.0.1:7001") { return 1261 }
+    if !cluster.RouteSet(&mut rtbl, b"/api/v2", b"127.0.0.1:7002") { return 1262 }
+    if cluster.RouteSet(&mut rtbl, b"bad", b"127.0.0.1:9999") { return 1263 }
+    var up_b: [128]u8
+    var up_n = cluster.RouteMatch(&rtbl, b"/healthz", up_b[0..128])
+    if str.from_bytes(up_b[0..up_n]) != "127.0.0.1:6443" { return 1264 }
+    up_n = cluster.RouteMatch(&rtbl, b"/api/v1/status", up_b[0..128])
+    if str.from_bytes(up_b[0..up_n]) != "127.0.0.1:7001" { return 1265 }
+    up_n = cluster.RouteMatch(&rtbl, b"/api/v2/items", up_b[0..128])
+    if str.from_bytes(up_b[0..up_n]) != "127.0.0.1:7002" { return 1266 }
+    // Ensure /apix does NOT match /api
+    up_n = cluster.RouteMatch(&rtbl, b"/apix", up_b[0..128])
+    if str.from_bytes(up_b[0..up_n]) != "127.0.0.1:6443" { return 1267 }
+    var rj: [1024]u8
+    let rjn = cluster.RouteListJSON(&rtbl, rj[0..1024])
+    if !cluster.BytesHasSub(rj[0..rjn], b"/api/v2") || !cluster.BytesHasSub(rj[0..rjn], b"127.0.0.1:7002") { return 1268 }
+    if !cluster.RouteDelete(&mut rtbl, b"/api/v2") { return 1269 }
+    up_n = cluster.RouteMatch(&rtbl, b"/api/v2/items", up_b[0..128])
+    if str.from_bytes(up_b[0..up_n]) != "127.0.0.1:7001" { return 1270 }
+
+    // v0.17.0: IngressRateLimiter allow/429/window-reset.
+    var rl_lim: cluster.IngressRateLimiter
+    cluster.RateLimiterInit(&mut rl_lim, 2u32, 1000u64)
+    if !cluster.RateLimiterCheck(&mut rl_lim, 100u64) { return 1271 }
+    if !cluster.RateLimiterCheck(&mut rl_lim, 200u64) { return 1272 }
+    if cluster.RateLimiterCheck(&mut rl_lim, 300u64) { return 1273 }
+    if rl_lim.Count != 2u32 { return 1274 }
+    if !cluster.RateLimiterCheck(&mut rl_lim, 1100u64) { return 1275 }
+    if rl_lim.Count != 1u32 { return 1276 }
+
+    // v0.17.0: 9P /ingress/routes & /ingress/ctl (add/read/del).
+    cluster.IngressRouteResetGlobal()
+    var p9_fids: p9.FidTable
+    p9.FidInit(&mut p9_fids)
+    var p9_msize = 16384u32
+    var p9_mut = false
+    rl = p9.EncodeTversion(req_b[0..4096], 1u16, 16384u32, p9.P9_PROTO_9P2000L.as_bytes()) ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    rl = p9.EncodeTattach(req_b[0..4096], 2u16, 1u32, p9.P9_NOFID, b"root", b"", 0u32) ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    var wi_ctl: [2]str; wi_ctl[0] = "ingress"; wi_ctl[1] = "ctl"
+    rl = p9.EncodeTwalk(req_b[0..4096], 3u16, 1u32, 2u32, wi_ctl[0..2]) ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1277 }
+    rl = p9.EncodeTwrite(req_b[0..4096], 4u16, 2u32, 0u64, b"add /edge 127.0.0.1:9090") ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE { return 1278 }
+    var wi_rt: [2]str; wi_rt[0] = "ingress"; wi_rt[1] = "routes"
+    rl = p9.EncodeTwalk(req_b[0..4096], 5u16, 1u32, 3u32, wi_rt[0..2]) ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1279 }
+    rl = p9.EncodeTread(req_b[0..4096], 6u16, 3u32, 0u64, 4096u32) ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    if !cluster.BytesHasSub(resp_b[0..rn], b"/edge") || !cluster.BytesHasSub(resp_b[0..rn], b"127.0.0.1:9090") { return 1280 }
+    rl = p9.EncodeTwrite(req_b[0..4096], 7u16, 2u32, 0u64, b"del /edge") ?? 0usize
+    rn = cluster.P9DispatchFrame("", &mut t_ro, &mut p9_fids, &mut p9_msize, 3000i64, req_b[0..rl], resp_b[0..32768], &mut p9_mut)
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWRITE { return 1281 }
+    up_n = cluster.IngressRouteMatchGlobal(b"/edge/foo", up_b[0..128])
+    if up_n != 0 { return 1282 }
+
+    // v0.17.0: std.mesh keygen/fingerprint + PQ handshake + SealPacket/OpenPacket + replay reject.
+    var m_a: mesh.Identity
+    var m_b: mesh.Identity
+    if !mesh.GenerateIdentity(&mut m_a) { return 1283 }
+    if !mesh.GenerateIdentity(&mut m_b) { return 1284 }
+    var fp_a: [64]u8
+    var fp_b: [64]u8
+    if mesh.IdentityFingerprint(m_a.Pk[0..1952], fp_a[0..64]) != 64 { return 1285 }
+    if mesh.IdentityFingerprint(m_b.Pk[0..1952], fp_b[0..64]) != 64 { return 1286 }
+    let m_dir = "/tmp/k8d_ut_mesh"
+    let _ = fs.mkdir_all(m_dir)
+    if !cluster.MeshSaveIdentity(m_dir, &m_a) { return 1287 }
+    var m_loaded: mesh.Identity
+    if !cluster.MeshLoadIdentity(m_dir, &mut m_loaded) { return 1288 }
+    if !cluster.BytesHasSub(m_loaded.Pk[0..1952], m_a.Pk[0..32]) { return 1289 }
+    var m_xa: [32]u8
+    var m_xb: [32]u8
+    var m_kr: [32]u8
+    var m_ek: [1184]u8
+    var m_dk: [2400]u8
+    if os.random(m_xa[0..32]).err != 0 || os.random(m_xb[0..32]).err != 0 || os.random(m_kr[0..32]).err != 0 { return 1290 }
+    if !pqc.MlKem768KeyGen(m_ek[0..1184], m_dk[0..2400]) { return 1291 }
+    var m_init: [8192]u8
+    var m_resp: [8192]u8
+    let mi_r = mesh.BuildHandshakeInit(&m_a, m_xa[0..32], m_ek[0..1184], 1u32, m_init[0..8192])
+    if mi_r.err != 0 || mi_r.val == 0 { return 1292 }
+    var sess_a: mesh.Session
+    var sess_b: mesh.Session
+    let mr_r = mesh.RespondHandshake(&m_b, m_a.Pk[0..1952], m_init[0..mi_r.val], m_xb[0..32], m_kr[0..32], 2u32, &mut sess_b, m_resp[0..8192])
+    if mr_r.err != 0 || mr_r.val == 0 { return 1293 }
+    let mc_r = mesh.CompleteHandshake(m_b.Pk[0..1952], m_xa[0..32], m_dk[0..2400], m_init[0..mi_r.val], m_resp[0..mr_r.val], &mut sess_a)
+    if mc_r.err != 0 || !sess_a.Established || !sess_b.Established { return 1294 }
+    var m_pkt: [8192]u8
+    var m_plain: [8192]u8
+    let ms_r = mesh.SealPacket(&mut sess_a, b"pq-unit-secret", m_pkt[0..8192])
+    if ms_r.err != 0 || ms_r.val == 0 { return 1295 }
+    let mo_r = mesh.OpenPacket(&mut sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
+    if mo_r.err != 0 || str.from_bytes(m_plain[0..mo_r.val]) != "pq-unit-secret" { return 1296 }
+    // Replay of identical packet MUST fail!
+    let mrp_r = mesh.OpenPacket(&mut sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
+    if mrp_r.err == 0 { return 1297 }
     return 0
 }
 

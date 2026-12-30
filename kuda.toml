@@ -1,7 +1,7 @@
 [package]
 name = "kudanetes"
 module = "github.com/odvcencio/kudanetes"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2026"
 
 [dependencies]
@@ -12,4 +12,4 @@ shimu = "github.com/odvcencio/shimu@v0.6.1"
 enabled = ["bin"]
 
 [capabilities]
-allow = ["/env:ro", "/net:rw", "/net/tcp:rw", "/fs:rw", "/clock:ro", "/rand:ro", "/proc:exec", "/io/stdout:wo", "/io/stderr:wo", "/io/stdin:ro", "/db/main:rw"]
+allow = ["/env:ro", "/net:rw", "/net/tcp:rw", "/net/udp:rw", "/factotum:ctl", "/fs:rw", "/clock:ro", "/rand:ro", "/proc:exec", "/io/stdout:wo", "/io/stderr:wo", "/io/stdin:ro", "/db/main:rw"]

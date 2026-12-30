@@ -54,6 +54,9 @@ const (
     P9N_NET_EGRESS_RESP: u8 = 40
     P9N_ACTOR_WS_DIR: u8 = 41
     P9N_ACTOR_WS_FILE: u8 = 42
+    P9N_INGRESS_DIR: u8 = 43
+    P9N_INGRESS_ROUTES: u8 = 44
+    P9N_INGRESS_CTL: u8 = 45
 
     P9_JOB_SLOTS: usize = 16
     P9_FACTOTUM_SLOTS: usize = 32
@@ -197,7 +200,8 @@ func p9_is_dir_kind(kind: u8) -> bool {
         kind == P9N_FACTOTUM_OPEN_DIR ||
         kind == P9N_NET_DIR ||
         kind == P9N_NET_EGRESS_DIR ||
-        kind == P9N_NET_EGRESS_SLOT_DIR
+        kind == P9N_NET_EGRESS_SLOT_DIR ||
+        kind == P9N_INGRESS_DIR
 }
 
 func p9_is_writable_kind(kind: u8) -> bool {
@@ -210,7 +214,8 @@ func p9_is_writable_kind(kind: u8) -> bool {
         kind == P9N_FACTOTUM_SEAL_FILE ||
         kind == P9N_FACTOTUM_OPEN_FILE ||
         kind == P9N_NET_EGRESS_CTL ||
-        kind == P9N_NET_EGRESS_BODY
+        kind == P9N_NET_EGRESS_BODY ||
+        kind == P9N_INGRESS_CTL
 }
 
 func p9_make_qid(kind: u8, path: []u8) -> p9.P9Qid {
@@ -377,6 +382,7 @@ func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
     if c_eq(s0, b"registry") { return P9N_REGISTRY }
     if c_eq(s0, b"factotum") { return P9N_FACTOTUM_DIR }
     if c_eq(s0, b"net") { return P9N_NET_DIR }
+    if c_eq(s0, b"ingress") { return P9N_INGRESS_DIR }
     return 0u8
 }
 
@@ -410,6 +416,11 @@ func p9_resolve_two(t: &Tables, s0: []u8, s1: []u8) -> u8 {
     }
     if c_eq(s0, b"net") && c_eq(s1, b"egress") {
         return P9N_NET_EGRESS_DIR
+    }
+    if c_eq(s0, b"ingress") {
+        if c_eq(s1, b"routes") { return P9N_INGRESS_ROUTES }
+        if c_eq(s1, b"ctl") { return P9N_INGRESS_CTL }
+        return 0u8
     }
     return 0u8
 }
@@ -641,6 +652,14 @@ func p9_read_file_content(
     if kind == P9N_ACTOR_CTL {
         return c_copy(dst, b"suspend\nfork <new_id>\n") as i64
     }
+    if kind == P9N_INGRESS_ROUTES {
+        let n = IngressRouteListGlobalJSON(dst)
+        if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
+        return n as i64
+    }
+    if kind == P9N_INGRESS_CTL {
+        return c_copy(dst, b"add <prefix> <upstream>\ndel <prefix>\n") as i64
+    }
     if kind == P9N_FACTOTUM_KEYS {
         let n = WriteFactotumKeysJSON(t, dst)
         if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
@@ -809,8 +828,8 @@ func p9_fill_dirents(
     var pos = 0usize
     var idx = 0usize
     if kind == P9N_ROOT {
-        var names: [11]str
-        var kinds: [11]u8
+        var names: [12]str
+        var kinds: [12]u8
         names[0] = "ctl"; kinds[0] = P9N_CTL
         names[1] = "status"; kinds[1] = P9N_STATUS
         names[2] = "events"; kinds[2] = P9N_EVENTS
@@ -822,7 +841,8 @@ func p9_fill_dirents(
         names[8] = "registry"; kinds[8] = P9N_REGISTRY
         names[9] = "factotum"; kinds[9] = P9N_FACTOTUM_DIR
         names[10] = "net"; kinds[10] = P9N_NET_DIR
-        for i in 0usize..11 {
+        names[11] = "ingress"; kinds[11] = P9N_INGRESS_DIR
+        for i in 0usize..12 {
             if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, kinds[i], path, names[i].as_bytes()) {
                 return pos
             }
@@ -998,6 +1018,12 @@ func p9_fill_dirents(
         if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_BODY, path, b"body") { return pos }
         idx = idx + 1
         let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_NET_EGRESS_RESP, path, b"resp")
+        return pos
+    }
+    if kind == P9N_INGRESS_DIR {
+        if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_INGRESS_ROUTES, path, b"routes") { return pos }
+        idx = idx + 1
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_INGRESS_CTL, path, b"ctl")
         return pos
     }
     return 0
@@ -1190,6 +1216,13 @@ func p9_handle_write(
     if !p9_is_writable_kind(kind) { return p9.P9_EROFS }
     if kind == P9N_CTL {
         return p9_exec_ctl_write(cluster_dir, t, data, now_ms, mutated_out)
+    }
+    if kind == P9N_INGRESS_CTL {
+        let rc = IngressRouteApplyCtl(data)
+        if rc == 0u32 {
+            let _ = EmitClusterEvent(now_ms, b"ingress.routes.updated", b"9p", p9_trim_ws(data))
+        }
+        return rc
     }
     let nseg = p9_split_path(path, g_p9_segs[0..8], g_p9_seg_lens[0..8])
     if kind == P9N_NODE_CTL && nseg == 3 {

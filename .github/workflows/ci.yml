@@ -34,8 +34,9 @@ jobs:
           kuda get github.com/odvcencio/deltadb@v0.6.0 --git
           kuda get github.com/odvcencio/shimu@v0.6.1 --git
 
-      - name: Build, test, e2e, release, and verify zero Go/sh/py
+      - name: Verify formal invariants, build, test, e2e, release, and check zero Go/sh/py
         run: |
+          kuda verify tests/verify_ingress.kd
           kuda run build.kd -- all
           test -z "$(find . -not -path '*/.git/*' \( -name '*.go' -o -name '*.sh' -o -name '*.py' \))"
 

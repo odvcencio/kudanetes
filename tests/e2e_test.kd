@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.16.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.17.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -9,7 +9,11 @@ import (
     std.http
     std.json
     std.text
+    std.tls
 )
+
+var g_e2e_tls: tls.Conn
+var g_e2e_pem: [8192]u8
 
 var g_e2e_out: [262144]u8
 var g_e2e_body: [262144]u8
@@ -431,7 +435,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.16.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.17.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +780,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.16.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.17.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2286,14 +2290,14 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let net_bin = "/tmp/k8d_e2e_seal/net"
     let _ = fs.write_file(ok_src, b"pkg main\nfunc main() -> i32 uses /io/stdout:wo {\n    println(\"sealed-ok\")\n    return 0\n}\n")
     let _ = fs.write_file(net_src, b"pkg main\nfunc main() -> i32 uses /net:rw, /io/stdout:wo {\n    println(\"net-ok\")\n    return 0\n}\n")
-    var kba1: [6]str
-    kba1[0] = "kuda"; kba1[1] = "build"; kba1[2] = "--seal"; kba1[3] = "-o"; kba1[4] = ok_bin; kba1[5] = ok_src
-    var kba2: [6]str
-    kba2[0] = "kuda"; kba2[1] = "build"; kba2[2] = "--seal"; kba2[3] = "-o"; kba2[4] = net_bin; kba2[5] = net_src
-    if run_bin("/usr/bin/env", kba1[0..6], 30000u32, &mut out_n) != 0 {
+    var kba1: [8]str
+    kba1[0] = "-C"; kba1[1] = seal_dir; kba1[2] = "kuda"; kba1[3] = "build"; kba1[4] = "--seal"; kba1[5] = "-o"; kba1[6] = ok_bin; kba1[7] = "ok.kd"
+    var kba2: [8]str
+    kba2[0] = "-C"; kba2[1] = seal_dir; kba2[2] = "kuda"; kba2[3] = "build"; kba2[4] = "--seal"; kba2[5] = "-o"; kba2[6] = net_bin; kba2[7] = "net.kd"
+    if run_bin("/usr/bin/env", kba1[0..8], 30000u32, &mut out_n) != 0 {
         kill_all_bg(); eprintln("FAIL: kuda build --seal ok.kd: {}", str.from_bytes(g_e2e_out[0..out_n])); return 320
     }
-    if run_bin("/usr/bin/env", kba2[0..6], 30000u32, &mut out_n) != 0 {
+    if run_bin("/usr/bin/env", kba2[0..8], 30000u32, &mut out_n) != 0 {
         kill_all_bg(); eprintln("FAIL: kuda build --seal net.kd: {}", str.from_bytes(g_e2e_out[0..out_n])); return 320
     }
     let s_ok_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"seal-ok\",\"isolation\":\"sealed\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/tmp/k8d_e2e_seal/ok\"]}]}"
@@ -2620,6 +2624,151 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     out_n = cluster.HttpCall(v_http, b"GET", b"/api/v1/events?limit=50", b"v-e2e-tok", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut ro_ev_st)
     if ro_ev_st != 200 || !b_has(g_e2e_body[0..out_n], b"service.rolled_out") {
         kill_all_bg(); eprintln("FAIL: service.rolled_out event missing"); return 380
+    }
+
+    // 30. v0.17.0: Live Keyless Hybrid PQ X25519MLKEM768 (0x11EC) TLS 1.3 Ingress
+    //     + rate limiting (HTTP 429) + live 9P /ingress/ctl add/del.
+    let ing_dir = "/tmp/k8d_e2e_ing"
+    let ing_http = "127.0.0.1:19496"
+    let ing_p9 = "127.0.0.1:19497"
+    let ing_tls = "127.0.0.1:19498"
+    let ing_cert = "/tmp/k8d_e2e_ing/cert.pem"
+    let _ = fs.mkdir_all(ing_dir)
+    fs.unlink(ing_cert)
+    var ing_srv_args: [10]str
+    ing_srv_args[0] = k8d; ing_srv_args[1] = "server"; ing_srv_args[2] = "--dir"; ing_srv_args[3] = ing_dir
+    ing_srv_args[4] = "--listen"; ing_srv_args[5] = ing_http; ing_srv_args[6] = "--p9"; ing_srv_args[7] = ing_p9
+    ing_srv_args[8] = "--token"; ing_srv_args[9] = "ing-e2e-tok"
+    if !spawn_bg("/tmp/k8d_e2e_ing_srv.pid", ing_srv_args[0..10]) || !wait_http(ing_http, b"/healthz", 8000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: ingress upstream server failed"); return 381
+    }
+    var ing_args: [14]str
+    ing_args[0] = k8d; ing_args[1] = "ingress"; ing_args[2] = "--listen"; ing_args[3] = ing_tls
+    ing_args[4] = "--upstream"; ing_args[5] = ing_http; ing_args[6] = "--cn"; ing_args[7] = "localhost"
+    ing_args[8] = "--rpm"; ing_args[9] = "2"; ing_args[10] = "--cert-out"; ing_args[11] = ing_cert
+    ing_args[12] = "--p9-sock"; ing_args[13] = ing_p9
+    if !spawn_bg("/tmp/k8d_e2e_ing.pid", ing_args[0..14]) {
+        kill_all_bg(); eprintln("FAIL: spawn k8d ingress failed"); return 382
+    }
+    var pem_len = 0usize
+    for _ in 0usize..40 {
+        if fs.exists(ing_cert) {
+            let cfd = fs.open_ro(ing_cert) ?? -1i32
+            if cfd >= 0 {
+                pem_len = fs.pread(cfd, 0u64, g_e2e_pem[0..g_e2e_pem.len]) ?? 0usize
+                fs.close(cfd)
+                if pem_len > 100 { break }
+            }
+        }
+        clock.sleep_ms(100u64)
+    }
+    if pem_len <= 100 {
+        kill_all_bg(); eprintln("FAIL: ingress cert.pem not generated"); return 383
+    }
+    // Wait briefly for TCP bind and issue 3 Hybrid PQ TLS 1.3 requests: 200, 200, 429!
+    var got_statuses: [3]i32
+    var got_groups: [3]usize
+    for ri in 0usize..3 {
+        var fd = -1i32
+        for _ in 0usize..20 {
+            let dr = net.dial(ing_tls)
+            if dr.err == 0 && dr.val >= 0 { fd = dr.val; break }
+            clock.sleep_ms(100u64)
+        }
+        if fd < 0 {
+            kill_all_bg(); eprintln("FAIL: dial ingress TLS failed req={}", ri); return 384
+        }
+        let cr = tls.ConnectHybrid(&mut g_e2e_tls, fd, b"localhost", g_e2e_pem[0..pem_len], 5000u32)
+        if cr.err != 0 {
+            net.close(fd)
+            kill_all_bg(); eprintln("FAIL: ConnectHybrid failed req={} err={}", ri, cr.err); return 385
+        }
+        got_groups[ri] = tls.NegotiatedGroup(&g_e2e_tls)
+        let wr = tls.Write(&mut g_e2e_tls, fd, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        if wr.err != 0 {
+            tls.Close(&mut g_e2e_tls, fd); net.close(fd)
+            kill_all_bg(); eprintln("FAIL: TLS write failed req={}", ri); return 386
+        }
+        var rn_tot = 0usize
+        for _ in 0usize..16 {
+            let rr = tls.Read(&mut g_e2e_tls, fd, g_e2e_body[rn_tot..g_e2e_body.len])
+            if rr.err != 0 || rr.val == 0 { break }
+            rn_tot = rn_tot + rr.val
+        }
+        tls.Close(&mut g_e2e_tls, fd)
+        net.close(fd)
+        if b_has(g_e2e_body[0..rn_tot], b"HTTP/1.1 200") { got_statuses[ri] = 200 }
+        else if b_has(g_e2e_body[0..rn_tot], b"HTTP/1.1 429") { got_statuses[ri] = 429 }
+        else { got_statuses[ri] = 0 }
+    }
+    if got_groups[0] != tls.GROUP_X25519_MLKEM768 || got_groups[1] != tls.GROUP_X25519_MLKEM768 {
+        kill_all_bg(); eprintln("FAIL: expected X25519MLKEM768 (0x11EC), got={}", got_groups[0]); return 387
+    }
+    if got_statuses[0] != 200 || got_statuses[1] != 200 || got_statuses[2] != 429 {
+        kill_all_bg(); eprintln("FAIL: expected 200,200,429 got={},{},{}", got_statuses[0], got_statuses[1], got_statuses[2]); return 388
+    }
+    // Verify 9P /ingress/ctl add & del live route table.
+    var p9_iw: [6]str
+    p9_iw[0] = "9p"; p9_iw[1] = "write"; p9_iw[2] = "/ingress/ctl"; p9_iw[3] = "add /pq 127.0.0.1:19496"
+    p9_iw[4] = "--p9"; p9_iw[5] = ing_p9
+    if run_bin(k8d, p9_iw[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 9p write /ingress/ctl add"); return 389
+    }
+    var p9_ic: [5]str
+    p9_ic[0] = "9p"; p9_ic[1] = "cat"; p9_ic[2] = "/ingress/routes"; p9_ic[3] = "--p9"; p9_ic[4] = ing_p9
+    if run_bin(k8d, p9_ic[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"/pq") {
+        kill_all_bg(); eprintln("FAIL: 9p cat /ingress/routes missing /pq: {}", str.from_bytes(g_e2e_out[0..out_n])); return 390
+    }
+    p9_iw[3] = "del /pq"
+    if run_bin(k8d, p9_iw[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 9p write /ingress/ctl del"); return 391
+    }
+    if run_bin(k8d, p9_ic[0..5], 10000u32, &mut out_n) != 0 || b_has(g_e2e_out[0..out_n], b"/pq") {
+        kill_all_bg(); eprintln("FAIL: /pq still present after del"); return 392
+    }
+
+    // 31. v0.17.0: Live Post-Quantum Zero-Trust UDP Mesh (X25519+ML-KEM-768+ML-DSA-65+ChaCha20-Poly1305).
+    let mesh_a_dir = "/tmp/k8d_e2e_mesh_a"
+    let mesh_b_dir = "/tmp/k8d_e2e_mesh_b"
+    let _ = fs.mkdir_all(mesh_a_dir)
+    let _ = fs.mkdir_all(mesh_b_dir)
+    var mka: [5]str
+    mka[0] = "mesh"; mka[1] = "keygen"; mka[2] = "--dir"; mka[3] = mesh_a_dir; mka[4] = "--json"
+    if run_bin(k8d, mka[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"fingerprint") {
+        kill_all_bg(); eprintln("FAIL: mesh keygen A: {}", str.from_bytes(g_e2e_out[0..out_n])); return 393
+    }
+    mka[3] = mesh_b_dir
+    if run_bin(k8d, mka[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"fingerprint") {
+        kill_all_bg(); eprintln("FAIL: mesh keygen B: {}", str.from_bytes(g_e2e_out[0..out_n])); return 394
+    }
+    let fpf = json.Field(g_e2e_out[0..out_n], b"fingerprint")
+    if fpf.err != 0 || fpf.val.end <= fpf.val.start + 2 {
+        kill_all_bg(); eprintln("FAIL: missing fingerprint in mesh keygen B"); return 394
+    }
+    let fp_b_raw = g_e2e_out[fpf.val.start + 1..fpf.val.end - 1]
+    var fp_b_buf: [64]u8
+    let fp_b_len = b_copy(fp_b_buf[0..64], fp_b_raw)
+    var ml_args: [11]str
+    ml_args[0] = k8d; ml_args[1] = "mesh"; ml_args[2] = "listen"
+    ml_args[3] = "--addr"; ml_args[4] = "127.0.0.1:19510"
+    ml_args[5] = "--peer-pub"; ml_args[6] = "/tmp/k8d_e2e_mesh_a/.k8d/mesh.pub"
+    ml_args[7] = "--dir"; ml_args[8] = mesh_b_dir
+    ml_args[9] = "--count"; ml_args[10] = "1"
+    if !spawn_bg("/tmp/k8d_e2e_mesh_b.pid", ml_args[0..11]) {
+        kill_all_bg(); eprintln("FAIL: spawn mesh listen B"); return 395
+    }
+    clock.sleep_ms(200u64)
+    var mp_args: [11]str
+    mp_args[0] = "mesh"; mp_args[1] = "ping"
+    mp_args[2] = "--peer"; mp_args[3] = "127.0.0.1:19510"
+    mp_args[4] = "--peer-pub"; mp_args[5] = "/tmp/k8d_e2e_mesh_b/.k8d/mesh.pub"
+    mp_args[6] = "--msg"; mp_args[7] = "pq-hello"
+    mp_args[8] = "--dir"; mp_args[9] = mesh_a_dir
+    mp_args[10] = "--json"
+    if run_bin(k8d, mp_args[0..11], 15000u32, &mut out_n) != 0 ||
+       !b_has(g_e2e_out[0..out_n], b"\"reply\":\"pong:pq-hello\"") ||
+       !b_has(g_e2e_out[0..out_n], fp_b_buf[0..fp_b_len]) {
+        kill_all_bg(); eprintln("FAIL: mesh ping: {}", str.from_bytes(g_e2e_out[0..out_n])); return 396
     }
 
     kill_all_bg()
