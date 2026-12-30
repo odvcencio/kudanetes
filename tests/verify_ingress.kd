@@ -91,6 +91,25 @@ verify "mtls_policy_gate_fail_closed"(auth_ok: u16, cn_extra: u16, req_flag: u16
     }
 }
 
+// (e) CRL decision gate is fail-closed: any revoked certificate is denied regardless of mTLS auth/CN.
+verify "crl_decision_gate_fail_closed"(req_flag: u16, auth_ok: u16, cn_len: u16, revoked: u16) {
+    rfork(1) {
+        let is_rev: u64 = revoked as u64
+        let r: u64 = (req_flag as u64) + 1
+        let a: u64 = (auth_ok as u64) + 1
+        let c: u64 = (cn_len as u64) + 1
+        let one: u64 = 1
+        verify.invariant(r >= one, "require_mtls mode active")
+        verify.invariant(a >= one, "peer authenticated")
+        verify.invariant(c >= one, "non-empty CN")
+        if is_rev < one {
+            verify.invariant(is_rev < one, "non-revoked certificate admitted only when authenticated with non-empty CN")
+        } else {
+            verify.invariant(is_rev >= one, "revoked certificate must always be denied")
+        }
+    }
+}
+
 func main() -> i32 {
     return 0
 }

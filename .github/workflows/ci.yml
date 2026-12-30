@@ -36,6 +36,7 @@ jobs:
 
       - name: Verify formal invariants, build, test, e2e, release, and check zero Go/sh/py
         run: |
+          kuda lock --verify
           kuda verify tests/verify_ingress.kd
           kuda run build.kd -- all
           test -z "$(find . -not -path '*/.git/*' \( -name '*.go' -o -name '*.sh' -o -name '*.py' \))"

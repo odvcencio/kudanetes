@@ -124,7 +124,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.18.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.19.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -293,7 +293,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.18.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.19.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -1069,6 +1069,98 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var ca_js: [512]u8
     let ca_jn = cluster.WriteCaStatusJSON(true, b"k8d-admin", ca_js[0..512])
     if ca_jn == 0 || !cluster.BytesHasSub(ca_js[0..ca_jn], b"X25519MLKEM768") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"mtls_only\":true") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"peer_cn\":\"k8d-admin\"") { return 1316 }
+
+    // v0.19.0: CrlDecisionGate, DeltaDB CRL (16th table), join tokens, live rotation,
+    // Vault-sealed PKI, and per-actor SPIFFE SVIDs sealed in scoped factotum.sock.
+    if !cluster.CrlDecisionGate(true, true, 5u32, false) { return 1320 }
+    if cluster.CrlDecisionGate(true, true, 5u32, true) { return 1321 }
+    if cluster.CrlDecisionGate(false, false, 0u32, true) { return 1322 }
+    var t_crl: cluster.Tables
+    if !cluster.Init(&mut t_crl) { return 1323 }
+    var leaf_sha: [64]u8
+    var leaf_pem2: [4096]u8
+    var leaf_key2: [32]u8
+    let lpem2_n = cluster.PkiIssueLeafCertWithTTL(b"worker-ut", b"worker-ut", false, true, 3600i64, now_s, leaf_pem2[0..4096], leaf_key2[0..32], leaf_sha[0..64])
+    if lpem2_n == 0 { return 1324 }
+    if cluster.IsCertRevoked(&t_crl, b"", b"worker-ut") { return 1325 }
+    if !cluster.RevokeCert(&mut t_crl, leaf_sha[0..64], b"worker-ut", b"compromised", 2000i64) { return 1326 }
+    if !cluster.IsCertRevoked(&t_crl, leaf_sha[0..64], b"worker-ut") { return 1327 }
+    // Same CN with a DIFFERENT SHA-256 must NOT be revoked.
+    var leaf_sha3: [64]u8
+    let lpem3_n = cluster.PkiIssueLeafCertWithTTL(b"worker-ut", b"worker-ut", false, true, 3600i64, now_s, leaf_pem2[0..4096], leaf_key2[0..32], leaf_sha3[0..64])
+    if lpem3_n == 0 || cluster.IsCertRevoked(&t_crl, leaf_sha3[0..64], b"worker-ut") { return 1328 }
+    var crl_js: [2048]u8
+    let crl_jn = cluster.ListRevokedCertsJSON(&t_crl, crl_js[0..2048])
+    if crl_jn == 0 || !cluster.BytesHasSub(crl_js[0..crl_jn], leaf_sha[0..64]) { return 1329 }
+    // One-time join token: valid once, replay rejected, expired rejected.
+    var jtok: [64]u8
+    if !cluster.CreateJoinToken(b"wk-1", 5000i64, 1000i64, jtok[0..64]) { return 1330 }
+    if !cluster.ConsumeJoinToken(jtok[0..64], 2000i64) { return 1331 }
+    if cluster.ConsumeJoinToken(jtok[0..64], 2000i64) { return 1332 }
+    if !cluster.CreateJoinToken(b"wk-2", 1000i64, 1000i64, jtok[0..64]) { return 1333 }
+    if cluster.ConsumeJoinToken(jtok[0..64], 3000i64) { return 1334 }
+    // Live server cert rotation swaps cert SHA-256.
+    var old_s: [64]u8
+    var new_s: [64]u8
+    if !cluster.PkiRotateServerCert(pki_dir, 86400i64, now_s, old_s[0..64], new_s[0..64]) { return 1335 }
+    if cluster.BytesHasSub(old_s[0..64], new_s[0..64]) { return 1336 }
+    // Per-actor SPIFFE SVID sealed in scoped factotum lease + auto-revoked on LeaseRevokeWithTable.
+    let svid_dir = "/tmp/k8d_ut_svid"
+    let _ = fs.mkdir_all(svid_dir)
+    var snames: [1]str; snames[0] = "KEY_A"
+    let ssock = cluster.LeaseCreate(svid_dir, b"act-svid", snames[0..1], 60000i64, now_s * 1000i64)
+    if ssock.len == 0 { return 1337 }
+    let sid = cluster.LeaseSvidSpiffeId(b"act-svid")
+    if !cluster.BytesHasSub(sid, b"spiffe://k8d.local/actor/act-svid") { return 1338 }
+    if cluster.LeaseSvidPem(b"act-svid").len < 100 { return 1339 }
+    var svid_sha: [64]u8
+    let svid_sha_s = cluster.LeaseSvidSha256(b"act-svid")
+    if svid_sha_s.len != 64 { return 1340 }
+    for si in 0usize..64 { svid_sha[si] = svid_sha_s[si] }
+    var dig32: [32]u8
+    var dsig: [96]u8
+    if cluster.LeaseSignSvidP256(b"act-svid", dig32[0..32], dsig[0..96]) == 0 { return 1341 }
+    cluster.LeaseRevokeWithTable(&mut t_crl, b"act-svid", now_s * 1000i64)
+    if !cluster.IsCertRevoked(&t_crl, svid_sha[0..64], b"") { return 1342 }
+    // Vault-sealed PKI: init encrypts ca.key/server.key, seal wipes PKI, unseal restores PKI.
+    let vpki_dir = "/tmp/k8d_ut_vpki"
+    let _ = fs.mkdir_all("/tmp/k8d_ut_vpki/.k8d/pki")
+    fs.unlink("/tmp/k8d_ut_vpki/.k8d/vault.json")
+    fs.unlink("/tmp/k8d_ut_vpki/.k8d/pki/ca.key")
+    fs.unlink("/tmp/k8d_ut_vpki/.k8d/pki/server.key")
+    cluster.VaultResetMemory()
+    if !cluster.EnsureClusterPKI(vpki_dir) { return 1343 }
+    var vp_resp: [4096]u8
+    var vp_len = 0usize
+    if cluster.VaultInit(vpki_dir, &mut t_crl, 3i64, 2i64, 1000i64, vp_resp[0..4096], &mut vp_len) != 200 { return 1344 }
+    var enc_hdr: [16]u8
+    let ekfd = fs.open_ro("/tmp/k8d_ut_vpki/.k8d/pki/ca.key") ?? -1i32
+    let ek_n = fs.pread(ekfd, 0u64, enc_hdr[0..16]) ?? 0usize
+    fs.close(ekfd)
+    if ek_n < 7 || !cluster.IsEncryptedAtRest(enc_hdr[0..ek_n]) { return 1345 }
+    cluster.VaultSeal(1001i64)
+    if cluster.PkiIsInitialized() { return 1346 }
+    // EnsureClusterPKI must fail closed while Vault is sealed with encrypted keys.
+    if cluster.EnsureClusterPKI(vpki_dir) || cluster.PkiIsInitialized() { return 1347 }
+    // Extract 2 shares and unseal -> PKI must automatically reload!
+    let vsf = json.Field(vp_resp[0..vp_len], b"unseal_shares")
+    var vsh: [2][80]u8
+    var vshl: [2]usize
+    var vsp = json.SkipWs(vp_resp[0..vp_len], vsf.val.start + 1)
+    for vi in 0usize..2 {
+        if vp_resp[vsp] == 44u8 { vsp = json.SkipWs(vp_resp[0..vp_len], vsp + 1) }
+        let vv = json.ReadValue(vp_resp[0..vp_len], vsp)
+        var vl = 0usize
+        for k in vv.val.start + 1..vv.val.end - 1 {
+            if vl < 80 { vsh[vi][vl] = vp_resp[k]; vl = vl + 1 }
+        }
+        vshl[vi] = vl
+        vsp = json.SkipWs(vp_resp[0..vp_len], vv.val.end)
+    }
+    if cluster.VaultUnseal(vpki_dir, vsh[0][0..vshl[0]], 1002i64, vp_resp[0..4096], &mut vp_len) != 200 { return 1348 }
+    if cluster.VaultUnseal(vpki_dir, vsh[1][0..vshl[1]], 1003i64, vp_resp[0..4096], &mut vp_len) != 200 { return 1349 }
+    if !cluster.VaultIsUnsealed() || !cluster.PkiIsInitialized() { return 1350 }
+    cluster.VaultResetMemory()
     return 0
 }
 

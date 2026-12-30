@@ -151,7 +151,7 @@ func cmd_test() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stde
     bargs[1] = "--no-cache"
     bargs[2] = "-o"
     bargs[3] = "/tmp/kudanetes-unit-tests"
-    bargs[4] = "tests/unit_test.kd"
+    bargs[4] = "tests/unit_suite.kd"
     if run_step(kuda, bargs[0..5], 120000u32) != 0 {
         eprintln("build.kd: unit test build failed")
         return 1
@@ -174,7 +174,7 @@ func cmd_e2e() -> i32 uses /fs:rw, /proc:exec, /env:ro, /io/stdout:wo, /io/stder
     bargs[1] = "--no-cache"
     bargs[2] = "-o"
     bargs[3] = "/tmp/kudanetes-e2e-tests"
-    bargs[4] = "tests/e2e_test.kd"
+    bargs[4] = "tests/e2e_suite.kd"
     if run_step(kuda, bargs[0..5], 120000u32) != 0 {
         eprintln("build.kd: e2e test build failed")
         return 1

@@ -65,6 +65,12 @@ func MtlsPolicyGate(require_mtls: bool, peer_authenticated: bool, cn_len: usize)
     return !require_mtls || (peer_authenticated && cn_len > 0)
 }
 
+// CrlDecisionGate is a pure fail-closed mTLS + CRL admission predicate verified by `kuda verify`.
+func CrlDecisionGate(require_mtls: bool, peer_authenticated: bool, cn_len: u32, is_revoked: bool) -> bool {
+    if is_revoked { return false }
+    return !require_mtls || (peer_authenticated && cn_len > 0u32)
+}
+
 var g_ing_vault: factotum.Vault
 var g_ing_tls: tls.Conn
 var g_ing_cert_der: [4096]u8

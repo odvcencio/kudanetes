@@ -25,6 +25,9 @@ var g_vault_threshold: u8 = 0u8
 var g_vault_progress: usize = 0
 var g_vault_nonce: [12]u8
 var g_vault_wrapped_mek: [48]u8
+var g_vault_auto_enabled: bool = false
+var g_vault_auto_nonce: [12]u8
+var g_vault_auto_wrapped_mek: [48]u8
 var g_vault_mek: [32]u8
 var g_vault_shares_buf: [16][33]u8
 var g_vault_dir: [512]u8
@@ -99,6 +102,9 @@ func VaultResetMemory() {
     zero_slice(g_vault_mek[0..32])
     zero_slice(g_vault_nonce[0..12])
     zero_slice(g_vault_wrapped_mek[0..48])
+    zero_slice(g_vault_auto_nonce[0..12])
+    zero_slice(g_vault_auto_wrapped_mek[0..48])
+    g_vault_auto_enabled = false
     for i in 0usize..16 {
         zero_slice(g_vault_shares_buf[i][0..33])
     }
@@ -166,6 +172,26 @@ func WriteVaultStatusJSON(mut dst: []mut u8) -> usize {
     return w.pos
 }
 
+func vault_load_auto_kek(mut kek32: []mut u8) -> bool uses /env:ro, /fs:ro {
+    let kenv = os.env("KUDANETES_AUTO_UNSEAL_KEY") ?? ""
+    if kenv.len > 0 {
+        let tr = ing_trim_ws(kenv.as_bytes())
+        let dr = hex.Decode(tr, kek32[0..32])
+        return dr.err == 0 && dr.val == 32
+    }
+    let fenv = os.env("KUDANETES_AUTO_UNSEAL_FILE") ?? ""
+    if fenv.len > 0 {
+        var raw: [160]u8
+        let n = read_file_bytes(fenv, raw[0..160])
+        if n <= 0 { return false }
+        let tr = ing_trim_ws(raw[0..n as usize])
+        let dr = hex.Decode(tr, kek32[0..32])
+        zero_slice(raw[0..160])
+        return dr.err == 0 && dr.val == 32
+    }
+    return false
+}
+
 // LoadVaultConfig loads <k8d_dir>/vault.json into memory as SEALED.
 // Returns true if a vault.json was found and parsed.
 func LoadVaultConfig(cluster_dir: str) -> bool uses /fs:ro {
@@ -174,6 +200,7 @@ func LoadVaultConfig(cluster_dir: str) -> bool uses /fs:ro {
     if !fs.exists(vpath) {
         g_vault_init = false
         g_vault_unsealed = false
+        g_vault_auto_enabled = false
         g_vault_shares_total = 0u8
         g_vault_threshold = 0u8
         g_vault_progress = 0
@@ -190,6 +217,16 @@ func LoadVaultConfig(cluster_dir: str) -> bool uses /fs:ro {
     let nr = hex.Decode(nhex, g_vault_nonce[0..12])
     let wr = hex.Decode(whex, g_vault_wrapped_mek[0..48])
     if nr.err != 0 || nr.val != 12 || wr.err != 0 || wr.val != 48 { return false }
+    g_vault_auto_enabled = false
+    let anhex = j_str(raw, b"auto_nonce")
+    let awhex = j_str(raw, b"auto_wrapped_mek")
+    if anhex.len == 24 && awhex.len == 96 {
+        let anr = hex.Decode(anhex, g_vault_auto_nonce[0..12])
+        let awr = hex.Decode(awhex, g_vault_auto_wrapped_mek[0..48])
+        if anr.err == 0 && anr.val == 12 && awr.err == 0 && awr.val == 48 {
+            g_vault_auto_enabled = true
+        }
+    }
     zero_slice(g_vault_mek[0..32])
     for i in 0usize..16 { zero_slice(g_vault_shares_buf[i][0..33]) }
     g_vault_init = true
@@ -210,19 +247,31 @@ func save_vault_config(cluster_dir: str) -> bool uses /fs:rw {
     let nh = hex.Encode(g_vault_nonce[0..12], nhex[0..24]) ?? 0usize
     let wh = hex.Encode(g_vault_wrapped_mek[0..48], whex[0..96]) ?? 0usize
     if nh != 24 || wh != 96 { return false }
-    var w = json.JsonInit(512)
-    json.ObjBegin(&mut w, g_v_json[0..512])
-    json.Key(&mut w, g_v_json[0..512], b"version")
-    json.U64Val(&mut w, g_v_json[0..512], 1u64)
-    json.Key(&mut w, g_v_json[0..512], b"shares")
-    json.U64Val(&mut w, g_v_json[0..512], g_vault_shares_total as u64)
-    json.Key(&mut w, g_v_json[0..512], b"threshold")
-    json.U64Val(&mut w, g_v_json[0..512], g_vault_threshold as u64)
-    json.Key(&mut w, g_v_json[0..512], b"nonce_hex")
-    json.StrVal(&mut w, g_v_json[0..512], nhex[0..24])
-    json.Key(&mut w, g_v_json[0..512], b"wrapped_mek_hex")
-    json.StrVal(&mut w, g_v_json[0..512], whex[0..96])
-    json.ObjEnd(&mut w, g_v_json[0..512])
+    var w = json.JsonInit(1024)
+    json.ObjBegin(&mut w, g_v_json[0..1024])
+    json.Key(&mut w, g_v_json[0..1024], b"version")
+    json.U64Val(&mut w, g_v_json[0..1024], 1u64)
+    json.Key(&mut w, g_v_json[0..1024], b"shares")
+    json.U64Val(&mut w, g_v_json[0..1024], g_vault_shares_total as u64)
+    json.Key(&mut w, g_v_json[0..1024], b"threshold")
+    json.U64Val(&mut w, g_v_json[0..1024], g_vault_threshold as u64)
+    json.Key(&mut w, g_v_json[0..1024], b"nonce_hex")
+    json.StrVal(&mut w, g_v_json[0..1024], nhex[0..24])
+    json.Key(&mut w, g_v_json[0..1024], b"wrapped_mek_hex")
+    json.StrVal(&mut w, g_v_json[0..1024], whex[0..96])
+    if g_vault_auto_enabled {
+        var anhex: [24]u8
+        var awhex: [96]u8
+        let anh = hex.Encode(g_vault_auto_nonce[0..12], anhex[0..24]) ?? 0usize
+        let awh = hex.Encode(g_vault_auto_wrapped_mek[0..48], awhex[0..96]) ?? 0usize
+        if anh == 24 && awh == 96 {
+            json.Key(&mut w, g_v_json[0..1024], b"auto_nonce")
+            json.StrVal(&mut w, g_v_json[0..1024], anhex[0..24])
+            json.Key(&mut w, g_v_json[0..1024], b"auto_wrapped_mek")
+            json.StrVal(&mut w, g_v_json[0..1024], awhex[0..96])
+        }
+    }
+    json.ObjEnd(&mut w, g_v_json[0..1024])
     if w.overflow { return false }
     let wr = stdfs.WriteFileAtomic(vpath, g_v_json[0..w.pos])
     return wr.err == 0 && wr.val == w.pos
@@ -385,7 +434,7 @@ func VaultInit(
     now_ms: i64,
     mut resp_out: []mut u8,
     mut resp_len: &mut usize,
-) -> i32 uses /fs:rw, /rand:ro {
+) -> i32 uses /fs:rw, /rand:ro, /env:ro {
     *resp_len = 0
     if g_vault_init {
         *resp_len = c_copy(resp_out, b"{\"error\":\"vault already initialized\"}")
@@ -430,6 +479,15 @@ func VaultInit(
     let _ = c_copy(g_vault_nonce[0..12], nonce[0..12])
     let _ = c_copy(g_vault_wrapped_mek[0..48], wrapped[0..48])
     let _ = c_copy(g_vault_mek[0..32], mek[0..32])
+    g_vault_auto_enabled = false
+    var auto_kek: [32]u8
+    if vault_load_auto_kek(auto_kek[0..32]) && os.random(g_vault_auto_nonce[0..12]).err == 0 {
+        let awr = factotum.WrapKey(auto_kek[0..32], g_vault_auto_nonce[0..12], mek[0..32], g_vault_auto_wrapped_mek[0..48])
+        if awr.err == 0 && awr.val == 48 {
+            g_vault_auto_enabled = true
+        }
+    }
+    zero_slice(auto_kek[0..32])
     zero_slice(mek[0..32]); zero_slice(nonce[0..12])
     g_vault_init = true
     g_vault_unsealed = true
@@ -482,6 +540,7 @@ func VaultInit(
         let _ = Save(cluster_dir)
         let _ = SaveSecretVersions(cluster_dir)
     }
+    let _ = PkiEncryptKeysIfPresent(cluster_dir)
 
     // Build response JSON with unseal_shares returned ONCE.
     var w = json.JsonInit(resp_out.len)
@@ -525,7 +584,7 @@ func VaultUnseal(
     now_ms: i64,
     mut resp_out: []mut u8,
     mut resp_len: &mut usize,
-) -> i32 uses /fs:ro {
+) -> i32 uses /fs:ro, /factotum:ctl {
     *resp_len = 0
     if !g_vault_init {
         *resp_len = c_copy(resp_out, b"{\"error\":\"vault not initialized\"}")
@@ -583,10 +642,33 @@ func VaultUnseal(
         zero_slice(mek[0..32])
         g_vault_unsealed = true
         let _ = LoadSecretVersions(cluster_dir)
+        let _ = PkiReloadAfterUnseal(cluster_dir)
         let _ = EmitClusterEvent(now_ms, b"vault.unsealed", b"vault", b"unsealed")
     }
     *resp_len = WriteVaultStatusJSON(resp_out)
     return 200
+}
+
+// VaultAutoUnseal unseals an initialized, sealed Vault using KUDANETES_AUTO_UNSEAL_KEY
+// or KUDANETES_AUTO_UNSEAL_FILE when vault.json holds auto_nonce + auto_wrapped_mek.
+func VaultAutoUnseal(cluster_dir: str, now_ms: i64) -> bool uses /fs:ro, /env:ro, /factotum:ctl {
+    if !g_vault_init || g_vault_unsealed || !g_vault_auto_enabled { return false }
+    var auto_kek: [32]u8
+    if !vault_load_auto_kek(auto_kek[0..32]) { return false }
+    var mek: [32]u8
+    let ur = factotum.UnwrapKey(auto_kek[0..32], g_vault_auto_nonce[0..12], g_vault_auto_wrapped_mek[0..48], mek[0..32])
+    zero_slice(auto_kek[0..32])
+    if ur.err != 0 || ur.val != 32 {
+        zero_slice(mek[0..32])
+        return false
+    }
+    let _ = c_copy(g_vault_mek[0..32], mek[0..32])
+    zero_slice(mek[0..32])
+    g_vault_unsealed = true
+    let _ = LoadSecretVersions(cluster_dir)
+    let _ = PkiReloadAfterUnseal(cluster_dir)
+    let _ = EmitClusterEvent(now_ms, b"vault.auto_unsealed", b"vault", b"unsealed")
+    return true
 }
 
 // VaultSeal zeroes active MEK & pending shares and marks Vault sealed.
@@ -597,5 +679,6 @@ func VaultSeal(now_ms: i64) {
         g_vault_unsealed = false
     }
     FactotumClearActiveVault()
+    PkiSealVault()
     let _ = EmitClusterEvent(now_ms, b"vault.sealed", b"vault", b"sealed")
 }

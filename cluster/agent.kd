@@ -15,6 +15,7 @@ var g_cli_resp: [2162688]u8
 var g_cli_resp_hdr_len: usize = 0
 var g_cli_tls: tls.Conn
 var g_cli_mtls_enabled: bool = false
+var g_cli_mtls_ready: bool = false
 var g_cli_ca_pem: [4096]u8
 var g_cli_ca_pem_len: usize = 0
 var g_cli_cert_der: [4096]u8
@@ -122,13 +123,14 @@ func ClearClientMtls() {
     g_cli_ca_pem_len = 0
     g_cli_cert_der_len = 0
     g_cli_mtls_enabled = false
+    g_cli_mtls_ready = false
 }
 
 func ClientMtlsEnabled() -> bool {
     return g_cli_mtls_enabled
 }
 
-func SetClientMtlsFiles(ca_pem_path: str, cert_pem_path: str, key_path: str) -> bool uses /fs:ro {
+func SetClientMtlsFilesOpt(ca_pem_path: str, cert_pem_path: str, key_path: str, force: bool) -> bool uses /fs:ro {
     ClearClientMtls()
     let can = read_file_bytes(ca_pem_path, g_cli_ca_pem[0..g_cli_ca_pem.len])
     let cpn = read_file_bytes(cert_pem_path, g_cli_pem_tmp[0..g_cli_pem_tmp.len])
@@ -141,11 +143,16 @@ func SetClientMtlsFiles(ca_pem_path: str, cert_pem_path: str, key_path: str) -> 
     }
     g_cli_ca_pem_len = can as usize
     g_cli_cert_der_len = cdl
-    g_cli_mtls_enabled = true
+    g_cli_mtls_ready = true
+    g_cli_mtls_enabled = force
     return true
 }
 
-func SetClientMtlsDir(dir: str) -> bool uses /fs:ro {
+func SetClientMtlsFiles(ca_pem_path: str, cert_pem_path: str, key_path: str) -> bool uses /fs:ro {
+    return SetClientMtlsFilesOpt(ca_pem_path, cert_pem_path, key_path, true)
+}
+
+func SetClientMtlsDirOpt(dir: str, force: bool) -> bool uses /fs:ro {
     let kdir = DeriveK8dDir(dir, g_cli_p1[0..512])
     let pki_dir = c_join(kdir, "pki", g_cli_p2[0..512])
     let ca_p = c_join(pki_dir, "ca.pem", g_cli_p3[0..512])
@@ -155,7 +162,11 @@ func SetClientMtlsDir(dir: str) -> bool uses /fs:ro {
     if !fs.exists(ca_p) || !fs.exists(crt_p) || !fs.exists(key_p) {
         return false
     }
-    return SetClientMtlsFiles(ca_p, crt_p, key_p)
+    return SetClientMtlsFilesOpt(ca_p, crt_p, key_p, force)
+}
+
+func SetClientMtlsDir(dir: str) -> bool uses /fs:ro {
+    return SetClientMtlsDirOpt(dir, true)
 }
 
 func cli_tls_write_all(fd: i32, data: []u8) -> bool uses /net:rw, /clock:ro {
@@ -180,7 +191,7 @@ func cli_tls_do(
     mut status_out: &mut i32,
     timeout_ms: u32,
 ) -> usize uses /net:rw, /clock:ro, /rand:ro {
-    if !g_cli_mtls_enabled { return 0 }
+    if !g_cli_mtls_ready { return 0 }
     let fd = net.dial_timeout(host_port, timeout_ms) ?? -1i32
     if fd < 0 { return 0 }
     let hr = tls.ConnectHybridMtls(
@@ -512,12 +523,16 @@ func ServeAgent(
     isolation: str,
     capacity: i64,
     token: str,
-) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     var no_peers: [1]str
     InitRaft(2u64, token, no_peers[0..0])
     let _ = fs.mkdir_all(agent_dir)
     var ck_buf: [512]u8
     let _ = fs.mkdir_all(c_join(agent_dir, "checkpoints", ck_buf[0..512]))
+    let agent_mtls = LoadWorkerPki(agent_dir)
+    if agent_mtls {
+        let _ = SetClientMtlsDirOpt(agent_dir, true)
+    }
 
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
@@ -530,11 +545,18 @@ func ServeAgent(
     if server_addr.len > 0 {
         var rw = json.JsonInit(1024)
         var reg: [1024]u8
+        var reg_addr_b: [160]u8
+        var reg_addr = listen_addr
+        if agent_mtls && !str.starts_with(listen_addr, "https://") {
+            var rap = c_copy(reg_addr_b[0..160], b"https://")
+            rap = rap + c_copy(reg_addr_b[rap..160], listen_addr.as_bytes())
+            reg_addr = str.from_bytes(reg_addr_b[0..rap])
+        }
         json.ObjBegin(&mut rw, reg[0..1024])
         json.Key(&mut rw, reg[0..1024], b"node_id")
         json.StrVal(&mut rw, reg[0..1024], node_id.as_bytes())
         json.Key(&mut rw, reg[0..1024], b"addr")
-        json.StrVal(&mut rw, reg[0..1024], listen_addr.as_bytes())
+        json.StrVal(&mut rw, reg[0..1024], reg_addr.as_bytes())
         json.Key(&mut rw, reg[0..1024], b"capacity")
         json.I64Val(&mut rw, reg[0..1024], capacity)
         json.Key(&mut rw, reg[0..1024], b"isolation")
@@ -547,7 +569,7 @@ func ServeAgent(
         }
     }
 
-    println("kudlet agent {} listening on http://{} (isolation={})", node_id, listen_addr, isolation)
+    println("kudlet agent {} listening on http://{} (isolation={}, mtls={})", node_id, listen_addr, isolation, agent_mtls)
     var last_hb_ms = (clock.wall_ns() / 1000000u64) as i64
     while true {
         tick_pending_pulls(agent_dir, server_addr, token)
@@ -556,11 +578,18 @@ func ServeAgent(
             last_hb_ms = now_hb
             var hbw = json.JsonInit(1024)
             var hbb: [1024]u8
+            var hb_addr_b: [160]u8
+            var hb_addr = listen_addr
+            if agent_mtls && !str.starts_with(listen_addr, "https://") {
+                var hap = c_copy(hb_addr_b[0..160], b"https://")
+                hap = hap + c_copy(hb_addr_b[hap..160], listen_addr.as_bytes())
+                hb_addr = str.from_bytes(hb_addr_b[0..hap])
+            }
             json.ObjBegin(&mut hbw, hbb[0..1024])
             json.Key(&mut hbw, hbb[0..1024], b"node_id")
             json.StrVal(&mut hbw, hbb[0..1024], node_id.as_bytes())
             json.Key(&mut hbw, hbb[0..1024], b"addr")
-            json.StrVal(&mut hbw, hbb[0..1024], listen_addr.as_bytes())
+            json.StrVal(&mut hbw, hbb[0..1024], hb_addr.as_bytes())
             json.Key(&mut hbw, hbb[0..1024], b"capacity")
             json.I64Val(&mut hbw, hbb[0..1024], capacity)
             json.Key(&mut hbw, hbb[0..1024], b"isolation")
@@ -571,55 +600,56 @@ func ServeAgent(
         }
         let conn = net.accept_timeout(listener.fd, 100u32) ?? -1i32
         if conn < 0 { continue }
-        let req_opt = http.ReadRequest(conn, g_agent_req[0..g_agent_req.len], 8000)
+        let req_opt = srv_read_multiplexed_request(conn, g_agent_req[0..g_agent_req.len], 8000u32)
         if req_opt.is_none() {
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.18.0\"}")
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.19.0\"}")
+            gw_close_conn(conn)
             continue
         }
         if ps == "/metrics" {
-            let _ = http.SendBytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", b"kudanetes_kudlet_up 1\n")
-            net.close(conn)
+            let _ = gw_send_bytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", b"kudanetes_kudlet_up 1\n")
+            gw_close_conn(conn)
             continue
         }
+        let has_mtls = g_srv_is_tls && g_srv_peer_cn_len > 0
         let tok_hdr = http.Header(g_agent_req[0..g_agent_req.len], req.headersOff, b"X-Kudanetes-Token")
-        if !VerifyClusterToken(tok_hdr) {
-            let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
-            net.close(conn)
+        if !has_mtls && !VerifyClusterToken(tok_hdr) {
+            let _ = gw_send_json(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/kudlet/v1/bundle/put" && req.method == http.Method.Post {
             let dig = query_param(req.target, b"digest")
             if dig.len != 64 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid digest\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid digest\"}")
             } else {
                 var bp: [512]u8
                 let bpath = checkpoint_file_path(agent_dir, dig, bp[0..512])
                 let wrote = fs.write_file(bpath, req.body) ?? 0usize
                 if wrote == req.body.len {
-                    let _ = http.SendJSON(conn, 200, b"", b"{\"stored\":true}")
+                    let _ = gw_send_json(conn, 200, b"", b"{\"stored\":true}")
                 } else {
-                    let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"write failed\"}")
+                    let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"write failed\"}")
                 }
             }
         } else if ps == "/kudlet/v1/image/put" && req.method == http.Method.Post {
             let dig = query_param(req.target, b"digest")
             if UnpackImageArchive(agent_dir, dig, req.body) {
-                let _ = http.SendJSON(conn, 200, b"", b"{\"stored\":true}")
+                let _ = gw_send_json(conn, 200, b"", b"{\"stored\":true}")
             } else {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"image unpack failed\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"image unpack failed\"}")
             }
         } else if ps == "/kudlet/v1/checkpoint" && req.method == http.Method.Post {
             let aid = query_param(req.target, b"actor_id")
             if aid.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
             } else {
                 var ws_b: [512]u8
                 let ws = EnsureActorWorkspace(agent_dir, aid, ws_b[0..512])
@@ -627,7 +657,7 @@ func ServeAgent(
                 var mp: [512]u8
                 fs.unlink(agent_mounted_path(agent_dir, aid, mp[0..512]))
                 EvictActorWorkspace(agent_dir, aid)
-                let _ = http.SendBytes(conn, 200, b"application/octet-stream", b"", g_bundle_buf[0..blen])
+                let _ = gw_send_bytes(conn, 200, b"application/octet-stream", b"", g_bundle_buf[0..blen])
             }
         } else if ps == "/kudlet/v1/exec_async" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
@@ -656,25 +686,25 @@ func ServeAgent(
             }
             if need_pull {
                 if queue_pending_pull(aid, eff_iso, img, airgap, argv_s[0..ac]) {
-                    let _ = http.SendJSON(conn, 200, b"", b"{\"started\":true,\"pulling\":true}")
+                    let _ = gw_send_json(conn, 200, b"", b"{\"started\":true,\"pulling\":true}")
                 } else {
-                    let _ = http.SendJSON(conn, 503, b"", b"{\"started\":false,\"error\":\"pull queue full\"}")
+                    let _ = gw_send_json(conn, 503, b"", b"{\"started\":false,\"error\":\"pull queue full\"}")
                 }
             } else {
                 var empty_env: [1]str
                 let started = StartLocalAsync(agent_dir, aid, eff_iso, img, airgap, argv_s[0..ac], empty_env[0..0])
                 if started {
-                    let _ = http.SendJSON(conn, 200, b"", b"{\"started\":true}")
+                    let _ = gw_send_json(conn, 200, b"", b"{\"started\":true}")
                 } else {
-                    let _ = http.SendJSON(conn, 500, b"", b"{\"started\":false}")
+                    let _ = gw_send_json(conn, 500, b"", b"{\"started\":false}")
                 }
             }
         } else if ps == "/kudlet/v1/poll" && req.method == http.Method.Get {
             let aid = query_param(req.target, b"actor_id")
             if aid.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
             } else if find_pending_pull(aid) >= 0 {
-                let _ = http.SendJSON(conn, 200, b"", b"{\"done\":false,\"pulling\":true,\"exit_code\":0,\"stdout\":\"\"}")
+                let _ = gw_send_json(conn, 200, b"", b"{\"done\":false,\"pulling\":true,\"exit_code\":0,\"stdout\":\"\"}")
             } else {
                 var done = false
                 var rc = 0i32
@@ -689,18 +719,18 @@ func ServeAgent(
                 json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"stdout")
                 json.StrVal(&mut w, g_agent_resp[0..g_agent_resp.len], g_agent_out[0..slen])
                 json.ObjEnd(&mut w, g_agent_resp[0..g_agent_resp.len])
-                let _ = http.SendJSON(conn, 200, b"", g_agent_resp[0..w.pos])
+                let _ = gw_send_json(conn, 200, b"", g_agent_resp[0..w.pos])
             }
         } else if ps == "/kudlet/v1/kill" && req.method == http.Method.Post {
             let aid = query_param(req.target, b"actor_id")
             if aid.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"missing actor_id\"}")
             } else {
                 KillLocalAsync(agent_dir, aid)
                 var mp: [512]u8
                 fs.unlink(agent_mounted_path(agent_dir, aid, mp[0..512]))
                 EvictActorWorkspace(agent_dir, aid)
-                let _ = http.SendJSON(conn, 200, b"", b"{\"killed\":true}")
+                let _ = gw_send_json(conn, 200, b"", b"{\"killed\":true}")
             }
         } else if ps == "/kudlet/v1/exec" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
@@ -774,11 +804,11 @@ func ServeAgent(
             json.Key(&mut w, g_agent_resp[0..g_agent_resp.len], b"stdout")
             json.StrVal(&mut w, g_agent_resp[0..g_agent_resp.len], g_agent_out[0..slen])
             json.ObjEnd(&mut w, g_agent_resp[0..g_agent_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_agent_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_agent_resp[0..w.pos])
         } else {
-            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+            let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"not found\"}")
         }
-        net.close(conn)
+        gw_close_conn(conn)
     }
     return 0
 }
