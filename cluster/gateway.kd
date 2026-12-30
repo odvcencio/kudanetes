@@ -1376,7 +1376,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut hw, g_http_resp[0..1024], b"ok")
             json.BoolVal(&mut hw, g_http_resp[0..1024], true)
             json.Key(&mut hw, g_http_resp[0..1024], b"backend")
-            json.StrVal(&mut hw, g_http_resp[0..1024], b"deltadb-v0.6.0")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"deltadb-v0.8.0")
             json.Key(&mut hw, g_http_resp[0..1024], b"runtime")
             json.StrVal(&mut hw, g_http_resp[0..1024], b"kudanetes")
             json.Key(&mut hw, g_http_resp[0..1024], b"version")

@@ -1,5 +1,5 @@
 // Kudanetes (k8d): tiny, zero-GC, agent-native sandbox and job orchestrator
-// in pure Kuda 0.20.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
+// in pure Kuda 0.21.0 + deltadb v0.8.0. Zero Go, zero containerd, zero shims.
 pkg main
 
 import (
@@ -3088,7 +3088,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         if v21_rc >= 0 { return v21_rc }
     }
     if sub == "version" || sub == "--version" || sub == "-v" {
-        println("kudanetes v{} (k8d, pure-kuda 0.20.0, deltadb v0.6.0)", K8D_VERSION)
+        println("kudanetes v{} (k8d, pure-kuda 0.21.0, deltadb v0.8.0)", K8D_VERSION)
         return 0
     }
     if sub == "egress-call" {
@@ -3105,7 +3105,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.6.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
+        println("kudanetes self-check ok (deltadb-v0.8.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
         return 0
     }
 

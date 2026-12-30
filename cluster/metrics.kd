@@ -24,7 +24,7 @@ func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
 
 func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     var p = 0usize
-    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.21.0\",backend=\"deltadb-v0.6.0\"} 1\n")
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.21.0\",backend=\"deltadb-v0.8.0\"} 1\n")
 
     p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
     p = met_u64(dst, p, t.Revision)

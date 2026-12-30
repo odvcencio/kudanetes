@@ -118,7 +118,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", 1000i64, mcp_resp[0..32768])
     if ml == 0 || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_submit_job") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_gateway_egress") { return 731 }
     let mc = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_status\",\"arguments\":{}}}", 1000i64, mcp_resp[0..32768])
-    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.6.0") { return 732 }
+    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.8.0") { return 732 }
 
     // v0.4.0: CronJob manifest apply, Prometheus metrics, cordon/uncordon, 14-tool MCP, HMAC-SHA256 webhooks.
     let cron_yaml = b"---\nkind: CronJob\nname: nightly\ninterval_ms: 5000\ncommand: \"echo tick\"\n"
@@ -572,7 +572,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1094 }
     rl = p9.EncodeTread(req_b[0..4096], 3u16, 2u32, 0u64, 4096u32) ?? 0usize
     rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
-    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.6.0") { return 1095 }
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.8.0") { return 1095 }
 
     // /secrets metadata only (no raw secret leak!)
     var w_sec: [1]str; w_sec[0] = "secrets"
