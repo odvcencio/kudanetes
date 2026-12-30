@@ -1,0 +1,333 @@
+// Dedicated AF_UNIX Factotum wire server powered directly by std.factotum.HandleFrame.
+// Strictly separates cryptographic signing/AEAD authority from cluster admin /ctl.
+// Uses a 4-byte LE length-prefixed framing matching std.factotum.ClientDialUnix.
+pkg cluster
+
+import (
+    std.factotum
+    std.plan9 as p9
+)
+
+const (
+    FACT_MAX_CONNS: usize = 8
+    FACT_RX_CAP: usize = 32768
+    FACT_TX_CAP: usize = 32768
+)
+
+struct FactotumConn {
+    Fd: i32,
+    RxLen: usize,
+    RxBuf: [32768]u8,
+    State: factotum.ServerState,
+}
+
+var g_fact_srv_fd: i32 = -1i32
+var g_fact_srv_path: [512]u8
+var g_fact_srv_path_len: usize = 0
+var g_fact_cfg_path: [512]u8
+var g_fact_cfg_path_len: usize = 0
+var g_fact_conns: [8]FactotumConn
+var g_fact_conns_init: bool = false
+var g_fact_resp: [32768]u8
+var g_fact_req_vault: factotum.Vault
+var g_fact_req_aead_vault: factotum.Vault
+var g_fact_active_vault: factotum.Vault
+var g_fact_active_aead_vault: factotum.Vault
+var g_fact_active_loaded: bool = false
+
+func fact_ensure_conns_init() {
+    if g_fact_conns_init { return }
+    for i in 0usize..FACT_MAX_CONNS {
+        g_fact_conns[i].Fd = -1i32
+        g_fact_conns[i].RxLen = 0
+        factotum.ServerInit(&mut g_fact_conns[i].State)
+    }
+    g_fact_conns_init = true
+}
+
+func SetServerFactotumSock(sock_path: str) {
+    g_fact_cfg_path_len = c_copy(g_fact_cfg_path[0..512], sock_path.as_bytes())
+}
+
+func ConfiguredFactotumSock() -> str {
+    return str.from_bytes(g_fact_cfg_path[0..g_fact_cfg_path_len])
+}
+
+func FactotumSockPath() -> str {
+    return str.from_bytes(g_fact_srv_path[0..g_fact_srv_path_len])
+}
+
+// DeriveFactotumSockFromClusterDir converts "<dir>/.eusocia/cluster" into
+// "<dir>/.k8d/factotum.sock" when it matches the standard layout.
+func DeriveFactotumSockFromClusterDir(cluster_dir: str, mut dst: []mut u8) -> str {
+    let cb = cluster_dir.as_bytes()
+    let suffix = b"/.eusocia/cluster"
+    if cb.len > suffix.len {
+        let start = cb.len - suffix.len
+        if c_eq(cb[start..cb.len], suffix) {
+            var p = c_copy(dst, cb[0..start])
+            p = p + c_copy(dst[p..dst.len], b"/.k8d/factotum.sock")
+            return str.from_bytes(dst[0..p])
+        }
+    }
+    return ""
+}
+
+func FactotumServerStart(sock_path: str) -> bool uses /fs:rw, /net:rw {
+    fact_ensure_conns_init()
+    if sock_path.len == 0 || sock_path.len >= 104 { return false }
+    // Ensure parent directory (<dir>/.k8d) exists before binding.
+    let sb = sock_path.as_bytes()
+    var last_slash: usize = 0
+    for i in 0usize..sb.len {
+        if sb[i] == 47u8 { last_slash = i }
+    }
+    if last_slash > 0 {
+        let parent = str.from_bytes(sb[0..last_slash])
+        let _ = fs.mkdir_all(parent)
+    }
+    fs.unlink(sock_path)
+    var uaddr: [128]u8
+    var up = c_copy(uaddr[0..128], b"unix:")
+    up = up + c_copy(uaddr[up..128], sb)
+    let lr = net.listen(str.from_bytes(uaddr[0..up]))
+    if lr.err != 0 || lr.val < 0 { return false }
+    g_fact_srv_fd = lr.val
+    g_fact_srv_path_len = c_copy(g_fact_srv_path[0..512], sb)
+    return true
+}
+
+func FactotumServerStop() uses /fs:rw, /net:rw {
+    if g_fact_conns_init {
+        for i in 0usize..FACT_MAX_CONNS {
+            if g_fact_conns[i].Fd >= 0 {
+                net.close(g_fact_conns[i].Fd)
+                g_fact_conns[i].Fd = -1i32
+                g_fact_conns[i].RxLen = 0
+                factotum.ServerInit(&mut g_fact_conns[i].State)
+            }
+        }
+    }
+    if g_fact_srv_fd >= 0 {
+        net.close(g_fact_srv_fd)
+        g_fact_srv_fd = -1i32
+    }
+    if g_fact_srv_path_len > 0 {
+        fs.unlink(str.from_bytes(g_fact_srv_path[0..g_fact_srv_path_len]))
+        g_fact_srv_path_len = 0
+    }
+    FactotumClearActiveVault()
+}
+
+func FactotumLoadActiveVault(t: &Tables) -> usize {
+    let n = SyncFactotumVaultKind(t, &mut g_fact_active_vault, factotum.KEY_HMAC)
+    let _ = SyncFactotumVaultKind(t, &mut g_fact_active_aead_vault, factotum.KEY_AEAD)
+    g_fact_active_loaded = true
+    return n
+}
+
+func FactotumClearActiveVault() {
+    if g_fact_active_loaded {
+        factotum.VaultWipe(&mut g_fact_active_vault)
+        factotum.VaultWipe(&mut g_fact_active_aead_vault)
+        g_fact_active_loaded = false
+    }
+}
+
+func FactotumIsActive() -> bool {
+    return g_fact_srv_fd >= 0 && g_fact_active_loaded
+}
+
+func fact_close_conn(idx: usize) uses /net:rw {
+    if g_fact_conns[idx].Fd >= 0 {
+        net.close(g_fact_conns[idx].Fd)
+        g_fact_conns[idx].Fd = -1i32
+    }
+    g_fact_conns[idx].RxLen = 0
+    factotum.ServerInit(&mut g_fact_conns[idx].State)
+}
+
+func fact_service_conn_with_vaults(
+    idx: usize,
+    v_hmac: &mut factotum.Vault,
+    v_aead: &mut factotum.Vault,
+) -> bool uses /net:rw, /clock:ro {
+    let fd = g_fact_conns[idx].Fd
+    if fd < 0 { return false }
+    var did_work = false
+    for _ in 0usize..16 {
+        let rx_len = g_fact_conns[idx].RxLen
+        if rx_len < FACT_RX_CAP {
+            let rr = net.try_read(fd, g_fact_conns[idx].RxBuf[rx_len..FACT_RX_CAP])
+            if rr.err == 0 {
+                if rr.val == 0 {
+                    fact_close_conn(idx)
+                    return did_work
+                }
+                g_fact_conns[idx].RxLen = rx_len + rr.val
+            } else if rr.err != 11 {
+                fact_close_conn(idx)
+                return did_work
+            }
+        }
+        let avail = g_fact_conns[idx].RxLen
+        if avail < 4 { break }
+        var pos: usize = 0
+        let fsize_r = p9.GetU32(g_fact_conns[idx].RxBuf[0..avail], 0, &mut pos)
+        if fsize_r.err != 0 {
+            fact_close_conn(idx)
+            return did_work
+        }
+        let fsize = fsize_r.val as usize
+        if fsize < p9.P9_HDR_SIZE || fsize > FACT_RX_CAP {
+            fact_close_conn(idx)
+            return did_work
+        }
+        if avail < fsize { break }
+        let saved_st = g_fact_conns[idx].State
+        let frame = g_fact_conns[idx].RxBuf[0..fsize]
+        var req_nwname: u16 = 0u16
+        var is_walk = false
+        let req_hr = p9.ParseHeader(frame)
+        if req_hr.err == 0 && req_hr.val.msg_type == p9.P9_TWALK {
+            let twr = p9.DecodeTwalk(frame)
+            if twr.err == 0 {
+                is_walk = true
+                req_nwname = twr.val.nwname as u16
+            }
+        }
+        var hr = factotum.HandleFrame(
+            v_hmac,
+            &mut g_fact_conns[idx].State,
+            frame,
+            g_fact_resp[0..FACT_TX_CAP],
+        )
+        // If HMAC vault rejected the frame OR returned a partial walk (e.g.
+        // /seal/<name> or /open/<name> missing in the KEY_HMAC view), retry
+        // against the KEY_AEAD view of the same DeltaDB secrets snapshot.
+        var try_aead = hr.err != 0
+        var hmac_qids: u16 = 0u16
+        if !try_aead && hr.val >= p9.P9_HDR_SIZE {
+            let rh = p9.ParseHeader(g_fact_resp[0..hr.val])
+            if rh.err == 0 && rh.val.msg_type == p9.P9_RLERROR {
+                try_aead = true
+            } else if is_walk && rh.err == 0 && rh.val.msg_type == p9.P9_RWALK && hr.val >= 9 {
+                hmac_qids = (g_fact_resp[7] as u16) | ((g_fact_resp[8] as u16) << 8)
+                if hmac_qids < req_nwname {
+                    try_aead = true
+                }
+            }
+        }
+        if try_aead {
+            var aead_st = saved_st
+            let hr2 = factotum.HandleFrame(
+                v_aead,
+                &mut aead_st,
+                frame,
+                g_fact_resp[0..FACT_TX_CAP],
+            )
+            if hr2.err == 0 {
+                let rh2 = p9.ParseHeader(g_fact_resp[0..hr2.val])
+                var use_aead = false
+                if rh2.err == 0 && rh2.val.msg_type != p9.P9_RLERROR {
+                    if is_walk && rh2.val.msg_type == p9.P9_RWALK && hr2.val >= 9 {
+                        let aead_qids = (g_fact_resp[7] as u16) | ((g_fact_resp[8] as u16) << 8)
+                        if aead_qids > hmac_qids { use_aead = true }
+                    } else {
+                        use_aead = true
+                    }
+                }
+                if use_aead {
+                    g_fact_conns[idx].State = aead_st
+                    hr = hr2
+                } else {
+                    // Re-run hmac to restore g_fact_resp if aead didn't improve it.
+                    g_fact_conns[idx].State = saved_st
+                    hr = factotum.HandleFrame(
+                        v_hmac,
+                        &mut g_fact_conns[idx].State,
+                        frame,
+                        g_fact_resp[0..FACT_TX_CAP],
+                    )
+                }
+            }
+        }
+        let rem = avail - fsize
+        for k in 0usize..rem {
+            g_fact_conns[idx].RxBuf[k] = g_fact_conns[idx].RxBuf[fsize + k]
+        }
+        g_fact_conns[idx].RxLen = rem
+        if hr.err == 0 && hr.val > 0 {
+            let wr = p9.WriteFrame(fd, g_fact_resp[0..hr.val], 5000u32)
+            if wr.err != 0 {
+                fact_close_conn(idx)
+                return true
+            }
+        }
+        did_work = true
+    }
+    return did_work
+}
+
+func fact_accept_ready() -> bool uses /net:rw {
+    if g_fact_srv_fd < 0 { return false }
+    fact_ensure_conns_init()
+    var accepted = false
+    for _ in 0usize..4 {
+        let cfd = net.accept_timeout(g_fact_srv_fd, 0u32) ?? -1i32
+        if cfd < 0 { break }
+        var slot = -1i32
+        for i in 0usize..FACT_MAX_CONNS {
+            if g_fact_conns[i].Fd < 0 { slot = i as i32; break }
+        }
+        if slot < 0 {
+            net.close(cfd)
+            break
+        }
+        let idx = slot as usize
+        g_fact_conns[idx].Fd = cfd
+        g_fact_conns[idx].RxLen = 0
+        factotum.ServerInit(&mut g_fact_conns[idx].State)
+        accepted = true
+    }
+    return accepted
+}
+
+// FactotumServerStep accepts pending connections and serves frames using a
+// short-lived vault freshly synced from DeltaDB `secrets` and wiped immediately.
+func FactotumServerStep(t: &Tables) -> bool uses /net:rw, /clock:ro {
+    if g_fact_srv_fd < 0 { return false }
+    var did_work = fact_accept_ready()
+    var any_open = false
+    for i in 0usize..FACT_MAX_CONNS {
+        if g_fact_conns[i].Fd >= 0 { any_open = true; break }
+    }
+    if !any_open { return did_work }
+    let _ = SyncFactotumVaultKind(t, &mut g_fact_req_vault, factotum.KEY_HMAC)
+    let _ = SyncFactotumVaultKind(t, &mut g_fact_req_aead_vault, factotum.KEY_AEAD)
+    for i in 0usize..FACT_MAX_CONNS {
+        if g_fact_conns[i].Fd >= 0 {
+            if fact_service_conn_with_vaults(i, &mut g_fact_req_vault, &mut g_fact_req_aead_vault) {
+                did_work = true
+            }
+        }
+    }
+    factotum.VaultWipe(&mut g_fact_req_vault)
+    factotum.VaultWipe(&mut g_fact_req_aead_vault)
+    return did_work
+}
+
+// FactotumServerPumpActive services factotum.sock while a sealed child process
+// is executing inside ExecViaNativeCell, using the pre-loaded vault snapshot.
+func FactotumServerPumpActive() -> bool uses /net:rw, /clock:ro {
+    if g_fact_srv_fd < 0 || !g_fact_active_loaded { return false }
+    var did_work = fact_accept_ready()
+    for i in 0usize..FACT_MAX_CONNS {
+        if g_fact_conns[i].Fd >= 0 {
+            if fact_service_conn_with_vaults(i, &mut g_fact_active_vault, &mut g_fact_active_aead_vault) {
+                did_work = true
+            }
+        }
+    }
+    return did_work
+}

@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.14.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.15.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.14.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.15.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.14.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.15.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2192,7 +2192,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if !b_has(ls_out, b"ctl") || !b_has(ls_out, b"status") || !b_has(ls_out, b"events") ||
        !b_has(ls_out, b"nodes") || !b_has(ls_out, b"actors") || !b_has(ls_out, b"jobs") ||
        !b_has(ls_out, b"artifacts") || !b_has(ls_out, b"secrets") || !b_has(ls_out, b"registry") ||
-       !b_has(ls_out, b"factotum") {
+       !b_has(ls_out, b"factotum") || !b_has(ls_out, b"net") {
         kill_all_bg(); eprintln("FAIL: k8d 9p ls / missing entry: {}", str.from_bytes(ls_out)); return 305
     }
 
@@ -2321,6 +2321,161 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let s_net_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"seal-net\",\"isolation\":\"sealed\",\"allowlist\":\"example.com\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/tmp/k8d_e2e_seal/net\"]}]}"
     if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", s_net_job, &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"requires /net") {
         kill_all_bg(); eprintln("FAIL: /net sealed binary not rejected on airgapped gateway: {}", str.from_bytes(g_e2e_body[0..out_n])); return 323
+    }
+
+    // 28. v0.15.0: HTTP factotum verify/seal/open, /net/egress/clone,
+    //     live /actors/<id>/workspace 9P browsing, k8d cpu --mount (RO + RW),
+    //     and airgapped zero-/net zero-/env --seal binary calling std.factotum.ClientDialUnix!
+
+    // Live POST /api/v1/factotum/{verify,seal,open}
+    if http_post(p9_http, b"/api/v1/factotum/verify", b"", b"", b"{\"secret\":\"SIGN_KEY\",\"payload\":\"hello-payload\",\"hmac_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}", &mut out_n) != 401 {
+        kill_all_bg(); eprintln("FAIL: unauth factotum verify should be 401"); return 330
+    }
+    var fv_req: [512]u8
+    var fvp = b_copy(fv_req[0..512], b"{\"secret\":\"SIGN_KEY\",\"payload\":\"hello-payload\",\"hmac_sha256\":\"")
+    fvp = fvp + b_copy(fv_req[fvp..512], exp_sig[0..64])
+    fvp = fvp + b_copy(fv_req[fvp..512], b"\"}")
+    if http_post(p9_http, b"/api/v1/factotum/verify", b"p9-e2e-tok", b"", fv_req[0..fvp], &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"valid\":true") {
+        kill_all_bg(); eprintln("FAIL: factotum verify true: {}", str.from_bytes(g_e2e_body[0..out_n])); return 331
+    }
+    if http_post(p9_http, b"/api/v1/factotum/verify", b"p9-e2e-tok", b"", b"{\"secret\":\"SIGN_KEY\",\"payload\":\"wrong-payload\",\"hmac_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"valid\":false") {
+        kill_all_bg(); eprintln("FAIL: factotum verify false"); return 332
+    }
+    if http_post(p9_http, b"/api/v1/factotum/seal", b"p9-e2e-tok", b"", b"{\"secret\":\"SIGN_KEY\",\"nonce_hex\":\"00112233445566778899aabb\",\"aad\":\"v15\",\"plaintext\":\"top-secret-msg\"}", &mut out_n) != 200 || b_has(g_e2e_body[0..out_n], b"super-factotum-secret-99") {
+        kill_all_bg(); eprintln("FAIL: factotum seal: {}", str.from_bytes(g_e2e_body[0..out_n])); return 333
+    }
+    let sealed_hex_raw = json.Field(g_e2e_body[0..out_n], b"sealed_hex")
+    if sealed_hex_raw.err != 0 || sealed_hex_raw.val.end - sealed_hex_raw.val.start < 4 {
+        kill_all_bg(); eprintln("FAIL: factotum seal missing sealed_hex"); return 334
+    }
+    var fo_req: [1024]u8
+    var fop = b_copy(fo_req[0..1024], b"{\"secret\":\"SIGN_KEY\",\"nonce_hex\":\"00112233445566778899aabb\",\"aad\":\"v15\",\"sealed_hex\":")
+    fop = fop + b_copy(fo_req[fop..1024], g_e2e_body[sealed_hex_raw.val.start..sealed_hex_raw.val.end])
+    fop = fop + b_copy(fo_req[fop..1024], b"}")
+    if http_post(p9_http, b"/api/v1/factotum/open", b"p9-e2e-tok", b"", fo_req[0..fop], &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"plaintext\":\"top-secret-msg\"") {
+        kill_all_bg(); eprintln("FAIL: factotum open: {}", str.from_bytes(g_e2e_body[0..out_n])); return 335
+    }
+
+    // Wait for live factotum.sock
+    let fact_sock_p = "/tmp/k8d_e2e_p9/.k8d/factotum.sock"
+    var fsock_ok = false
+    for _ in 0usize..30 {
+        if fs.exists(fact_sock_p) { fsock_ok = true; break }
+        clock.sleep_ms(50u32)
+    }
+    if !fsock_ok {
+        kill_all_bg(); eprintln("FAIL: factotum.sock not created at {}", fact_sock_p); return 336
+    }
+
+    // Airgapped zero-/net zero-/env --seal binary calling std.factotum.ClientDialUnix!
+    // Run kuda build --seal from a standalone dir (no kuda.toml) with zero /net and zero /env.
+    let fac_pkg = "/tmp/k8d_e2e_seal/fact_standalone"
+    let _ = fs.mkdir_all(fac_pkg)
+    let fac_src = "/tmp/k8d_e2e_seal/fact_standalone/main.kd"
+    let fac_bin = "/tmp/k8d_e2e_seal/fact_client"
+    let fac_code = b"pkg main\nimport (\n    std.factotum\n)\nfunc main() -> i32 uses /factotum:ctl, /clock:ro, /io/stdout:wo {\n    let cr = factotum.ClientDialUnix(\"/tmp/k8d_e2e_p9/.k8d/factotum.sock\", 5000u32)\n    if cr.err != 0 {\n        println(\"dial-err={}\", cr.err)\n        return 2\n    }\n    var cli = cr.val\n    defer factotum.ClientClose(&mut cli)\n    var hex64: [64]u8\n    let sr = factotum.ClientSignHMAC(&mut cli, \"SIGN_KEY\", b\"hello-payload\", hex64[0..64], 5000u32)\n    if sr.err != 0 || sr.val != 64 {\n        println(\"sign-err={}\", sr.err)\n        return 3\n    }\n    var sealed: [256]u8\n    let sl = factotum.ClientSealAEAD(&mut cli, \"SIGN_KEY\", b\"0123456789ab\", b\"aad\", b\"sealed-in-cell\", sealed[0..256], 5000u32)\n    if sl.err != 0 || sl.val <= 14 {\n        println(\"seal-err={}\", sl.err)\n        return 4\n    }\n    var opened: [256]u8\n    let op = factotum.ClientOpenAEAD(&mut cli, \"SIGN_KEY\", b\"0123456789ab\", b\"aad\", sealed[0..sl.val], opened[0..256], 5000u32)\n    if op.err != 0 || op.val != 14 {\n        println(\"open-err={}\", op.err)\n        return 5\n    }\n    println(\"sig={} pt={}\", str.from_bytes(hex64[0..64]), str.from_bytes(opened[0..op.val]))\n    return 0\n}\n"
+    let _ = fs.write_file(fac_src, fac_code)
+    var kba_fac: [8]str
+    kba_fac[0] = "-C"; kba_fac[1] = fac_pkg; kba_fac[2] = "kuda"; kba_fac[3] = "build"; kba_fac[4] = "--seal"; kba_fac[5] = "-o"; kba_fac[6] = fac_bin; kba_fac[7] = "main.kd"
+    if run_bin("/usr/bin/env", kba_fac[0..8], 30000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: kuda build --seal fact_client.kd: {}", str.from_bytes(g_e2e_out[0..out_n])); return 337
+    }
+    let s_fac_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"seal-factotum\",\"isolation\":\"sealed\",\"allowlist\":\"denied.example\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/tmp/k8d_e2e_seal/fact_client\"]}]}"
+    if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", s_fac_job, &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], exp_sig[0..64]) || !b_has(g_e2e_body[0..out_n], b"pt=sealed-in-cell") || b_has(g_e2e_body[0..out_n], b"super-factotum-secret-99") {
+        kill_all_bg(); eprintln("FAIL: sealed airgapped factotum client: {}", str.from_bytes(g_e2e_body[0..out_n])); return 338
+    }
+
+    // Live k8d 9p ls/cat /actors/<id>/workspace
+    let ws_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"ws-browse\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo live-ws-data > ws_note.txt\"]}]}"
+    if http_post(p9_http, b"/api/v1/jobs/submit", b"p9-e2e-tok", b"", ws_job, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: ws-browse job"); return 339
+    }
+    let aid_f = json.Field(g_e2e_body[0..out_n], b"actor_id")
+    if aid_f.err != 0 || aid_f.val.end - aid_f.val.start < 3 {
+        kill_all_bg(); eprintln("FAIL: ws-browse missing actor_id"); return 340
+    }
+    var ws_ls_p: [192]u8
+    var wlp = b_copy(ws_ls_p[0..192], b"/actors/")
+    wlp = wlp + b_copy(ws_ls_p[wlp..192], g_e2e_body[aid_f.val.start + 1..aid_f.val.end - 1])
+    wlp = wlp + b_copy(ws_ls_p[wlp..192], b"/workspace")
+    p9_ls[2] = str.from_bytes(ws_ls_p[0..wlp])
+    if run_bin(k8d, p9_ls[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"ws_note.txt") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p ls actor workspace: {}", str.from_bytes(g_e2e_out[0..out_n])); return 341
+    }
+    var ws_cat_p: [224]u8
+    var wcp = b_copy(ws_cat_p[0..224], ws_ls_p[0..wlp])
+    wcp = wcp + b_copy(ws_cat_p[wcp..224], b"/ws_note.txt")
+    p9_cat[2] = str.from_bytes(ws_cat_p[0..wcp])
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"live-ws-data") {
+        kill_all_bg(); eprintln("FAIL: k8d 9p cat actor workspace file: {}", str.from_bytes(g_e2e_out[0..out_n])); return 342
+    }
+
+    // Live k8d cpu --mount <local_dir> (RO + RW)
+    let cpu_dir = "/tmp/k8d_e2e_cpu"
+    let _ = fs.mkdir_all(cpu_dir)
+    fs.unlink("/tmp/k8d_e2e_cpu/out.txt")
+    let _ = fs.write_file("/tmp/k8d_e2e_cpu/hello.txt", b"hello-from-cpu-mount\n")
+    var cpu_ro: [10]str
+    cpu_ro[0] = "cpu"; cpu_ro[1] = "--mount"; cpu_ro[2] = cpu_dir
+    cpu_ro[3] = "--server"; cpu_ro[4] = p9_http; cpu_ro[5] = "--token"; cpu_ro[6] = "p9-e2e-tok"
+    cpu_ro[7] = "--"; cpu_ro[8] = "/bin/cat"; cpu_ro[9] = "hello.txt"
+    if run_bin(k8d, cpu_ro[0..10], 15000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"hello-from-cpu-mount") {
+        kill_all_bg(); eprintln("FAIL: k8d cpu RO: {}", str.from_bytes(g_e2e_out[0..out_n])); return 343
+    }
+    var cpu_rw: [12]str
+    cpu_rw[0] = "cpu"; cpu_rw[1] = "--mount"; cpu_rw[2] = cpu_dir; cpu_rw[3] = "--rw"
+    cpu_rw[4] = "--server"; cpu_rw[5] = p9_http; cpu_rw[6] = "--token"; cpu_rw[7] = "p9-e2e-tok"
+    cpu_rw[8] = "--"; cpu_rw[9] = "/bin/sh"; cpu_rw[10] = "-c"; cpu_rw[11] = "echo created-by-cpu > out.txt"
+    if run_bin(k8d, cpu_rw[0..12], 15000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d cpu RW: {}", str.from_bytes(g_e2e_out[0..out_n])); return 344
+    }
+    let out_fd = fs.open_ro("/tmp/k8d_e2e_cpu/out.txt") ?? -1i32
+    if out_fd < 0 {
+        kill_all_bg(); eprintln("FAIL: k8d cpu --rw did not write out.txt back to local dir"); return 345
+    }
+    let out_got = fs.pread(out_fd, 0u64, g_e2e_body[0..256]) ?? 0usize
+    fs.close(out_fd)
+    if !b_has(g_e2e_body[0..out_got], b"created-by-cpu") {
+        kill_all_bg(); eprintln("FAIL: k8d cpu --rw out.txt content mismatch: {}", str.from_bytes(g_e2e_body[0..out_got])); return 346
+    }
+
+    // Live /net/egress/clone -> denied domain (403) + allowed local HTTP upstream (200)
+    let up_dir = "/tmp/k8d_e2e_eg_up"
+    let up_http = "127.0.0.1:19490"
+    let _ = fs.mkdir_all(up_dir)
+    var up_args: [6]str
+    up_args[0] = k8d; up_args[1] = "server"; up_args[2] = "--dir"; up_args[3] = up_dir
+    up_args[4] = "--listen"; up_args[5] = up_http
+    if !spawn_bg("/tmp/k8d_e2e_eg_up.pid", up_args[0..6]) || !wait_http(up_http, b"/healthz", 8000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: egress upstream server failed"); return 347
+    }
+    let eg_deny_gw = b"{\"kind\":\"Gateway\",\"name\":\"gw-deny-e2e\",\"allowlist\":\"allowed.example\",\"secrets\":\"\",\"budget_micros\":0,\"spent_micros\":0}"
+    let eg_ok_gw = b"{\"kind\":\"Gateway\",\"name\":\"gw-ok-e2e\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"\",\"budget_micros\":0,\"spent_micros\":0}"
+    if http_post(p9_http, b"/api/v1/apply", b"p9-e2e-tok", b"", eg_deny_gw, &mut out_n) != 200 ||
+       http_post(p9_http, b"/api/v1/apply", b"p9-e2e-tok", b"", eg_ok_gw, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: apply egress gateways"); return 348
+    }
+    p9_cat[2] = "/net/egress/clone"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"0\n") {
+        kill_all_bg(); eprintln("FAIL: /net/egress/clone: {}", str.from_bytes(g_e2e_out[0..out_n])); return 349
+    }
+    p9_wr[2] = "/net/egress/0/ctl"
+    p9_wr[3] = "GET http://evil.example/no gw=gw-deny-e2e"
+    if run_bin(k8d, p9_wr[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: /net/egress/0/ctl deny write"); return 350
+    }
+    p9_cat[2] = "/net/egress/0/resp"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"HTTP 403") || !b_has(g_e2e_out[0..out_n], b"EUS5102") {
+        kill_all_bg(); eprintln("FAIL: /net/egress/0/resp deny: {}", str.from_bytes(g_e2e_out[0..out_n])); return 351
+    }
+    p9_wr[2] = "/net/egress/0/ctl"
+    p9_wr[3] = "GET http://127.0.0.1:19490/healthz gw=gw-ok-e2e"
+    if run_bin(k8d, p9_wr[0..6], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: /net/egress/0/ctl allow write"); return 352
+    }
+    p9_cat[2] = "/net/egress/0/resp"
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"HTTP 200") || !b_has(g_e2e_out[0..out_n], b"\"ok\":true") {
+        kill_all_bg(); eprintln("FAIL: /net/egress/0/resp allow: {}", str.from_bytes(g_e2e_out[0..out_n])); return 353
     }
 
     kill_all_bg()

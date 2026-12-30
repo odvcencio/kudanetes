@@ -1,5 +1,5 @@
 // Kudanetes (k8d): tiny, zero-GC, agent-native sandbox and job orchestrator
-// in pure Kuda 0.18.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
+// in pure Kuda 0.20.0 + deltadb v0.6.0. Zero Go, zero containerd, zero shims.
 pkg main
 
 import (
@@ -12,7 +12,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.14.0"
+const K8D_VERSION: str = "0.15.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -403,7 +403,7 @@ func try_discover_local_endpoint(dir: str, mut dst: []mut u8) -> usize uses /fs:
 }
 
 func is_autodiscover_cmd(sub: str) -> bool {
-    return sub == "ps" || sub == "top" || sub == "run" || sub == "image" || sub == "status" ||
+    return sub == "ps" || sub == "top" || sub == "run" || sub == "cpu" || sub == "image" || sub == "status" ||
         sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
         sub == "events" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
@@ -674,6 +674,9 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     var p9_sock_b: [512]u8
     let p9_sock = join_dir(dir, b".k8d/k8d.9p.sock", p9_sock_b[0..512])
     let _ = stdfs.RemoveIfExists(p9_sock)
+    var fact_sock_b: [512]u8
+    let fact_sock = join_dir(dir, b".k8d/factotum.sock", fact_sock_b[0..512])
+    let _ = stdfs.RemoveIfExists(fact_sock)
     println("stopped k8d server (pid={})", pid)
     return 0
 }
@@ -2254,6 +2257,266 @@ func p9_read_stdin_all(mut dst: []mut u8) -> usize uses /io/stdin:ro {
     return total
 }
 
+struct CpuP9Conn {
+    Fd: i32,
+    RxLen: usize,
+    RxBuf: [32768]u8,
+    State: p9.ExportDirState,
+}
+
+var g_cpu_conns: [4]CpuP9Conn
+var g_cpu_resp: [32768]u8
+var g_cpu_http_req: [65536]u8
+var g_cpu_http_resp: [262144]u8
+
+func cpu_close_conn(idx: usize) uses /net:rw {
+    if g_cpu_conns[idx].Fd >= 0 {
+        net.close(g_cpu_conns[idx].Fd)
+        g_cpu_conns[idx].Fd = -1i32
+    }
+    g_cpu_conns[idx].RxLen = 0
+    p9.ExportDirInit(&mut g_cpu_conns[idx].State)
+}
+
+func cpu_service_p9(lfd: i32, root_dir: str, read_only: bool) -> bool uses /fs:rw, /net:rw, /clock:ro {
+    var did = false
+    for _ in 0usize..4 {
+        let cfd = net.accept_timeout(lfd, 0u32) ?? -1i32
+        if cfd < 0 { break }
+        var slot = -1i32
+        for i in 0usize..4 {
+            if g_cpu_conns[i].Fd < 0 { slot = i as i32; break }
+        }
+        if slot < 0 { net.close(cfd); break }
+        let idx = slot as usize
+        g_cpu_conns[idx].Fd = cfd
+        g_cpu_conns[idx].RxLen = 0
+        p9.ExportDirInit(&mut g_cpu_conns[idx].State)
+        did = true
+    }
+    for i in 0usize..4 {
+        let fd = g_cpu_conns[i].Fd
+        if fd < 0 { continue }
+        for _ in 0usize..16 {
+            let rx_len = g_cpu_conns[i].RxLen
+            if rx_len < 32768 {
+                let rr = net.try_read(fd, g_cpu_conns[i].RxBuf[rx_len..32768])
+                if rr.err == 0 {
+                    if rr.val == 0 {
+                        cpu_close_conn(i)
+                        break
+                    }
+                    g_cpu_conns[i].RxLen = rx_len + rr.val
+                } else if rr.err != 11 {
+                    cpu_close_conn(i)
+                    break
+                }
+            }
+            let avail = g_cpu_conns[i].RxLen
+            if avail < 4 { break }
+            var pos: usize = 0
+            let fsize_r = p9.GetU32(g_cpu_conns[i].RxBuf[0..avail], 0, &mut pos)
+            if fsize_r.err != 0 { cpu_close_conn(i); break }
+            let fsize = fsize_r.val as usize
+            if fsize < p9.P9_HDR_SIZE || fsize > 32768 { cpu_close_conn(i); break }
+            if avail < fsize { break }
+            let hr = p9.ExportDirHandleFrame(
+                root_dir,
+                read_only,
+                &mut g_cpu_conns[i].State,
+                g_cpu_conns[i].RxBuf[0..fsize],
+                g_cpu_resp[0..32768],
+            )
+            let rem = avail - fsize
+            for k in 0usize..rem {
+                g_cpu_conns[i].RxBuf[k] = g_cpu_conns[i].RxBuf[fsize + k]
+            }
+            g_cpu_conns[i].RxLen = rem
+            if hr.err == 0 && hr.val > 0 {
+                let wr = p9.WriteFrame(fd, g_cpu_resp[0..hr.val], 5000u32)
+                if wr.err != 0 { cpu_close_conn(i); break }
+            }
+            did = true
+        }
+    }
+    return did
+}
+
+func cpu_http_body(raw: []u8, mut status_out: &mut i32) -> []u8 {
+    *status_out = 0i32
+    var hdr_end = 0usize
+    var found = false
+    for i in 0usize..raw.len {
+        if i + 3 < raw.len && raw[i] == 13u8 && raw[i + 1] == 10u8 && raw[i + 2] == 13u8 && raw[i + 3] == 10u8 {
+            hdr_end = i + 4
+            found = true
+            break
+        }
+    }
+    if raw.len >= 12 && eq_bytes(raw[0..5], b"HTTP/") {
+        *status_out = (text.ParseInt(raw[9..12]) ?? 0i64) as i32
+    }
+    if !found { return b"" }
+    return raw[hdr_end..raw.len]
+}
+
+func run_cpu_cmd(
+    server_addr: str,
+    token: str,
+    mount_dir: str,
+    rw: bool,
+    isolation: str,
+    cmd_args: []str,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    if mount_dir.len == 0 || cmd_args.len == 0 {
+        eprintln("usage: k8d cpu --mount <dir> [--rw] [--server <addr>] [--token <tok>] [--dir <dir>] -- <cmd...>")
+        return 2
+    }
+    if server_addr.len == 0 {
+        eprintln("k8d cpu: no running server found (pass --server <addr> or run k8d up)")
+        return 1
+    }
+    var abs_mount_b: [512]u8
+    let abs_mount = absolutize_path(mount_dir, abs_mount_b[0..512])
+    if !fs.exists(abs_mount) {
+        eprintln("k8d cpu: mount directory does not exist: {}", abs_mount)
+        return 1
+    }
+    let lr = net.listen("127.0.0.1:0")
+    if lr.err != 0 || lr.val < 0 {
+        eprintln("k8d cpu: failed to bind ephemeral 9P listener (err={})", lr.err)
+        return 1
+    }
+    let lfd = lr.val
+    defer {
+        for i in 0usize..4 { cpu_close_conn(i) }
+        net.close(lfd)
+    }
+    let pr = net.local_port(lfd)
+    if pr.err != 0 || pr.val == 0u16 {
+        eprintln("k8d cpu: failed to query local port (err={})", pr.err)
+        return 1
+    }
+    for i in 0usize..4 {
+        g_cpu_conns[i].Fd = -1i32
+        g_cpu_conns[i].RxLen = 0
+        p9.ExportDirInit(&mut g_cpu_conns[i].State)
+    }
+
+    var nb: [16]u8
+    var maddr_b: [64]u8
+    var mp = b_copy(maddr_b[0..64], b"127.0.0.1:")
+    mp = mp + b_copy(maddr_b[mp..64], text.FormatU64(pr.val as u64, nb[0..16]) ?? b"0")
+    let maddr = maddr_b[0..mp]
+
+    var eff_iso = isolation
+    if eff_iso.len == 0 || eff_iso == "oci" || eff_iso == "auto" { eff_iso = "local" }
+
+    var w = json.JsonInit(g_req_buf.len)
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"apiVersion")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"kudanetes.io/v1alpha1")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"kind")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"Job")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"name")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"cpu-mount")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"isolation")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], eff_iso.as_bytes())
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"allowlist")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"*")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"p9_mount")
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"addr")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], maddr)
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"rw")
+    json.BoolVal(&mut w, g_req_buf[0..g_req_buf.len], rw)
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"steps")
+    json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"id")
+    json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], b"cpu")
+    json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"argv")
+    json.ArrBegin(&mut w, g_req_buf[0..g_req_buf.len])
+    for i in 0usize..cmd_args.len {
+        json.StrVal(&mut w, g_req_buf[0..g_req_buf.len], cmd_args[i].as_bytes())
+    }
+    json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ArrEnd(&mut w, g_req_buf[0..g_req_buf.len])
+    json.ObjEnd(&mut w, g_req_buf[0..g_req_buf.len])
+
+    // Submit synchronously over a non-blocking read loop while serving ExportDir
+    // frames in the same single process — 100% deadlock-free, zero threads.
+    let cfd_r = net.dial_timeout(server_addr, 5000u32)
+    if cfd_r.err != 0 || cfd_r.val < 0 {
+        eprintln("k8d cpu: failed to connect to server {}", server_addr)
+        return 1
+    }
+    let hfd = cfd_r.val
+    defer net.close(hfd)
+
+    var cl_b: [32]u8
+    let cl_s = text.FormatU64(w.pos as u64, cl_b[0..32]) ?? b"0"
+    var hp = b_copy(g_cpu_http_req[0..g_cpu_http_req.len], b"POST /api/v1/jobs/submit HTTP/1.1\r\nHost: ")
+    hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], server_addr.as_bytes())
+    hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], b"\r\nContent-Type: application/json\r\nContent-Length: ")
+    hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], cl_s)
+    if token.len > 0 {
+        hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], b"\r\nX-Kudanetes-Token: ")
+        hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], token.as_bytes())
+    }
+    hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], b"\r\nConnection: close\r\n\r\n")
+    hp = hp + b_copy(g_cpu_http_req[hp..g_cpu_http_req.len], g_req_buf[0..w.pos])
+    let wn = net.write_timeout(hfd, g_cpu_http_req[0..hp], 5000u32) ?? 0usize
+    if wn != hp {
+        eprintln("k8d cpu: failed to send job request")
+        return 1
+    }
+
+    var hlen = 0usize
+    var eof = false
+    for _ in 0usize..12000 {
+        let did_p9 = cpu_service_p9(lfd, abs_mount, !rw)
+        if hlen < g_cpu_http_resp.len {
+            let rr = net.try_read(hfd, g_cpu_http_resp[hlen..g_cpu_http_resp.len])
+            if rr.err == 0 {
+                if rr.val == 0 { eof = true; break }
+                hlen = hlen + rr.val
+            } else if rr.err != 11 {
+                eof = true
+                break
+            }
+        } else {
+            break
+        }
+        if !did_p9 { clock.sleep_ms(5u32) }
+    }
+    if !eof && hlen == 0 {
+        eprintln("k8d cpu: timed out waiting for job completion")
+        return 124
+    }
+    var http_st = 0i32
+    let resp = cpu_http_body(g_cpu_http_resp[0..hlen], &mut http_st)
+    if http_st < 200 || http_st >= 300 {
+        eprintln("k8d cpu: server returned status={} {}", http_st, str.from_bytes(resp))
+        return 1
+    }
+    let sf = json.Field(resp, b"stdout")
+    if sf.err == 0 && sf.val.end - sf.val.start >= 2 {
+        let raw_so = resp[sf.val.start + 1..sf.val.end - 1]
+        let sn = unescape_json_slice(raw_so, g_exec_out[0..g_exec_out.len])
+        if sn > 0 { print("{}", str.from_bytes(g_exec_out[0..sn])) }
+    }
+    let stf = json.Field(resp, b"status")
+    if stf.err == 0 && stf.val.end - stf.val.start >= 2 {
+        if eq_bytes(resp[stf.val.start + 1..stf.val.end - 1], b"ok") {
+            return 0
+        }
+    }
+    return 1
+}
+
 func run_9p_cmd(
     dir: str,
     p9_addr_arg: str,
@@ -2418,7 +2681,7 @@ func run_9p_cmd(
 func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cron|secret|image|9p|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|image|9p|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -2426,7 +2689,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         return cluster.RunCellExecChild(argc)
     }
     if sub == "version" || sub == "--version" || sub == "-v" {
-        println("kudanetes v{} (k8d, pure-kuda 0.18.0, deltadb v0.6.0)", K8D_VERSION)
+        println("kudanetes v{} (k8d, pure-kuda 0.20.0, deltadb v0.6.0)", K8D_VERSION)
         return 0
     }
     if sub == "egress-call" {
@@ -2492,6 +2755,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_path = ""
     var from_env_arg = ""
     var ns_arg = "default"
+    var mount_dir_arg = ""
+    var rw_flag = false
     var saw_dashdash = false
     var iso_set = false
     var pos_args: [32]str
@@ -2606,6 +2871,23 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             i = i + 1
             if i >= argc { return 2 }
             ttl_sec_arg = text.ParseInt(os.argv(i).as_bytes()) ?? 3600i64
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--mount" {
+            i = i + 1
+            if i >= argc { return 2 }
+            mount_dir_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && str.starts_with(arg, "--mount=") {
+            mount_dir_arg = str.slice(arg, 8, arg.len)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--rw" {
+            rw_flag = true
             i = i + 1
             continue
         }
@@ -2883,6 +3165,11 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
             up9p = up9p + b_copy(up_p9_addr_b[up9p..160], up_p9_sock.as_bytes())
             eff_p9 = str.from_bytes(up_p9_addr_b[0..up9p])
         }
+        var up_fact_sock_b: [512]u8
+        let up_fact_sock = join_dir(up_abs, b".k8d/factotum.sock", up_fact_sock_b[0..512])
+        if up_fact_sock.len > 0 && up_fact_sock.len < 104 {
+            cluster.SetServerFactotumSock(up_fact_sock)
+        }
         if eff_p9.len > 0 {
             cluster.SetServerP9Addr(eff_p9)
         }
@@ -3023,6 +3310,12 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         return run_quick_job(cdir, &mut t_run, server_addr, token, image_arg, run_iso, allowlist_arg, budget_arg, pos_args[0..pos_cnt], run_ms)
     }
 
+    if sub == "cpu" {
+        var cpu_iso = ""
+        if iso_set { cpu_iso = isolation }
+        return run_cpu_cmd(server_addr, token, mount_dir_arg, rw_flag, cpu_iso, pos_args[0..pos_cnt])
+    }
+
     if sub == "9p" {
         return run_9p_cmd(dir, p9_addr_arg, pos_args[0..pos_cnt])
     }
@@ -3031,6 +3324,13 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         let eff_listen = expand_listen_pod_ip(listen, use_pod_ip)
         if p9_addr_arg.len > 0 {
             cluster.SetServerP9Addr(p9_addr_arg)
+        }
+        var srv_abs_b: [512]u8
+        let srv_abs = absolutize_path(dir, srv_abs_b[0..512])
+        var srv_fact_sock_b: [512]u8
+        let srv_fact_sock = join_dir(srv_abs, b".k8d/factotum.sock", srv_fact_sock_b[0..512])
+        if srv_fact_sock.len > 0 && srv_fact_sock.len < 104 {
+            cluster.SetServerFactotumSock(srv_fact_sock)
         }
         if ss_peers_spec.len > 0 {
             var eff_pod = pod_name

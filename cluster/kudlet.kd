@@ -865,7 +865,9 @@ func ExecInActorWithSecrets(
         }
     } else if eff_iso == "sealed" {
         ran_special = true
+        let _ = FactotumLoadActiveVault(t)
         eff_rc = ExecViaSealedCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+        FactotumClearActiveVault()
     } else if eff_iso == "cell" {
         ran_special = true
         eff_rc = ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
