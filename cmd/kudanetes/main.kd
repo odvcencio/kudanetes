@@ -6,13 +6,14 @@ import (
     kudanetes.cluster
     std.env
     std.fs as stdfs
+    std.hex
     std.json
     std.plan9 as p9
     std.text
     std.url
 )
 
-const K8D_VERSION: str = "0.17.0"
+const K8D_VERSION: str = "0.18.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -387,7 +388,7 @@ func probe_healthz_fast(addr: str) -> bool uses /net:rw, /clock:ro {
     let rn = net.read_timeout(fd, resp_b[0..512], 150u32) ?? 0usize
     net.close(fd)
     if rn < 12 { return false }
-    return eq_bytes(resp_b[9..12], b"200")
+    return eq_bytes(resp_b[9..12], b"200") || eq_bytes(resp_b[9..12], b"426")
 }
 
 func try_discover_local_endpoint(dir: str, mut dst: []mut u8) -> usize uses /fs:ro, /net:rw, /clock:ro {
@@ -409,7 +410,7 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
         sub == "backup" || sub == "restore" || sub == "exec" ||
         sub == "cron" || sub == "artifacts" || sub == "secret" ||
-        sub == "vault" || sub == "rollout"
+        sub == "vault" || sub == "rollout" || sub == "ca"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -518,6 +519,8 @@ func run_up_detached(
     tok_path_disp: str,
     node_num: u64,
     peers: []str,
+    mtls_only: bool,
+    no_mtls: bool,
 ) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
     var abs_dir_b: [512]u8
     let abs_dir = absolutize_path(dir, abs_dir_b[0..512])
@@ -549,7 +552,7 @@ func run_up_detached(
 
     var nb: [32]u8
     let nn_s = str.from_bytes(text.FormatI64(node_num as i64, nb[0..32]) ?? b"1")
-    var cargs: [24]str
+    var cargs: [28]str
     var ac = 0usize
     cargs[ac] = "server"; ac = ac + 1
     cargs[ac] = "--dir"; ac = ac + 1
@@ -558,12 +561,14 @@ func run_up_detached(
     cargs[ac] = eff_listen; ac = ac + 1
     cargs[ac] = "--node-num"; ac = ac + 1
     cargs[ac] = nn_s; ac = ac + 1
-    if p9_addr.len > 0 && ac + 2 <= 24 {
+    if mtls_only { cargs[ac] = "--mtls-only"; ac = ac + 1 }
+    if no_mtls { cargs[ac] = "--no-mtls"; ac = ac + 1 }
+    if p9_addr.len > 0 && ac + 2 <= 28 {
         cargs[ac] = "--p9"; ac = ac + 1
         cargs[ac] = p9_addr; ac = ac + 1
     }
     for pi in 0usize..peers.len {
-        if ac + 2 <= 24 {
+        if ac + 2 <= 28 {
             cargs[ac] = "--peer"; ac = ac + 1
             cargs[ac] = peers[pi]; ac = ac + 1
         }
@@ -3084,6 +3089,16 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     var mesh_addr_arg = "127.0.0.1:7900"
     var msg_arg = "ping"
     var count_arg = 0i64
+    var mtls_only_flag = false
+    var no_mtls_flag = false
+    var client_ca_arg = ""
+    var ca_arg = ""
+    var cert_arg = ""
+    var key_arg = ""
+    var san_arg = ""
+    var out_dir_arg = ""
+    var ca_client_flag = false
+    var ca_server_flag = false
     var saw_dashdash = false
     var iso_set = false
     var pos_args: [32]str
@@ -3324,6 +3339,68 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             i = i + 1
             continue
         }
+        if flags && arg == "--mtls-only" {
+            mtls_only_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--no-mtls" {
+            no_mtls_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--client" {
+            ca_client_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--server-cert" {
+            ca_server_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--client-ca" {
+            i = i + 1
+            if i >= argc { return 2 }
+            client_ca_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--ca" {
+            i = i + 1
+            if i >= argc { return 2 }
+            ca_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--cert" {
+            i = i + 1
+            if i >= argc { return 2 }
+            cert_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--key" {
+            i = i + 1
+            if i >= argc { return 2 }
+            key_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--san" {
+            i = i + 1
+            if i >= argc { return 2 }
+            san_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--out-dir" {
+            i = i + 1
+            if i >= argc { return 2 }
+            out_dir_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
         if flags && arg == "--p9" {
             i = i + 1
             if i >= argc { return 2 }
@@ -3368,9 +3445,14 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             if i >= argc { return 2 }
             ss_peers_spec = os.argv(i) }
         else if flags && arg == "--server" {
-            i = i + 1
-            if i >= argc { return 2 }
-            server_addr = os.argv(i) }
+            if sub == "ca" && (i + 1 >= argc || str.starts_with(os.argv(i + 1), "-")) {
+                ca_server_flag = true
+            } else {
+                i = i + 1
+                if i >= argc { return 2 }
+                server_addr = os.argv(i)
+            }
+        }
         else if flags && arg == "--node-id" {
             i = i + 1
             if i >= argc { return 2 }
@@ -3489,6 +3571,18 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             if elen > 0 { server_addr = str.from_bytes(g_auto_ep[0..elen]) }
         }
     }
+    if ca_arg.len > 0 || cert_arg.len > 0 || key_arg.len > 0 {
+        if ca_arg.len == 0 || cert_arg.len == 0 || key_arg.len == 0 {
+            eprintln("k8d: --ca, --cert, and --key must all be supplied together")
+            return 2
+        }
+        if !cluster.SetClientMtlsFiles(ca_arg, cert_arg, key_arg) {
+            eprintln("k8d: failed to load client mTLS credentials")
+            return 1
+        }
+    } else if !no_mtls_flag && sub != "up" && sub != "server" && sub != "serve" && sub != "agent" && sub != "ingress" && sub != "mesh" && sub != "init" && sub != "down" && sub != "version" && sub != "help" && sub != "--help" && sub != "-h" {
+        let _ = cluster.SetClientMtlsDir(dir)
+    }
     if pod_name.len == 0 {
         let env_pod = os.env("POD_NAME") ?? ""
         if env_pod.len > 0 { pod_name = env_pod }
@@ -3585,7 +3679,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         }
         write_endpoint_file(dir, eff_listen)
         if detach_mode {
-            return run_up_detached(dir, eff_listen, eff_iso, eff_tok, tok_path_disp, node_num, peers[0..peer_cnt])
+            return run_up_detached(dir, eff_listen, eff_iso, eff_tok, tok_path_disp, node_num, peers[0..peer_cnt], mtls_only_flag, no_mtls_flag)
         }
         var up_abs_b: [512]u8
         let up_abs = absolutize_path(dir, up_abs_b[0..512])
@@ -3621,6 +3715,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         println("                   k8d run -- /bin/echo hello-anti-k8s")
         println("                   k8d ps")
         println("============================================================")
+        cluster.SetServerMtlsOnly(mtls_only_flag)
+        cluster.SetServerNoMtls(no_mtls_flag)
         cluster.InitRaftWithAddr(node_num, eff_listen, eff_tok, peers[0..peer_cnt])
         return cluster.ServeHTTP(cdir, eff_listen)
     }
@@ -3770,7 +3866,167 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         if ing_up.len == 0 { ing_up = "127.0.0.1:6443" }
         var ing_p9 = p9_sock_arg
         if ing_p9.len == 0 { ing_p9 = p9_addr_arg }
-        return cluster.ServeTlsIngress(ing_listen, ing_up, cn_arg, rpm_arg, cert_out_arg, ing_p9, factotum_sock_arg, max_conns_arg)
+        var ica_b: [512]u8
+        var ing_client_ca = client_ca_arg
+        if ing_client_ca.len == 0 && !no_mtls_flag {
+            let ica_p = join_dir(dir, b".k8d/pki/ca.pem", ica_b[0..512])
+            if fs.exists(ica_p) { ing_client_ca = ica_p }
+        }
+        return cluster.ServeTlsIngress(ing_listen, ing_up, cn_arg, rpm_arg, cert_out_arg, ing_p9, factotum_sock_arg, ing_client_ca, no_mtls_flag, max_conns_arg)
+    }
+
+    if sub == "ca" {
+        if pos_cnt == 0 {
+            eprintln("usage: k8d ca <status|cert|issue> [--cn <name>] [--san <dns>] [--client] [--server-cert] [--out-dir <dir>] [--dir <dir>] [--server <addr>] [--token <tok>] [--format json]")
+            return 2
+        }
+        let cop = pos_args[0]
+        var st = 0i32
+        if cop == "status" {
+            if server_addr.len > 0 {
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/ca/status", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+                if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+                if st >= 200 && st < 300 { return 0 }
+                return 1
+            }
+            if !cluster.EnsureClusterPKI(cdir) {
+                eprintln("k8d ca status: failed to initialize PKI")
+                return 1
+            }
+            let wn = cluster.WriteCaStatusJSON(false, b"", g_out[0..1024])
+            println("{}", str.from_bytes(g_out[0..wn]))
+            return 0
+        }
+        if cop == "cert" {
+            if server_addr.len > 0 {
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", b"/api/v1/ca/cert", token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+                if rn > 0 { print("{}", str.from_bytes(g_out[0..rn])) }
+                if st >= 200 && st < 300 { return 0 }
+                return 1
+            }
+            if !cluster.EnsureClusterPKI(cdir) {
+                eprintln("k8d ca cert: failed to initialize PKI")
+                return 1
+            }
+            print("{}", str.from_bytes(cluster.PkiCaPem()))
+            return 0
+        }
+        if cop == "issue" {
+            var eff_cn = cn_arg
+            if eff_cn == "localhost" && pos_cnt > 1 { eff_cn = pos_args[1] }
+            var eff_san = san_arg
+            if eff_san.len == 0 { eff_san = eff_cn }
+            let want_srv = ca_server_flag
+            var want_cli = ca_client_flag
+            if !want_srv && !want_cli { want_cli = true }
+            if server_addr.len > 0 {
+                var bw = json.JsonInit(1024)
+                json.ObjBegin(&mut bw, g_doc[0..1024])
+                json.Key(&mut bw, g_doc[0..1024], b"cn")
+                json.StrVal(&mut bw, g_doc[0..1024], eff_cn.as_bytes())
+                json.Key(&mut bw, g_doc[0..1024], b"san")
+                json.StrVal(&mut bw, g_doc[0..1024], eff_san.as_bytes())
+                json.Key(&mut bw, g_doc[0..1024], b"server")
+                json.BoolVal(&mut bw, g_doc[0..1024], want_srv)
+                json.Key(&mut bw, g_doc[0..1024], b"client")
+                json.BoolVal(&mut bw, g_doc[0..1024], want_cli)
+                json.ObjEnd(&mut bw, g_doc[0..1024])
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/ca/issue", token.as_bytes(), b"application/json", g_doc[0..bw.pos], g_out[0..g_out.len], &mut st)
+                if st < 200 || st >= 300 {
+                    if rn > 0 { eprintln("{}", str.from_bytes(g_out[0..rn])) }
+                    return 1
+                }
+                if out_dir_arg.len > 0 {
+                    let _ = stdfs.EnsureDir(out_dir_arg)
+                    let cp_raw = j_str_cli(g_out[0..rn], b"cert_pem")
+                    let kh_raw = j_str_cli(g_out[0..rn], b"key_hex")
+                    if cp_raw.len == 0 || kh_raw.len == 0 {
+                        eprintln("k8d ca issue: malformed response")
+                        return 1
+                    }
+                    var cp_b: [4096]u8
+                    var cp_n = 0usize
+                    var si = 0usize
+                    while si < cp_raw.len && cp_n < 4096 {
+                        if cp_raw[si] == 92u8 && si + 1 < cp_raw.len {
+                            let nxt = cp_raw[si + 1]
+                            if nxt == 110u8 { cp_b[cp_n] = 10u8; cp_n = cp_n + 1; si = si + 2; continue }
+                            if nxt == 114u8 { cp_b[cp_n] = 13u8; cp_n = cp_n + 1; si = si + 2; continue }
+                        }
+                        cp_b[cp_n] = cp_raw[si]
+                        cp_n = cp_n + 1
+                        si = si + 1
+                    }
+                    var p1: [512]u8
+                    var p2: [512]u8
+                    var fn1: [260]u8
+                    var fn2: [260]u8
+                    var fn1_p = b_copy(fn1[0..260], eff_cn.as_bytes())
+                    fn1_p = fn1_p + b_copy(fn1[fn1_p..260], b".crt")
+                    var fn2_p = b_copy(fn2[0..260], eff_cn.as_bytes())
+                    fn2_p = fn2_p + b_copy(fn2[fn2_p..260], b".key")
+                    let crt_path = join_dir(out_dir_arg, fn1[0..fn1_p], p1[0..512])
+                    let key_path = join_dir(out_dir_arg, fn2[0..fn2_p], p2[0..512])
+                    let _ = stdfs.WriteFileAtomic(crt_path, cp_b[0..cp_n])
+                    let _ = fs.chmod(crt_path, 0o644u32)
+                    let _ = stdfs.WriteFileAtomic(key_path, kh_raw)
+                    let _ = fs.chmod(key_path, 0o600u32)
+                    println("issued cert={} key={}", crt_path, key_path)
+                    return 0
+                }
+                println("{}", str.from_bytes(g_out[0..rn]))
+                return 0
+            }
+            if !cluster.EnsureClusterPKI(cdir) {
+                eprintln("k8d ca issue: failed to initialize PKI")
+                return 1
+            }
+            var lpem: [4096]u8
+            var lkey: [32]u8
+            let now_s = ((clock.wall_ns() / 1000000u64) as i64) / 1000i64
+            let pn = cluster.PkiIssueLeafCert(eff_cn.as_bytes(), eff_san.as_bytes(), want_srv, want_cli, now_s, lpem[0..4096], lkey[0..32])
+            if pn == 0 {
+                eprintln("k8d ca issue: failed to issue leaf cert")
+                return 1
+            }
+            var kh: [64]u8
+            let _ = hex.Encode(lkey[0..32], kh[0..64])
+            for zi in 0usize..32 { lkey[zi] = 0u8 }
+            if out_dir_arg.len > 0 {
+                let _ = stdfs.EnsureDir(out_dir_arg)
+                var p1: [512]u8
+                var p2: [512]u8
+                var fn1: [260]u8
+                var fn2: [260]u8
+                var fn1_p = b_copy(fn1[0..260], eff_cn.as_bytes())
+                fn1_p = fn1_p + b_copy(fn1[fn1_p..260], b".crt")
+                var fn2_p = b_copy(fn2[0..260], eff_cn.as_bytes())
+                fn2_p = fn2_p + b_copy(fn2[fn2_p..260], b".key")
+                let crt_path = join_dir(out_dir_arg, fn1[0..fn1_p], p1[0..512])
+                let key_path = join_dir(out_dir_arg, fn2[0..fn2_p], p2[0..512])
+                let _ = stdfs.WriteFileAtomic(crt_path, lpem[0..pn])
+                let _ = fs.chmod(crt_path, 0o644u32)
+                let _ = stdfs.WriteFileAtomic(key_path, kh[0..64])
+                let _ = fs.chmod(key_path, 0o600u32)
+                for zi in 0usize..64 { kh[zi] = 0u8 }
+                println("issued cert={} key={}", crt_path, key_path)
+                return 0
+            }
+            var iw = json.JsonInit(g_out.len)
+            json.ObjBegin(&mut iw, g_out[0..g_out.len])
+            json.Key(&mut iw, g_out[0..g_out.len], b"cn")
+            json.StrVal(&mut iw, g_out[0..g_out.len], eff_cn.as_bytes())
+            json.Key(&mut iw, g_out[0..g_out.len], b"cert_pem")
+            json.StrVal(&mut iw, g_out[0..g_out.len], lpem[0..pn])
+            json.Key(&mut iw, g_out[0..g_out.len], b"key_hex")
+            json.StrVal(&mut iw, g_out[0..g_out.len], kh[0..64])
+            json.ObjEnd(&mut iw, g_out[0..g_out.len])
+            for zi in 0usize..64 { kh[zi] = 0u8 }
+            println("{}", str.from_bytes(g_out[0..iw.pos]))
+            return 0
+        }
+        eprintln("usage: k8d ca <status|cert|issue> [options]")
+        return 2
     }
 
     if sub == "mesh" {
@@ -3828,6 +4084,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             if eff_pod.len == 0 { eff_pod = "k8d-server-0" }
             let _ = parse_statefulset_peers(ss_peers_spec, eff_pod, &mut node_num, peers[0..8], &mut peer_cnt)
         }
+        cluster.SetServerMtlsOnly(mtls_only_flag)
+        cluster.SetServerNoMtls(no_mtls_flag)
         cluster.InitRaftWithAddr(node_num, eff_listen, token, peers[0..peer_cnt])
         return cluster.ServeHTTP(cdir, eff_listen)
     }

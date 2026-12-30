@@ -642,7 +642,7 @@ func ExecInActorWithSecrets(
     sec_vals: []str,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *out_len = 0
     if argv.len == 0 { return 1 }
     let arow = FindRowByKey(t.Actors, actor_id)
@@ -918,7 +918,7 @@ func ExecInActor(
     egress_host: []u8,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var empty_s: [1]str
     return ExecInActorWithSecrets(cluster_dir, t, actor_id, argv, cost_micros, egress_host, empty_s[0..0], empty_s[0..0], out_buf, out_len)
 }
@@ -940,7 +940,7 @@ func exec_remote_agent(
     env_extras: []str,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:ro, /net:rw, /clock:ro {
+) -> i32 uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     // Push checkpoint bundle to agent CAS before exec when present.
     if ckpt.len == 64 {
         var bp: [512]u8
@@ -1039,7 +1039,7 @@ func exec_remote_agent(
     return ec
 }
 
-func pull_remote_checkpoint(cluster_dir: str, t: &mut Tables, node_addr: str, actor_id: []u8, now_ms: i64, mut dig_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro {
+func pull_remote_checkpoint(cluster_dir: str, t: &mut Tables, node_addr: str, actor_id: []u8, now_ms: i64, mut dig_out: []mut u8) -> usize uses /fs:rw, /net:rw, /clock:ro, /rand:ro {
     var qpath: [160]u8
     var qp = c_copy(qpath[0..160], b"/kudlet/v1/checkpoint?actor_id=")
     qp = qp + c_copy(qpath[qp..160], actor_id)

@@ -724,7 +724,7 @@ func exec_via_runsc_gvisor(
     airgap: bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *out_len = 0
     let runsc_bin = find_runsc_bin()
     if runsc_bin.len == 0 {
@@ -762,7 +762,7 @@ func session_cid_path(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> st
     return c_join(base, ".sess.cid", dst)
 }
 
-func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func StartActorSession(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return -1 }
     var cid_path_b: [512]u8
@@ -885,7 +885,7 @@ func ExecActorSession(
     now_ms: i64,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *out_len = 0
     if argv.len == 0 { return 1 }
     let arow = FindRowByKey(t.Actors, actor_id)

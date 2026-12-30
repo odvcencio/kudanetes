@@ -6,11 +6,25 @@ pkg cluster
 import (
     std.http
     std.json
+    std.tls
 )
 
 var g_cli_hdrs: [4096]u8
+var g_cli_req_hdr: [4096]u8
 var g_cli_resp: [2162688]u8
 var g_cli_resp_hdr_len: usize = 0
+var g_cli_tls: tls.Conn
+var g_cli_mtls_enabled: bool = false
+var g_cli_ca_pem: [4096]u8
+var g_cli_ca_pem_len: usize = 0
+var g_cli_cert_der: [4096]u8
+var g_cli_cert_der_len: usize = 0
+var g_cli_key_priv32: [32]u8
+var g_cli_pem_tmp: [4096]u8
+var g_cli_p1: [512]u8
+var g_cli_p2: [512]u8
+var g_cli_p3: [512]u8
+var g_cli_p4: [512]u8
 var g_agent_req: [2162688]u8
 var g_agent_resp: [2162688]u8
 var g_agent_out: [65536]u8
@@ -78,7 +92,7 @@ func fail_pending_local_job(agent_dir: str, aid: []u8, msg: []u8) uses /fs:rw {
     let _ = fs.write_file(rc_path, b"1")
 }
 
-func tick_pending_pulls(agent_dir: str, server_addr: str, token: str) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func tick_pending_pulls(agent_dir: str, server_addr: str, token: str) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     for i in 0usize..4 {
         if !g_pend_pulls[i].Active { continue }
         let aid = g_pend_pulls[i].ActorID[0..g_pend_pulls[i].ActorIDLen]
@@ -103,7 +117,150 @@ func tick_pending_pulls(agent_dir: str, server_addr: str, token: str) uses /fs:r
     }
 }
 
-// HttpCallWithHeadersTimeout performs a single HTTP/1.1 request via std.http.Do
+func ClearClientMtls() {
+    zero_slice(g_cli_key_priv32[0..32])
+    g_cli_ca_pem_len = 0
+    g_cli_cert_der_len = 0
+    g_cli_mtls_enabled = false
+}
+
+func ClientMtlsEnabled() -> bool {
+    return g_cli_mtls_enabled
+}
+
+func SetClientMtlsFiles(ca_pem_path: str, cert_pem_path: str, key_path: str) -> bool uses /fs:ro {
+    ClearClientMtls()
+    let can = read_file_bytes(ca_pem_path, g_cli_ca_pem[0..g_cli_ca_pem.len])
+    let cpn = read_file_bytes(cert_pem_path, g_cli_pem_tmp[0..g_cli_pem_tmp.len])
+    if can <= 0 || cpn <= 0 { return false }
+    let cdl = pki_pem_to_der(g_cli_pem_tmp[0..cpn as usize], g_cli_cert_der[0..g_cli_cert_der.len])
+    if cdl == 0 { return false }
+    if !pki_read_key32(key_path, g_cli_key_priv32[0..32]) {
+        ClearClientMtls()
+        return false
+    }
+    g_cli_ca_pem_len = can as usize
+    g_cli_cert_der_len = cdl
+    g_cli_mtls_enabled = true
+    return true
+}
+
+func SetClientMtlsDir(dir: str) -> bool uses /fs:ro {
+    let kdir = DeriveK8dDir(dir, g_cli_p1[0..512])
+    let pki_dir = c_join(kdir, "pki", g_cli_p2[0..512])
+    let ca_p = c_join(pki_dir, "ca.pem", g_cli_p3[0..512])
+    let crt_p = c_join(pki_dir, "client.crt", g_cli_p4[0..512])
+    var kp: [512]u8
+    let key_p = c_join(pki_dir, "client.key", kp[0..512])
+    if !fs.exists(ca_p) || !fs.exists(crt_p) || !fs.exists(key_p) {
+        return false
+    }
+    return SetClientMtlsFiles(ca_p, crt_p, key_p)
+}
+
+func cli_tls_write_all(fd: i32, data: []u8) -> bool uses /net:rw, /clock:ro {
+    var off = 0usize
+    while off < data.len {
+        var end = off + 16384usize
+        if end > data.len { end = data.len }
+        let wr = tls.Write(&mut g_cli_tls, fd, data[off..end])
+        if wr.err != 0 { return false }
+        off = end
+    }
+    return true
+}
+
+func cli_tls_do(
+    host_port: str,
+    method: []u8,
+    path: []u8,
+    extra_hdrs: []u8,
+    body: []u8,
+    mut resp_body: []mut u8,
+    mut status_out: &mut i32,
+    timeout_ms: u32,
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
+    if !g_cli_mtls_enabled { return 0 }
+    let fd = net.dial_timeout(host_port, timeout_ms) ?? -1i32
+    if fd < 0 { return 0 }
+    let hr = tls.ConnectHybridMtls(
+        &mut g_cli_tls,
+        fd,
+        b"localhost",
+        g_cli_ca_pem[0..g_cli_ca_pem_len],
+        g_cli_cert_der[0..g_cli_cert_der_len],
+        g_cli_key_priv32[0..32],
+        timeout_ms,
+    )
+    if hr.err != 0 {
+        net.close(fd)
+        return 0
+    }
+    var nb: [32]u8
+    var p = c_copy(g_cli_req_hdr[0..4096], method)
+    p = p + c_copy(g_cli_req_hdr[p..4096], b" ")
+    p = p + c_copy(g_cli_req_hdr[p..4096], path)
+    p = p + c_copy(g_cli_req_hdr[p..4096], b" HTTP/1.1\r\nHost: ")
+    p = p + c_copy(g_cli_req_hdr[p..4096], host_port.as_bytes())
+    p = p + c_copy(g_cli_req_hdr[p..4096], b"\r\n")
+    if extra_hdrs.len > 0 {
+        p = p + c_copy(g_cli_req_hdr[p..4096], extra_hdrs)
+    }
+    if body.len > 0 {
+        p = p + c_copy(g_cli_req_hdr[p..4096], b"Content-Length: ")
+        p = p + c_copy(g_cli_req_hdr[p..4096], fmt_u64(body.len as u64, nb[0..32]))
+        p = p + c_copy(g_cli_req_hdr[p..4096], b"\r\n")
+    }
+    p = p + c_copy(g_cli_req_hdr[p..4096], b"Connection: close\r\n\r\n")
+    var ok = cli_tls_write_all(fd, g_cli_req_hdr[0..p])
+    if ok && body.len > 0 {
+        ok = cli_tls_write_all(fd, body)
+    }
+    if !ok {
+        tls.Close(&mut g_cli_tls, fd)
+        net.close(fd)
+        return 0
+    }
+    var total = 0usize
+    var hdr_end = -1i64
+    var cl = 0usize
+    var has_cl = false
+    while total < g_cli_resp.len {
+        let rr = tls.Read(&mut g_cli_tls, fd, g_cli_resp[total..g_cli_resp.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        total = total + rr.val
+        if hdr_end < 0 {
+            let he = reg_find_sub(g_cli_resp[0..total], b"\r\n\r\n")
+            if he >= 0 {
+                hdr_end = he + 4i64
+                cl = ing_parse_content_length(g_cli_resp[0..hdr_end as usize])
+                has_cl = reg_find_sub(g_cli_resp[0..hdr_end as usize], b"Content-Length:") >= 0 ||
+                    reg_find_sub(g_cli_resp[0..hdr_end as usize], b"content-length:") >= 0
+            }
+        }
+        if hdr_end >= 0 && has_cl && total >= (hdr_end as usize) + cl {
+            break
+        }
+    }
+    tls.Close(&mut g_cli_tls, fd)
+    net.close(fd)
+    if hdr_end < 0 || total < 12 { return 0 }
+    var st = 0i32
+    for i in 9usize..12 {
+        let b = g_cli_resp[i]
+        if b < 48u8 || b > 57u8 { return 0 }
+        st = st * 10i32 + ((b - 48u8) as i32)
+    }
+    *status_out = st
+    g_cli_resp_hdr_len = hdr_end as usize
+    var body_end = total
+    if has_cl && (hdr_end as usize) + cl < body_end {
+        body_end = (hdr_end as usize) + cl
+    }
+    return c_copy(resp_body, g_cli_resp[hdr_end as usize..body_end])
+}
+
+// HttpCallWithHeadersTimeout performs a single HTTP/1.1 or Hybrid PQ mTLS request
 // with Connection: close, optional X-Kudanetes-Token auth, and extra CRLF-terminated headers.
 func HttpCallWithHeadersTimeout(
     addr: str,
@@ -116,7 +273,7 @@ func HttpCallWithHeadersTimeout(
     mut resp_body: []mut u8,
     mut status_out: &mut i32,
     timeout_ms: u32,
-) -> usize uses /net:rw, /clock:ro {
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
     *status_out = 0
     g_cli_resp_hdr_len = 0
     var p = 0usize
@@ -132,6 +289,13 @@ func HttpCallWithHeadersTimeout(
     }
     if extra_headers.len > 0 {
         p = p + c_copy(g_cli_hdrs[p..g_cli_hdrs.len], extra_headers)
+    }
+    let is_https = str.starts_with(addr, "https://")
+    if is_https || g_cli_mtls_enabled {
+        var hp = addr
+        if is_https { hp = str.slice(addr, 8, addr.len) }
+        else if str.starts_with(addr, "http://") { hp = str.slice(addr, 7, addr.len) }
+        return cli_tls_do(hp, method, path, g_cli_hdrs[0..p], body, resp_body, status_out, timeout_ms)
     }
     let res = http.Do(addr, method, path, g_cli_hdrs[0..p], body, g_cli_resp[0..g_cli_resp.len], timeout_ms)
     if res.err != 0 {
@@ -152,7 +316,7 @@ func HttpCallWithHeaders(
     body: []u8,
     mut resp_body: []mut u8,
     mut status_out: &mut i32,
-) -> usize uses /net:rw, /clock:ro {
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
     return HttpCallWithHeadersTimeout(addr, method, path, token, content_type, extra_headers, body, resp_body, status_out, 8000u32)
 }
 
@@ -176,7 +340,7 @@ func HttpCall(
     body: []u8,
     mut resp_body: []mut u8,
     mut status_out: &mut i32,
-) -> usize uses /net:rw, /clock:ro {
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
     return HttpCallWithHeaders(addr, method, path, token, content_type, b"", body, resp_body, status_out)
 }
 
@@ -185,7 +349,9 @@ func parse_redirect_url(raw_val: []u8, mut addr_out: []mut u8, mut addr_len: &mu
     *path_len = 0
     var val = trim_ws_slice(raw_val)
     if val.len == 0 { return false }
-    if val.len >= 7 && c_eq(val[0..7], b"http://") {
+    if val.len >= 8 && c_eq(val[0..8], b"https://") {
+        val = val[8..val.len]
+    } else if val.len >= 7 && c_eq(val[0..7], b"http://") {
         val = val[7..val.len]
     }
     var slash = val.len
@@ -212,7 +378,7 @@ func HttpCallFollowRedirect(
     body: []u8,
     mut resp_body: []mut u8,
     mut status_out: &mut i32,
-) -> usize uses /net:rw, /clock:ro {
+) -> usize uses /net:rw, /clock:ro, /rand:ro {
     let rn = HttpCallWithHeaders(addr, method, path, token, content_type, b"", body, resp_body, status_out)
     if *status_out == 307 {
         var loc: [640]u8
@@ -346,7 +512,7 @@ func ServeAgent(
     isolation: str,
     capacity: i64,
     token: str,
-) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var no_peers: [1]str
     InitRaft(2u64, token, no_peers[0..0])
     let _ = fs.mkdir_all(agent_dir)
@@ -413,7 +579,7 @@ func ServeAgent(
         let req = req_opt.unwrap_or(http.Request.{})
         let ps = str.from_bytes(http.StripQuery(req.target))
         if ps == "/healthz" {
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.17.0\"}")
+            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true,\"role\":\"kudlet-agent\",\"version\":\"0.18.0\"}")
             net.close(conn)
             continue
         }

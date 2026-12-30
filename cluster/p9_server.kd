@@ -57,6 +57,8 @@ const (
     P9N_INGRESS_DIR: u8 = 43
     P9N_INGRESS_ROUTES: u8 = 44
     P9N_INGRESS_CTL: u8 = 45
+    P9N_CA_DIR: u8 = 46
+    P9N_CA_CERT: u8 = 47
 
     P9_JOB_SLOTS: usize = 16
     P9_FACTOTUM_SLOTS: usize = 32
@@ -201,7 +203,8 @@ func p9_is_dir_kind(kind: u8) -> bool {
         kind == P9N_NET_DIR ||
         kind == P9N_NET_EGRESS_DIR ||
         kind == P9N_NET_EGRESS_SLOT_DIR ||
-        kind == P9N_INGRESS_DIR
+        kind == P9N_INGRESS_DIR ||
+        kind == P9N_CA_DIR
 }
 
 func p9_is_writable_kind(kind: u8) -> bool {
@@ -383,6 +386,7 @@ func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
     if c_eq(s0, b"factotum") { return P9N_FACTOTUM_DIR }
     if c_eq(s0, b"net") { return P9N_NET_DIR }
     if c_eq(s0, b"ingress") { return P9N_INGRESS_DIR }
+    if c_eq(s0, b"ca") { return P9N_CA_DIR }
     return 0u8
 }
 
@@ -420,6 +424,10 @@ func p9_resolve_two(t: &Tables, s0: []u8, s1: []u8) -> u8 {
     if c_eq(s0, b"ingress") {
         if c_eq(s1, b"routes") { return P9N_INGRESS_ROUTES }
         if c_eq(s1, b"ctl") { return P9N_INGRESS_CTL }
+        return 0u8
+    }
+    if c_eq(s0, b"ca") {
+        if c_eq(s1, b"cert") { return P9N_CA_CERT }
         return 0u8
     }
     return 0u8
@@ -660,6 +668,9 @@ func p9_read_file_content(
     if kind == P9N_INGRESS_CTL {
         return c_copy(dst, b"add <prefix> <upstream>\ndel <prefix>\n") as i64
     }
+    if kind == P9N_CA_CERT {
+        return c_copy(dst, PkiCaPem()) as i64
+    }
     if kind == P9N_FACTOTUM_KEYS {
         let n = WriteFactotumKeysJSON(t, dst)
         if n < dst.len { dst[n] = 10u8; return (n + 1) as i64 }
@@ -828,8 +839,8 @@ func p9_fill_dirents(
     var pos = 0usize
     var idx = 0usize
     if kind == P9N_ROOT {
-        var names: [12]str
-        var kinds: [12]u8
+        var names: [13]str
+        var kinds: [13]u8
         names[0] = "ctl"; kinds[0] = P9N_CTL
         names[1] = "status"; kinds[1] = P9N_STATUS
         names[2] = "events"; kinds[2] = P9N_EVENTS
@@ -842,7 +853,8 @@ func p9_fill_dirents(
         names[9] = "factotum"; kinds[9] = P9N_FACTOTUM_DIR
         names[10] = "net"; kinds[10] = P9N_NET_DIR
         names[11] = "ingress"; kinds[11] = P9N_INGRESS_DIR
-        for i in 0usize..12 {
+        names[12] = "ca"; kinds[12] = P9N_CA_DIR
+        for i in 0usize..13 {
             if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, kinds[i], path, names[i].as_bytes()) {
                 return pos
             }
@@ -1026,6 +1038,10 @@ func p9_fill_dirents(
         let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_INGRESS_CTL, path, b"ctl")
         return pos
     }
+    if kind == P9N_CA_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_CA_CERT, path, b"cert")
+        return pos
+    }
     return 0
 }
 
@@ -1060,7 +1076,7 @@ func p9_exec_node_ctl(
     cmd_raw: []u8,
     now_ms: i64,
     mut mutated_out: &mut bool,
-) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     let cmd = p9_trim_ws(cmd_raw)
     if c_eq(cmd, b"cordon") {
         if !CordonNode(t, node_id) { return p9.P9_ENOENT }
@@ -1087,7 +1103,7 @@ func p9_exec_actor_ctl(
     cmd_raw: []u8,
     now_ms: i64,
     mut mutated_out: &mut bool,
-) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     let cmd = p9_trim_ws(cmd_raw)
     if c_eq(cmd, b"suspend") {
         var dig: [64]u8
@@ -1116,7 +1132,7 @@ func p9_exec_job_write(
     data: []u8,
     now_ms: i64,
     mut mutated_out: &mut bool,
-) -> u32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if !g_p9_jobs[slot].Used { return p9.P9_ENOENT }
     let off = offset as usize
     if off == 0 {
@@ -1155,7 +1171,7 @@ func p9_exec_egress_ctl(
     cmd_raw: []u8,
     now_ms: i64,
     mut mutated_out: &mut bool,
-) -> u32 uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+) -> u32 uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if !g_p9_egress[slot].Used { return p9.P9_ENOENT }
     let cmd = p9_trim_ws(cmd_raw)
     var method_b: [16]u8
@@ -1212,7 +1228,7 @@ func p9_handle_write(
     data: []u8,
     now_ms: i64,
     mut mutated_out: &mut bool,
-) -> u32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> u32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if !p9_is_writable_kind(kind) { return p9.P9_EROFS }
     if kind == P9N_CTL {
         return p9_exec_ctl_write(cluster_dir, t, data, now_ms, mutated_out)
@@ -1349,7 +1365,7 @@ func P9DispatchFrame(
     req: []u8,
     mut resp: []mut u8,
     mut mutated_out: &mut bool,
-) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *mutated_out = false
     let hdr_r = p9.ParseHeader(req)
     if hdr_r.err != 0 { return 0 }
@@ -1630,7 +1646,7 @@ func p9_service_conn(
     cluster_dir: str,
     t: &mut Tables,
     now_ms: i64,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let fd = g_p9_conns[idx].Fd
     if fd < 0 { return false }
     var did_work = false
@@ -1699,7 +1715,7 @@ func P9ServerStep(
     cluster_dir: str,
     t: &mut Tables,
     now_ms: i64,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if g_p9_listen_fd < 0 { return false }
     p9_ensure_conns_init()
     var did_work = false

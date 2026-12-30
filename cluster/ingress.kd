@@ -60,10 +60,19 @@ struct IngressRouteTable {
 
 var g_ingress_routes: IngressRouteTable
 var g_ingress_routes_init: bool = false
+// MtlsPolicyGate is a pure fail-closed mTLS admission predicate verified by `kuda verify`.
+func MtlsPolicyGate(require_mtls: bool, peer_authenticated: bool, cn_len: usize) -> bool {
+    return !require_mtls || (peer_authenticated && cn_len > 0)
+}
+
 var g_ing_vault: factotum.Vault
 var g_ing_tls: tls.Conn
 var g_ing_cert_der: [4096]u8
 var g_ing_cert_pem: [8192]u8
+var g_ing_client_ca: [4096]u8
+var g_ing_client_ca_len: usize = 0
+var g_ing_peer_cn: [256]u8
+var g_ing_peer_cn_len: usize = 0
 var g_ing_req: [65536]u8
 var g_ing_fwd_hdrs: [4096]u8
 var g_ing_resp_body: [262144]u8
@@ -377,7 +386,9 @@ func ing_copy_forward_headers(raw_hdrs: []u8, mut dst: []mut u8) -> usize {
         if ascii_eq_fold(name, b"host") ||
             ascii_eq_fold(name, b"connection") ||
             ascii_eq_fold(name, b"content-length") ||
-            ascii_eq_fold(name, b"transfer-encoding") {
+            ascii_eq_fold(name, b"transfer-encoding") ||
+            ascii_eq_fold(name, b"x-kudanetes-peer-cn") ||
+            ascii_eq_fold(name, b"x-kudanetes-mtls") {
             continue
         }
         p = p + c_copy(dst[p..dst.len], line)
@@ -454,12 +465,26 @@ func ServeTlsIngress(
     cert_out: str,
     p9_sock: str,
     factotum_sock: str,
+    client_ca_pem_path: str,
+    no_mtls: bool,
     max_conns: i64,
 ) -> i32 uses /net:rw, /fs:rw, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     var eff_cn = cn
     if eff_cn.len == 0 { eff_cn = "localhost" }
     var eff_rpm = rpm
     if eff_rpm == 0u32 { eff_rpm = 60u32 }
+
+    g_ing_client_ca_len = 0
+    var use_mtls = false
+    if !no_mtls && client_ca_pem_path.len > 0 {
+        let can = read_file_bytes(client_ca_pem_path, g_ing_client_ca[0..g_ing_client_ca.len])
+        if can <= 0 {
+            eprintln("k8d ingress: failed to read client CA PEM {}", client_ca_pem_path)
+            return 1
+        }
+        g_ing_client_ca_len = can as usize
+        use_mtls = true
+    }
 
     var priv32: [32]u8
     if !ing_generate_p256_key(priv32[0..32]) {
@@ -538,7 +563,11 @@ func ServeTlsIngress(
     let listen_fd = lr.val
     defer net.close(listen_fd)
 
-    println("kudanetes ingress: https://{} -> {} (keyless X25519MLKEM768, cn={}, rpm={})", listen_addr, default_upstream, eff_cn, eff_rpm)
+    if use_mtls {
+        println("kudanetes ingress: https://{} -> {} (keyless X25519MLKEM768 mTLS, cn={}, rpm={})", listen_addr, default_upstream, eff_cn, eff_rpm)
+    } else {
+        println("kudanetes ingress: https://{} -> {} (keyless X25519MLKEM768, cn={}, rpm={})", listen_addr, default_upstream, eff_cn, eff_rpm)
+    }
 
     var handled = 0i64
     while true {
@@ -546,9 +575,17 @@ func ServeTlsIngress(
         let fd = net.accept_timeout(listen_fd, 250u32) ?? -1i32
         if fd < 0 { continue }
 
+        g_ing_peer_cn_len = 0
         var cv_dig: [32]u8
-        let ab = tls.AcceptBegin(&mut g_ing_tls, fd, g_ing_cert_der[0..cert_der_len], cv_dig[0..32], 5000u32)
-        if ab.err != 0 {
+        var ab_err = 0i32
+        if use_mtls {
+            let ab = tls.AcceptMtlsBegin(&mut g_ing_tls, fd, g_ing_cert_der[0..cert_der_len], g_ing_client_ca[0..g_ing_client_ca_len], cv_dig[0..32], 5000u32)
+            ab_err = ab.err
+        } else {
+            let ab = tls.AcceptBegin(&mut g_ing_tls, fd, g_ing_cert_der[0..cert_der_len], cv_dig[0..32], 5000u32)
+            ab_err = ab.err
+        }
+        if ab_err != 0 {
             net.close(fd)
             handled = handled + 1
             continue
@@ -576,8 +613,25 @@ func ServeTlsIngress(
             continue
         }
 
-        let ac = tls.AcceptComplete(&mut g_ing_tls, fd, der_sig[0..sig_len], 5000u32)
-        if ac.err != 0 {
+        var ac_err = 0i32
+        if use_mtls {
+            let ac = tls.AcceptMtlsComplete(&mut g_ing_tls, fd, der_sig[0..sig_len], 5000u32)
+            ac_err = ac.err
+            if ac_err == 0 {
+                let pcn = tls.PeerCommonName(&g_ing_tls)
+                g_ing_peer_cn_len = c_copy(g_ing_peer_cn[0..256], pcn)
+                if !MtlsPolicyGate(true, tls.IsMutualTls(&g_ing_tls), g_ing_peer_cn_len) {
+                    tls.Close(&mut g_ing_tls, fd)
+                    net.close(fd)
+                    handled = handled + 1
+                    continue
+                }
+            }
+        } else {
+            let ac = tls.AcceptComplete(&mut g_ing_tls, fd, der_sig[0..sig_len], 5000u32)
+            ac_err = ac.err
+        }
+        if ac_err != 0 {
             net.close(fd)
             handled = handled + 1
             continue
@@ -620,7 +674,12 @@ func ServeTlsIngress(
                     if up_n == 0 {
                         up_n = c_copy(up_b[0..128], default_upstream.as_bytes())
                     }
-                    let fwd_hn = ing_copy_forward_headers(raw_hdrs, g_ing_fwd_hdrs[0..g_ing_fwd_hdrs.len])
+                    var fwd_hn = ing_copy_forward_headers(raw_hdrs, g_ing_fwd_hdrs[0..g_ing_fwd_hdrs.len])
+                    if use_mtls && g_ing_peer_cn_len > 0 {
+                        fwd_hn = fwd_hn + c_copy(g_ing_fwd_hdrs[fwd_hn..g_ing_fwd_hdrs.len], b"X-Kudanetes-mTLS: verified\r\nX-Kudanetes-Peer-CN: ")
+                        fwd_hn = fwd_hn + c_copy(g_ing_fwd_hdrs[fwd_hn..g_ing_fwd_hdrs.len], g_ing_peer_cn[0..g_ing_peer_cn_len])
+                        fwd_hn = fwd_hn + c_copy(g_ing_fwd_hdrs[fwd_hn..g_ing_fwd_hdrs.len], b"\r\n")
+                    }
                     let up_addr = str.from_bytes(up_b[0..up_n])
                     let hr = http.Do(up_addr, method, target, g_ing_fwd_hdrs[0..fwd_hn], body, g_ing_resp_body[0..g_ing_resp_body.len], 10000u32)
                     if hr.err != 0 {

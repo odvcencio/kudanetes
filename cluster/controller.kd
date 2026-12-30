@@ -395,7 +395,7 @@ func UncordonNode(t: &mut Tables, node_id: []u8) -> bool {
     return true
 }
 
-func DrainNode(cluster_dir: str, t: &mut Tables, node_id: []u8, now_ms: i64) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+func DrainNode(cluster_dir: str, t: &mut Tables, node_id: []u8, now_ms: i64) -> u32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     if !CordonNode(t, node_id) { return 0u32 }
     var rows: [256]u32
     let acnt = storage.TblSelectEq(t.Actors, 4, node_id, rows[0..256])

@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.17.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.18.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -6,14 +6,23 @@ import (
     kudanetes.cluster
     std.crypto
     std.fs as stdfs
+    std.hex
     std.http
     std.json
     std.text
     std.tls
+    std.x509
 )
 
 var g_e2e_tls: tls.Conn
 var g_e2e_pem: [8192]u8
+var g_e2e_ca_pem: [4096]u8
+var g_e2e_cli_pem: [4096]u8
+var g_e2e_cli_der: [4096]u8
+var g_e2e_wk_pem: [4096]u8
+var g_e2e_wk_der: [4096]u8
+var g_e2e_cli_key: [32]u8
+var g_e2e_wk_key: [32]u8
 
 var g_e2e_out: [262144]u8
 var g_e2e_body: [262144]u8
@@ -435,7 +444,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.17.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.18.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -780,7 +789,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.17.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.18.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2769,6 +2778,245 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
        !b_has(g_e2e_out[0..out_n], b"\"reply\":\"pong:pq-hello\"") ||
        !b_has(g_e2e_out[0..out_n], fp_b_buf[0..fp_b_len]) {
         kill_all_bg(); eprintln("FAIL: mesh ping: {}", str.from_bytes(g_e2e_out[0..out_n])); return 396
+    }
+
+    // 32. v0.18.0: Zero-Config Keyless Hybrid PQ mTLS by Default.
+    let mtls_dir = "/tmp/k8d_e2e_mtls"
+    let mtls_wk_dir = "/tmp/k8d_e2e_mtls_wk"
+    let mtls_addr = "127.0.0.1:19520"
+    let mtls_p9 = "127.0.0.1:19521"
+    let mtls_ing = "127.0.0.1:19522"
+    let mtls_echo = "127.0.0.1:19523"
+    let _ = fs.mkdir_all(mtls_dir)
+    let _ = fs.mkdir_all(mtls_wk_dir)
+    var mtls_srv_args: [10]str
+    mtls_srv_args[0] = k8d; mtls_srv_args[1] = "up"; mtls_srv_args[2] = "--dir"; mtls_srv_args[3] = mtls_dir
+    mtls_srv_args[4] = "--listen"; mtls_srv_args[5] = mtls_addr; mtls_srv_args[6] = "--p9"; mtls_srv_args[7] = mtls_p9
+    mtls_srv_args[8] = "--mtls-only"; mtls_srv_args[9] = "--no-auth"
+    if !spawn_bg("/tmp/k8d_e2e_mtls_srv.pid", mtls_srv_args[0..10]) {
+        kill_all_bg(); eprintln("FAIL: spawn k8d up --mtls-only"); return 397
+    }
+    var m_up = false
+    for _ in 0usize..50 {
+        if fs.exists("/tmp/k8d_e2e_mtls/.k8d/pki/client.key") {
+            let st_p = http_get_st(mtls_addr, b"/healthz", &mut out_n)
+            if st_p == 426 { m_up = true; break }
+        }
+        clock.sleep_ms(100u64)
+    }
+    if !m_up {
+        kill_all_bg(); eprintln("FAIL: --mtls-only did not start / reject plaintext with 426"); return 398
+    }
+    // Check all 6 PKI files exist and *.key files are mode 0600.
+    let pki_ca = "/tmp/k8d_e2e_mtls/.k8d/pki/ca.pem"
+    let pki_cak = "/tmp/k8d_e2e_mtls/.k8d/pki/ca.key"
+    let pki_srv = "/tmp/k8d_e2e_mtls/.k8d/pki/server.crt"
+    let pki_srvk = "/tmp/k8d_e2e_mtls/.k8d/pki/server.key"
+    let pki_cli = "/tmp/k8d_e2e_mtls/.k8d/pki/client.crt"
+    let pki_clik = "/tmp/k8d_e2e_mtls/.k8d/pki/client.key"
+    if !fs.exists(pki_ca) || !fs.exists(pki_cak) || !fs.exists(pki_srv) || !fs.exists(pki_srvk) || !fs.exists(pki_cli) || !fs.exists(pki_clik) {
+        kill_all_bg(); eprintln("FAIL: missing PKI files under .k8d/pki/"); return 399
+    }
+    let m_cak = fs.mode(pki_cak) ?? 0u32
+    let m_srvk = fs.mode(pki_srvk) ?? 0u32
+    let m_clik = fs.mode(pki_clik) ?? 0u32
+    if (m_cak & 0o777u32) != 0o600u32 || (m_srvk & 0o777u32) != 0o600u32 || (m_clik & 0o777u32) != 0o600u32 {
+        kill_all_bg(); eprintln("FAIL: expected 0600 on PKI keys got {:o},{:o},{:o}", m_cak, m_srvk, m_clik); return 400
+    }
+    // Load CA PEM + admin client cert/key for live Hybrid PQ mTLS verification.
+    let ca_fd = fs.open_ro(pki_ca) ?? -1i32
+    let ca_len = fs.pread(ca_fd, 0u64, g_e2e_ca_pem[0..4096]) ?? 0usize
+    fs.close(ca_fd)
+    let cli_fd = fs.open_ro(pki_cli) ?? -1i32
+    let cli_pem_len = fs.pread(cli_fd, 0u64, g_e2e_cli_pem[0..4096]) ?? 0usize
+    fs.close(cli_fd)
+    var cli_pos = 0usize
+    let cli_der_len = x509.NextPem(g_e2e_cli_pem[0..cli_pem_len], &mut cli_pos, g_e2e_cli_der[0..4096]) ?? 0usize
+    let ck_fd = fs.open_ro(pki_clik) ?? -1i32
+    var ck_hex: [128]u8
+    let ck_hn = fs.pread(ck_fd, 0u64, ck_hex[0..128]) ?? 0usize
+    fs.close(ck_fd)
+    let ck_dr = hex.Decode(ck_hex[0..ck_hn], g_e2e_cli_key[0..32])
+    if ca_len == 0 || cli_der_len == 0 || ck_dr.err != 0 || ck_dr.val != 32 {
+        kill_all_bg(); eprintln("FAIL: failed to load admin PKI files"); return 401
+    }
+    // Untrusted / missing client cert (one-way TLS) MUST fail handshake on --mtls-only!
+    let fd_oneway = net.dial(mtls_addr)
+    if fd_oneway.err == 0 && fd_oneway.val >= 0 {
+        let ow_r = tls.ConnectHybrid(&mut g_e2e_tls, fd_oneway.val, b"localhost", g_e2e_ca_pem[0..ca_len], 3000u32)
+        if ow_r.err == 0 {
+            let _ = tls.Write(&mut g_e2e_tls, fd_oneway.val, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            var ow_got = 0usize
+            for _ in 0usize..4 {
+                let rr = tls.Read(&mut g_e2e_tls, fd_oneway.val, g_e2e_body[ow_got..g_e2e_body.len])
+                if rr.err != 0 || rr.val == 0 { break }
+                ow_got = ow_got + rr.val
+            }
+            tls.Close(&mut g_e2e_tls, fd_oneway.val)
+            net.close(fd_oneway.val)
+            if ow_got > 0 && b_has(g_e2e_body[0..ow_got], b"HTTP/1.1 200") {
+                kill_all_bg(); eprintln("FAIL: one-way TLS without client cert succeeded on --mtls-only!"); return 402
+            }
+        } else {
+            net.close(fd_oneway.val)
+        }
+    }
+    // Live Hybrid PQ mTLS GET /healthz!
+    let fd_adm = net.dial(mtls_addr)
+    if fd_adm.err != 0 || fd_adm.val < 0 {
+        kill_all_bg(); eprintln("FAIL: dial mtls control plane"); return 403
+    }
+    let ch_adm = tls.ConnectHybridMtls(&mut g_e2e_tls, fd_adm.val, b"localhost", g_e2e_ca_pem[0..ca_len], g_e2e_cli_der[0..cli_der_len], g_e2e_cli_key[0..32], 5000u32)
+    if ch_adm.err != 0 {
+        net.close(fd_adm.val); kill_all_bg(); eprintln("FAIL: ConnectHybridMtls admin err={}", ch_adm.err); return 404
+    }
+    if tls.NegotiatedGroup(&g_e2e_tls) != tls.GROUP_X25519_MLKEM768 {
+        tls.Close(&mut g_e2e_tls, fd_adm.val); net.close(fd_adm.val)
+        kill_all_bg(); eprintln("FAIL: control plane mTLS did not negotiate X25519MLKEM768"); return 405
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_adm.val, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    var m_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_adm.val, g_e2e_body[m_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        m_tot = m_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_adm.val)
+    net.close(fd_adm.val)
+    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.18.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
+        kill_all_bg(); eprintln("FAIL: mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..m_tot])); return 406
+    }
+    // Auto-mTLS CLI: `k8d ps --dir`, `k8d ca status --dir`, `k8d ca cert --dir`, `k8d ca issue`!
+    var cli_ps: [3]str
+    cli_ps[0] = "ps"; cli_ps[1] = "--dir"; cli_ps[2] = mtls_dir
+    if run_bin(k8d, cli_ps[0..3], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d ps auto-mTLS: {}", str.from_bytes(g_e2e_out[0..out_n])); return 407
+    }
+    var cli_cas: [4]str
+    cli_cas[0] = "ca"; cli_cas[1] = "status"; cli_cas[2] = "--dir"; cli_cas[3] = mtls_dir
+    if run_bin(k8d, cli_cas[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"mtls_only\":true") || !b_has(g_e2e_out[0..out_n], b"X25519MLKEM768") {
+        kill_all_bg(); eprintln("FAIL: k8d ca status: {}", str.from_bytes(g_e2e_out[0..out_n])); return 408
+    }
+    var cli_cac: [4]str
+    cli_cac[0] = "ca"; cli_cac[1] = "cert"; cli_cac[2] = "--dir"; cli_cac[3] = mtls_dir
+    if run_bin(k8d, cli_cac[0..4], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"BEGIN CERTIFICATE") {
+        kill_all_bg(); eprintln("FAIL: k8d ca cert: {}", str.from_bytes(g_e2e_out[0..out_n])); return 409
+    }
+    var cli_iss: [9]str
+    cli_iss[0] = "ca"; cli_iss[1] = "issue"; cli_iss[2] = "--cn"; cli_iss[3] = "worker-1"
+    cli_iss[4] = "--client"; cli_iss[5] = "--dir"; cli_iss[6] = mtls_dir
+    cli_iss[7] = "--out-dir"; cli_iss[8] = mtls_wk_dir
+    if run_bin(k8d, cli_iss[0..9], 10000u32, &mut out_n) != 0 || !fs.exists("/tmp/k8d_e2e_mtls_wk/worker-1.crt") || !fs.exists("/tmp/k8d_e2e_mtls_wk/worker-1.key") {
+        kill_all_bg(); eprintln("FAIL: k8d ca issue: {}", str.from_bytes(g_e2e_out[0..out_n])); return 410
+    }
+    // Worker cert MUST get 403 Forbidden on admin endpoint POST /api/v1/ca/issue!
+    let wkc_fd = fs.open_ro("/tmp/k8d_e2e_mtls_wk/worker-1.crt") ?? -1i32
+    let wk_pem_len = fs.pread(wkc_fd, 0u64, g_e2e_wk_pem[0..4096]) ?? 0usize
+    fs.close(wkc_fd)
+    var wk_pos = 0usize
+    let wk_der_len = x509.NextPem(g_e2e_wk_pem[0..wk_pem_len], &mut wk_pos, g_e2e_wk_der[0..4096]) ?? 0usize
+    let wkk_fd = fs.open_ro("/tmp/k8d_e2e_mtls_wk/worker-1.key") ?? -1i32
+    var wk_hex: [128]u8
+    let wk_hn = fs.pread(wkk_fd, 0u64, wk_hex[0..128]) ?? 0usize
+    fs.close(wkk_fd)
+    let wk_dr = hex.Decode(wk_hex[0..wk_hn], g_e2e_wk_key[0..32])
+    if wk_der_len == 0 || wk_dr.err != 0 || wk_dr.val != 32 {
+        kill_all_bg(); eprintln("FAIL: failed to load worker-1 cert/key"); return 411
+    }
+    let fd_wk = net.dial(mtls_addr)
+    if fd_wk.err != 0 || fd_wk.val < 0 {
+        kill_all_bg(); eprintln("FAIL: dial mtls as worker-1"); return 412
+    }
+    let ch_wk = tls.ConnectHybridMtls(&mut g_e2e_tls, fd_wk.val, b"localhost", g_e2e_ca_pem[0..ca_len], g_e2e_wk_der[0..wk_der_len], g_e2e_wk_key[0..32], 5000u32)
+    if ch_wk.err != 0 {
+        net.close(fd_wk.val); kill_all_bg(); eprintln("FAIL: ConnectHybridMtls worker-1 err={}", ch_wk.err); return 413
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_wk.val, b"POST /api/v1/ca/issue HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"cn\":\"evil-adm\"}")
+    var w_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_wk.val, g_e2e_body[w_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        w_tot = w_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_wk.val)
+    net.close(fd_wk.val)
+    if !b_has(g_e2e_body[0..w_tot], b"HTTP/1.1 403") {
+        kill_all_bg(); eprintln("FAIL: expected 403 for worker-1 calling /api/v1/ca/issue, got={}", str.from_bytes(g_e2e_body[0..w_tot])); return 414
+    }
+    // 9P2000.L /ca/cert readable!
+    var p9_ca: [5]str
+    p9_ca[0] = "9p"; p9_ca[1] = "cat"; p9_ca[2] = "/ca/cert"; p9_ca[3] = "--p9"; p9_ca[4] = mtls_p9
+    if run_bin(k8d, p9_ca[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"BEGIN CERTIFICATE") {
+        kill_all_bg(); eprintln("FAIL: 9p cat /ca/cert: {}", str.from_bytes(g_e2e_out[0..out_n])); return 415
+    }
+    // k8d ingress mTLS default + spoofed X-Kudanetes-Peer-CN header stripped & replaced!
+    let echo_ln = http.Bind(mtls_echo)
+    if echo_ln.err != 0 {
+        kill_all_bg(); eprintln("FAIL: bind echo upstream"); return 416
+    }
+    let echo_lfd = echo_ln.val.fd
+    let mtls_ing_cert = "/tmp/k8d_e2e_mtls/ing.crt"
+    fs.unlink(mtls_ing_cert)
+    var mi_args: [12]str
+    mi_args[0] = k8d; mi_args[1] = "ingress"; mi_args[2] = "--dir"; mi_args[3] = mtls_dir
+    mi_args[4] = "--listen"; mi_args[5] = mtls_ing; mi_args[6] = "--upstream"; mi_args[7] = mtls_echo
+    mi_args[8] = "--cn"; mi_args[9] = "localhost"; mi_args[10] = "--cert-out"; mi_args[11] = mtls_ing_cert
+    if !spawn_bg("/tmp/k8d_e2e_mtls_ing.pid", mi_args[0..12]) {
+        net.close(echo_lfd); kill_all_bg(); eprintln("FAIL: spawn k8d ingress mTLS"); return 417
+    }
+    var mi_pem_len = 0usize
+    for _ in 0usize..40 {
+        if fs.exists(mtls_ing_cert) {
+            let icfd = fs.open_ro(mtls_ing_cert) ?? -1i32
+            if icfd >= 0 {
+                mi_pem_len = fs.pread(icfd, 0u64, g_e2e_pem[0..g_e2e_pem.len]) ?? 0usize
+                fs.close(icfd)
+                if mi_pem_len > 100 { break }
+            }
+        }
+        clock.sleep_ms(100u64)
+    }
+    if mi_pem_len <= 100 {
+        net.close(echo_lfd); kill_all_bg(); eprintln("FAIL: mTLS ingress cert not written"); return 418
+    }
+    var fd_mi = -1i32
+    for _ in 0usize..20 {
+        let dr = net.dial(mtls_ing)
+        if dr.err == 0 && dr.val >= 0 { fd_mi = dr.val; break }
+        clock.sleep_ms(100u64)
+    }
+    if fd_mi < 0 {
+        net.close(echo_lfd); kill_all_bg(); eprintln("FAIL: dial mTLS ingress"); return 419
+    }
+    let ch_mi = tls.ConnectHybridMtls(&mut g_e2e_tls, fd_mi, b"localhost", g_e2e_pem[0..mi_pem_len], g_e2e_cli_der[0..cli_der_len], g_e2e_cli_key[0..32], 5000u32)
+    if ch_mi.err != 0 {
+        net.close(fd_mi); net.close(echo_lfd); kill_all_bg(); eprintln("FAIL: ConnectHybridMtls ingress err={}", ch_mi.err); return 420
+    }
+    let _ = tls.Write(&mut g_e2e_tls, fd_mi, b"GET /echo HTTP/1.1\r\nHost: localhost\r\nX-Kudanetes-Peer-CN: spoofed-evil\r\nX-Kudanetes-mTLS: spoofed\r\nConnection: close\r\n\r\n")
+    // Service single echo request upstream capturing raw headers.
+    let efd = net.accept_timeout(echo_lfd, 5000u32) ?? -1i32
+    var echo_seen = 0usize
+    if efd >= 0 {
+        echo_seen = net.read_timeout(efd, g_e2e_req[0..4096], 2000u32) ?? 0usize
+        let _ = http.SendJSON(efd, 200, b"", b"{\"ok\":true}")
+        net.close(efd)
+    }
+    net.close(echo_lfd)
+    var mi_tot = 0usize
+    for _ in 0usize..8 {
+        let rr = tls.Read(&mut g_e2e_tls, fd_mi, g_e2e_body[mi_tot..g_e2e_body.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        mi_tot = mi_tot + rr.val
+    }
+    tls.Close(&mut g_e2e_tls, fd_mi)
+    net.close(fd_mi)
+    let seen_s = g_e2e_req[0..echo_seen]
+    if !b_has(g_e2e_body[0..mi_tot], b"HTTP/1.1 200") ||
+       b_has(seen_s, b"spoofed-evil") ||
+       b_has(seen_s, b"spoofed") ||
+       !b_has(seen_s, b"X-Kudanetes-mTLS: verified") ||
+       !b_has(seen_s, b"X-Kudanetes-Peer-CN: k8d-admin") {
+        kill_all_bg(); eprintln("FAIL: ingress mTLS header sanitization failed seen={}", str.from_bytes(seen_s)); return 421
     }
 
     kill_all_bg()

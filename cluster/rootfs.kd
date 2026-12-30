@@ -502,7 +502,7 @@ func rf_build_headers(accept_hdr: []u8, bearer_tok: []u8, mut dst: []mut u8) -> 
     return p
 }
 
-func rf_exchange_bearer_token(www_auth: []u8, mut tok_out: []mut u8) -> usize uses /net:rw, /fs:ro, /env:ro, /clock:ro {
+func rf_exchange_bearer_token(www_auth: []u8, mut tok_out: []mut u8) -> usize uses /net:rw, /fs:ro, /env:ro, /clock:ro, /rand:ro {
     var realm_n = 0usize
     var svc_n = 0usize
     var scope_n = 0usize
@@ -625,7 +625,7 @@ func rf_fetch_oci_manifest(
     ref_s: []u8,
     mut tok_buf: []mut u8,
     mut tok_len: &mut usize,
-) -> i64 uses /net:rw, /fs:ro, /env:ro, /clock:ro {
+) -> i64 uses /net:rw, /fs:ro, /env:ro, /clock:ro, /rand:ro {
     let accept_hdr = b"Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
     var tries = 0usize
     while tries < 2 {
@@ -678,7 +678,7 @@ func rf_fetch_oci_manifest(
     return -1
 }
 
-func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro {
+func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     // Parse scheme://host[:port]/repo:tag
     var is_http = false
     var scheme = b"https://"
@@ -813,7 +813,7 @@ func pull_oci_image(cluster_dir: str, image: []u8, dig: []u8, rf: str, rdy: str)
     return true
 }
 
-func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro {
+func ResolveTemplateRootfs(cluster_dir: str, image: []u8, mut rootfs_out: []mut u8) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if image.len == 0 || c_eq(image, b"local") || c_eq(image, b"host") {
         return 0
     }
@@ -934,7 +934,7 @@ func pull_from_control_plane_registry(
     rf: str,
     rdy: str,
     image: []u8,
-) -> bool uses /fs:rw, /net:rw, /clock:ro {
+) -> bool uses /fs:rw, /net:rw, /clock:ro, /rand:ro {
     let eff_addr = rf_strip_http_scheme(cp_addr)
     if eff_addr.len == 0 { return false }
 
@@ -1007,7 +1007,7 @@ func ResolveTemplateRootfsWithControlPlane(
     cp_addr: str,
     cp_token: []u8,
     mut rootfs_out: []mut u8,
-) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let local_n = ResolveTemplateRootfs(cluster_dir, image, rootfs_out)
     if local_n > 0 { return local_n }
     if cp_addr.len == 0 || image.len == 0 || c_eq(image, b"local") || c_eq(image, b"host") {

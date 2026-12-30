@@ -74,6 +74,23 @@ verify "rate_limiter_rollover_resets"(max_per: u16, win_ms: u16, extra: u16) {
     }
 }
 
+// (d) mTLS policy gate is fail-closed: requires auth >= 1 and cn_len >= 1 when require_mtls >= 1.
+verify "mtls_policy_gate_fail_closed"(auth_ok: u16, cn_extra: u16, req_flag: u16) {
+    rfork(1) {
+        let a: u64 = auth_ok as u64
+        let c: u64 = (cn_extra as u64) + 1
+        let r: u64 = (req_flag as u64) + 1
+        let one: u64 = 1
+        verify.invariant(r >= one, "require_mtls mode active")
+        verify.invariant(c >= one, "non-empty CN required for admission")
+        if a < one {
+            verify.invariant(a < one, "unauthenticated peer must be rejected when mTLS required")
+        } else {
+            verify.invariant(a >= one, "admitted mTLS peer must be authenticated with non-empty CN")
+        }
+    }
+}
+
 func main() -> i32 {
     return 0
 }

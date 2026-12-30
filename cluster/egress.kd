@@ -258,7 +258,7 @@ func EgressForwardHTTPEx(
     live_https: bool,
     mut resp_out: []mut u8,
     mut http_status_out: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *http_status_out = 500
     let grow = FindRowByKey(t.Gateways, gw_name)
     if grow < 0 {
@@ -418,7 +418,7 @@ func EgressForwardHTTP(
     req_body: []u8,
     mut resp_out: []mut u8,
     mut http_status_out: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
     return EgressForwardHTTPEx(t, gw_name, method, target_url, cost_micros, req_body, false, resp_out, http_status_out)
 }
 
@@ -506,7 +506,7 @@ func egress_dispatch_json_req(
     raw: []u8,
     mut resp_out: []mut u8,
     mut out_st: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var gw_b: [128]u8
     var gw_n = 0usize
     let arow = FindRowByKey(t.Actors, actor_id)
@@ -531,7 +531,7 @@ func egress_dispatch_json_req(
     return EgressForwardHTTPEx(t, gw_b[0..gw_n], method, url, cost, body, true, resp_out, out_st)
 }
 
-func egress_service_unix_slot(t: &mut Tables, actor_id: []u8, slot: usize) -> bool uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+func egress_service_unix_slot(t: &mut Tables, actor_id: []u8, slot: usize) -> bool uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let sfd = g_egress_unix_fds[slot]
     if sfd < 0 { return false }
     let cfd = net.accept_timeout(sfd, 0u32) ?? -1i32
@@ -584,7 +584,7 @@ func PrepareActorEgressSpool(cluster_dir: str, actor_id: []u8, mut dir_out: []mu
 
 // ServiceActorEgressSpool services one pending request from an actor's AF_UNIX
 // egress.sock first (non-blocking), falling back to /run/k8d/egress/req.json spool.
-func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro {
+func ServiceActorEgressSpool(cluster_dir: str, t: &mut Tables, actor_id: []u8) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let uslot = egress_unix_find(actor_id)
     if uslot >= 0 {
         if egress_service_unix_slot(t, actor_id, uslot as usize) {

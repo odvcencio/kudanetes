@@ -83,7 +83,7 @@ func StartLocalAsync(
     airgap: bool,
     argv: []str,
     extra_env: []str,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if argv.len == 0 { return false }
     let base = actor_base_dir(cluster_dir, actor_id, g_par_p6[0..512])
     let _ = fs.mkdir_all(base)
@@ -332,7 +332,7 @@ func StartRemoteAsync(
     airgap: bool,
     ckpt: []u8,
     argv: []str,
-) -> bool uses /fs:ro, /net:rw, /clock:ro {
+) -> bool uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     if ckpt.len == 64 {
         var bp: [512]u8
         let bpath = checkpoint_file_path(cluster_dir, ckpt, bp[0..512])
@@ -378,7 +378,7 @@ func PollRemoteAsync(
     mut rc_out: &mut i32,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> bool uses /net:rw, /clock:ro {
+) -> bool uses /net:rw, /clock:ro, /rand:ro {
     *done_out = false
     *rc_out = 0
     *out_len = 0
@@ -401,7 +401,7 @@ func PollRemoteAsync(
     return true
 }
 
-func KillRemoteAsync(node_addr: str, actor_id: []u8) uses /net:rw, /clock:ro {
+func KillRemoteAsync(node_addr: str, actor_id: []u8) uses /net:rw, /clock:ro, /rand:ro {
     var qp_b: [192]u8
     var qp = c_copy(qp_b[0..192], b"/kudlet/v1/kill?actor_id=")
     qp = qp + c_copy(qp_b[qp..192], actor_id)
@@ -459,7 +459,7 @@ func fork_actor_rr(
     return 0
 }
 
-func terminate_branch_actor(cluster_dir: str, t: &mut Tables, actor_id: []u8, node_id: []u8, node_addr: []u8, remote: bool, kill_it: bool) uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+func terminate_branch_actor(cluster_dir: str, t: &mut Tables, actor_id: []u8, node_id: []u8, node_addr: []u8, remote: bool, kill_it: bool) uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     if kill_it {
         if remote { KillRemoteAsync(str.from_bytes(node_addr), actor_id) }
         else { KillLocalAsync(cluster_dir, actor_id) }
@@ -488,7 +488,7 @@ func ExecuteClusterRaceWithSecrets(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *winner_step_idx = -1
     *out_len = 0
     var node_idxs: [16]usize
@@ -642,7 +642,7 @@ func ExecuteClusterRace(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var empty_s: [1]str
     return ExecuteClusterRaceWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], now_ms, winner_step_idx, out_buf, out_len, total_cost)
 }
@@ -660,7 +660,7 @@ func ExecuteClusterWaveWithSecrets(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var bcnt = ready_idxs.len
     if bcnt > 16 { bcnt = 16 }
     var child_ids: [16][128]u8
@@ -801,7 +801,7 @@ func ExecuteClusterWave(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var empty_s: [1]str
     return ExecuteClusterWaveWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], ready_idxs, now_ms, out_lens, total_cost)
 }

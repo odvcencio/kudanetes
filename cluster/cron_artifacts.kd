@@ -241,7 +241,7 @@ func WriteArtifactsJSON(t: &Tables, run_id: []u8, mut dst: []mut u8) -> usize {
 }
 
 // TickCronJobs fires due CronJob records into the async job engine.
-func TickCronJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func TickCronJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if !t.Ready { return false }
     let cnt = storage.TblScan(t.CronJobs, g_cron_rows[0..64])
     var fired_any = false

@@ -1,0 +1,300 @@
+// Zero-Config Keyless Cluster PKI backed by std.factotum.
+// Generates or loads <k8d_dir>/pki/{ca.pem,ca.key,server.crt,server.key,client.crt,client.key}.
+// CA and server P-256 private keys are sealed inside g_pki_vault and wiped from memory immediately.
+pkg cluster
+
+import (
+    std.crypto
+    std.ec
+    std.factotum
+    std.fs as stdfs
+    std.hex
+    std.json
+    std.x509
+)
+
+const PKI_CA_CN: str = "k8d-cluster-ca"
+const PKI_SRV_CN: str = "k8d-control-plane"
+const PKI_CLI_CN: str = "k8d-admin"
+
+var g_pki_vault: factotum.Vault
+var g_pki_ready: bool = false
+var g_pki_ca_pem: [4096]u8
+var g_pki_ca_pem_len: usize = 0
+var g_pki_srv_der: [4096]u8
+var g_pki_srv_der_len: usize = 0
+var g_pki_ca_sha256: [64]u8
+var g_pki_ca_pem_path: [512]u8
+var g_pki_ca_pem_path_len: usize = 0
+var g_pki_dir_buf: [512]u8
+var g_pki_path: [512]u8
+var g_pki_der_tmp: [4096]u8
+var g_pki_pem_tmp: [4096]u8
+var g_pki_tbs_tmp: [2048]u8
+
+func pki_path(pki_dir: str, name: str, mut dst: []mut u8) -> str {
+    return c_join(pki_dir, name, dst)
+}
+
+func pki_pem_to_der(pem: []u8, mut der_out: []mut u8) -> usize {
+    var pos = 0usize
+    let r = x509.NextPem(pem, &mut pos, der_out)
+    return r ?? 0usize
+}
+
+func pki_write_file_mode(path: str, data: []u8, mode: u32) -> bool uses /fs:rw {
+    let wr = stdfs.WriteFileAtomic(path, data)
+    if wr.err != 0 { return false }
+    let _ = fs.chmod(path, mode)
+    return true
+}
+
+func pki_write_key_hex(path: str, priv32: []u8) -> bool uses /fs:rw {
+    var hex_b: [64]u8
+    let er = hex.Encode(priv32[0..32], hex_b[0..64])
+    if er.err != 0 || er.val != 64 { return false }
+    return pki_write_file_mode(path, hex_b[0..64], 0o600u32)
+}
+
+func pki_read_key32(path: str, mut out32: []mut u8) -> bool uses /fs:ro {
+    var raw: [128]u8
+    let n = read_file_bytes(path, raw[0..128])
+    if n <= 0 { return false }
+    if n == 32 {
+        let _ = c_copy(out32[0..32], raw[0..32])
+        zero_slice(raw[0..128])
+        return true
+    }
+    let trimmed = ing_trim_ws(raw[0..n as usize])
+    if trimmed.len == 32 {
+        let _ = c_copy(out32[0..32], trimmed)
+        zero_slice(raw[0..128])
+        return true
+    }
+    let dr = hex.Decode(trimmed, out32[0..32])
+    zero_slice(raw[0..128])
+    return dr.err == 0 && dr.val == 32
+}
+
+func pki_compute_ca_sha256(ca_pem: []u8) {
+    var dig: [32]u8
+    let _ = crypto.Sha256Into(ca_pem, dig[0..32])
+    let _ = hex.Encode(dig[0..32], g_pki_ca_sha256[0..64])
+}
+
+func pki_seal_key(slot: str, priv32: []u8) -> bool uses /factotum:ctl {
+    let pr = factotum.VaultPutVersion(&mut g_pki_vault, slot, "default", factotum.KEY_P256, 1u32, priv32[0..32])
+    return pr.err == 0
+}
+
+// PkiIssueLeafCert mints a P-256 leaf certificate signed keylessly via g_pki_vault ("cluster-ca").
+func PkiIssueLeafCert(
+    cn: []u8,
+    san_dns: []u8,
+    is_server: bool,
+    is_client: bool,
+    now_sec: i64,
+    mut cert_pem_out: []mut u8,
+    mut key_priv32_out: []mut u8,
+) -> usize uses /rand:ro, /factotum:ctl {
+    if !g_pki_ready || cn.len == 0 || cn.len > 253 || key_priv32_out.len < 32 {
+        return 0
+    }
+    if !ing_generate_p256_key(key_priv32_out[0..32]) { return 0 }
+    var pub65: [65]u8
+    if !ec.PublicKey(ec.Curve.P256, key_priv32_out[0..32], pub65[0..65]) {
+        zero_slice(key_priv32_out[0..32])
+        return 0
+    }
+    var nb = now_sec - 60i64
+    if nb < 0i64 { nb = 0i64 }
+    let na = now_sec + 31536000i64
+    var tbs_dig: [32]u8
+    let tbs_r = x509.BuildLeafTbsP256(
+        PKI_CA_CN.as_bytes(),
+        cn,
+        san_dns,
+        pub65[0..65],
+        nb,
+        na,
+        is_server,
+        is_client,
+        g_pki_tbs_tmp[0..g_pki_tbs_tmp.len],
+        tbs_dig[0..32],
+    )
+    if tbs_r.err != 0 || tbs_r.val == 0 {
+        zero_slice(key_priv32_out[0..32])
+        return 0
+    }
+    var der_sig: [96]u8
+    let sr = factotum.VaultSignP256(&g_pki_vault, "cluster-ca", tbs_dig[0..32], der_sig[0..96])
+    if sr.err != 0 || sr.val == 0 {
+        zero_slice(key_priv32_out[0..32])
+        return 0
+    }
+    let der_r = x509.AssembleSignedCertP256(g_pki_tbs_tmp[0..tbs_r.val], der_sig[0..sr.val], g_pki_der_tmp[0..g_pki_der_tmp.len])
+    if der_r.err != 0 || der_r.val == 0 {
+        zero_slice(key_priv32_out[0..32])
+        return 0
+    }
+    let pem_r = x509.DerToPem(g_pki_der_tmp[0..der_r.val], cert_pem_out)
+    if pem_r.err != 0 || pem_r.val == 0 {
+        zero_slice(key_priv32_out[0..32])
+        return 0
+    }
+    return pem_r.val
+}
+
+// EnsureClusterPKI initializes or loads <k8d_dir>/pki/ idempotently.
+// All raw CA/server P-256 scalars are wiped from memory immediately after sealing into g_pki_vault.
+func EnsureClusterPKI(cluster_dir: str) -> bool uses /fs:rw, /rand:ro, /clock:ro, /factotum:ctl {
+    let kdir = DeriveK8dDir(cluster_dir, g_pki_path[0..512])
+    let pki_dir = c_join(kdir, "pki", g_pki_dir_buf[0..512])
+    if stdfs.EnsureDir(pki_dir).err != 0 { return false }
+
+    let ca_pem_p = pki_path(pki_dir, "ca.pem", g_pki_path[0..512])
+    g_pki_ca_pem_path_len = c_copy(g_pki_ca_pem_path[0..512], ca_pem_p.as_bytes())
+
+    let has_all = fs.exists(ca_pem_p) &&
+        fs.exists(pki_path(pki_dir, "ca.key", g_pki_path[0..512])) &&
+        fs.exists(pki_path(pki_dir, "server.crt", g_pki_path[0..512])) &&
+        fs.exists(pki_path(pki_dir, "server.key", g_pki_path[0..512])) &&
+        fs.exists(pki_path(pki_dir, "client.crt", g_pki_path[0..512])) &&
+        fs.exists(pki_path(pki_dir, "client.key", g_pki_path[0..512]))
+
+    factotum.VaultInit(&mut g_pki_vault)
+    g_pki_ready = false
+    var priv32: [32]u8
+
+    if has_all {
+        let ca_n = read_file_bytes(pki_path(pki_dir, "ca.pem", g_pki_path[0..512]), g_pki_ca_pem[0..g_pki_ca_pem.len])
+        let sp_n = read_file_bytes(pki_path(pki_dir, "server.crt", g_pki_path[0..512]), g_pki_pem_tmp[0..g_pki_pem_tmp.len])
+        if ca_n <= 0 || sp_n <= 0 { return false }
+        g_pki_ca_pem_len = ca_n as usize
+        g_pki_srv_der_len = pki_pem_to_der(g_pki_pem_tmp[0..sp_n as usize], g_pki_srv_der[0..g_pki_srv_der.len])
+        if g_pki_srv_der_len == 0 { return false }
+
+        if !pki_read_key32(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), priv32[0..32]) { return false }
+        let ca_ok = pki_seal_key("cluster-ca", priv32[0..32])
+        zero_slice(priv32[0..32])
+        if !ca_ok { return false }
+
+        if !pki_read_key32(pki_path(pki_dir, "server.key", g_pki_path[0..512]), priv32[0..32]) { return false }
+        let srv_ok = pki_seal_key("server-tls", priv32[0..32])
+        zero_slice(priv32[0..32])
+        if !srv_ok { return false }
+
+        let _ = fs.chmod(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), 0o600u32)
+        let _ = fs.chmod(pki_path(pki_dir, "server.key", g_pki_path[0..512]), 0o600u32)
+        let _ = fs.chmod(pki_path(pki_dir, "client.key", g_pki_path[0..512]), 0o600u32)
+        pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+        g_pki_ready = true
+        return true
+    }
+
+    // Fresh cluster PKI generation.
+    let now_sec = (clock.wall_ns() / 1000000000u64) as i64
+    var nb = now_sec - 60i64
+    if nb < 0i64 { nb = 0i64 }
+    let na = now_sec + 315360000i64
+
+    if !ing_generate_p256_key(priv32[0..32]) { return false }
+    let ca_der_r = x509.MakeSelfSignedP256(priv32[0..32], PKI_CA_CN.as_bytes(), nb, na, g_pki_der_tmp[0..g_pki_der_tmp.len])
+    if ca_der_r.err != 0 || ca_der_r.val == 0 {
+        zero_slice(priv32[0..32])
+        return false
+    }
+    let ca_pem_r = x509.DerToPem(g_pki_der_tmp[0..ca_der_r.val], g_pki_ca_pem[0..g_pki_ca_pem.len])
+    if ca_pem_r.err != 0 || ca_pem_r.val == 0 {
+        zero_slice(priv32[0..32])
+        return false
+    }
+    g_pki_ca_pem_len = ca_pem_r.val
+    let saved_ca = pki_write_file_mode(pki_path(pki_dir, "ca.pem", g_pki_path[0..512]), g_pki_ca_pem[0..g_pki_ca_pem_len], 0o644u32) &&
+        pki_write_key_hex(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), priv32[0..32])
+    let sealed_ca = saved_ca && pki_seal_key("cluster-ca", priv32[0..32])
+    zero_slice(priv32[0..32])
+    if !sealed_ca { return false }
+    pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+    g_pki_ready = true
+
+    // Mint server leaf cert signed keylessly by "cluster-ca".
+    let spem_n = PkiIssueLeafCert(PKI_SRV_CN.as_bytes(), b"localhost", true, false, now_sec, g_pki_pem_tmp[0..g_pki_pem_tmp.len], priv32[0..32])
+    if spem_n == 0 {
+        zero_slice(priv32[0..32])
+        g_pki_ready = false
+        return false
+    }
+    g_pki_srv_der_len = pki_pem_to_der(g_pki_pem_tmp[0..spem_n], g_pki_srv_der[0..g_pki_srv_der.len])
+    let saved_srv = g_pki_srv_der_len > 0 &&
+        pki_write_file_mode(pki_path(pki_dir, "server.crt", g_pki_path[0..512]), g_pki_pem_tmp[0..spem_n], 0o644u32) &&
+        pki_write_key_hex(pki_path(pki_dir, "server.key", g_pki_path[0..512]), priv32[0..32])
+    let sealed_srv = saved_srv && pki_seal_key("server-tls", priv32[0..32])
+    zero_slice(priv32[0..32])
+    if !sealed_srv {
+        g_pki_ready = false
+        return false
+    }
+
+    // Mint default admin client leaf cert signed keylessly by "cluster-ca".
+    let cpem_n = PkiIssueLeafCert(PKI_CLI_CN.as_bytes(), b"k8d-admin", false, true, now_sec, g_pki_pem_tmp[0..g_pki_pem_tmp.len], priv32[0..32])
+    let saved_cli = cpem_n > 0 &&
+        pki_write_file_mode(pki_path(pki_dir, "client.crt", g_pki_path[0..512]), g_pki_pem_tmp[0..cpem_n], 0o644u32) &&
+        pki_write_key_hex(pki_path(pki_dir, "client.key", g_pki_path[0..512]), priv32[0..32])
+    zero_slice(priv32[0..32])
+    if !saved_cli {
+        g_pki_ready = false
+        return false
+    }
+    return true
+}
+
+func PkiIsInitialized() -> bool {
+    return g_pki_ready
+}
+
+func PkiCaPem() -> []u8 {
+    if !g_pki_ready { return b"" }
+    return g_pki_ca_pem[0..g_pki_ca_pem_len]
+}
+
+func PkiCaPemPath() -> str {
+    return str.from_bytes(g_pki_ca_pem_path[0..g_pki_ca_pem_path_len])
+}
+
+func PkiServerCertDer() -> []u8 {
+    if !g_pki_ready { return b"" }
+    return g_pki_srv_der[0..g_pki_srv_der_len]
+}
+
+func PkiSignServerCv(cv_dig32: []u8, mut der_sig_out: []mut u8) -> usize uses /factotum:ctl {
+    if !g_pki_ready || cv_dig32.len != 32 { return 0 }
+    let sr = factotum.VaultSignP256(&g_pki_vault, "server-tls", cv_dig32[0..32], der_sig_out)
+    if sr.err != 0 || sr.val == 0 { return 0 }
+    return sr.val
+}
+
+func WriteCaStatusJSON(mtls_only: bool, peer_cn: []u8, mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"initialized")
+    json.BoolVal(&mut w, dst, g_pki_ready)
+    json.Key(&mut w, dst, b"ca_cn")
+    json.StrVal(&mut w, dst, PKI_CA_CN.as_bytes())
+    json.Key(&mut w, dst, b"ca_sha256")
+    if g_pki_ready { json.StrVal(&mut w, dst, g_pki_ca_sha256[0..64]) }
+    else { json.StrVal(&mut w, dst, b"") }
+    json.Key(&mut w, dst, b"mtls_default")
+    json.BoolVal(&mut w, dst, true)
+    json.Key(&mut w, dst, b"mtls_only")
+    json.BoolVal(&mut w, dst, mtls_only)
+    json.Key(&mut w, dst, b"pq_group")
+    json.StrVal(&mut w, dst, b"X25519MLKEM768")
+    if peer_cn.len > 0 {
+        json.Key(&mut w, dst, b"peer_cn")
+        json.StrVal(&mut w, dst, peer_cn)
+    }
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
