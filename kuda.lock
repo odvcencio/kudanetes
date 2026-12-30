@@ -108,11 +108,11 @@ unsafe_rows = []
 [[package]]
 name = "kudanetes"
 module = "github.com/odvcencio/kudanetes"
-version = "0.22.1"
+version = "0.23.0"
 source = "root"
 commit = ""
-manifest_sha256 = "e539ce003c5718d1c5176faad17549efd5b2341857050820b6827cbf0378e6a4"
-tree_sha256 = "b8002369768bd82c456bf0c9b3c360f38ab8d291309a9576655ebabd488905f4"
+manifest_sha256 = "55b14837d612c64087a04029346157b07c3efa9a3923b455f650e488e3a48375"
+tree_sha256 = "afbca5e4e16fd67fbec64d05dd4bcebf8715d8fcf54fdb3e263fe45fca6c9305"
 uses = ["/fs:rw", "/net:rw", "/clock:ro", "/rand:ro", "/env:ro", "/io/stdin:ro", "/io/stdout:wo", "/io/stderr:wo", "/proc:exec", "/factotum:ctl"]
 unsafe_rows = []
 [package.sources]
