@@ -30,7 +30,7 @@ var g_log_step_lens: [32]usize
 var g_log_step_seen: [32]usize
 var g_log_step_cnt: usize = 0
 var g_log_unesc: [65536]u8
-var g_det_env: [8][512]u8
+var g_det_env: [8][4096]u8
 
 func b_copy(mut dst: []mut u8, src: []u8) -> usize {
     var n = src.len
@@ -505,9 +505,15 @@ func append_parent_env(key: str, mut slot: &mut usize, mut envs: []mut str) uses
     let val = os.env(key) ?? ""
     if val.len == 0 || *slot >= envs.len || *slot >= 8 { return }
     let idx = *slot
-    var p = b_copy(g_det_env[idx][0..512], key.as_bytes())
-    if p < 512 { g_det_env[idx][p] = 61u8; p = p + 1 }
-    p = p + b_copy(g_det_env[idx][p..512], val.as_bytes())
+    let is_path = key == "PATH"
+    var lim = 4096usize
+    if is_path { lim = 4000usize }
+    var p = b_copy(g_det_env[idx][0..lim], key.as_bytes())
+    if p < lim { g_det_env[idx][p] = 61u8; p = p + 1 }
+    p = p + b_copy(g_det_env[idx][p..lim], val.as_bytes())
+    if is_path && !cluster.BytesHasSub(g_det_env[idx][0..p], b"/usr/bin") {
+        p = p + b_copy(g_det_env[idx][p..4096], b":/usr/local/bin:/usr/bin:/bin")
+    }
     envs[idx] = str.from_bytes(g_det_env[idx][0..p])
     *slot = idx + 1
 }
@@ -605,8 +611,8 @@ func run_up_detached(
     append_parent_env("USER", &mut ec, envs[0..8])
     append_parent_env("TERM", &mut ec, envs[0..8])
     if eff_tok.len > 0 && ec < 8 {
-        var tp = b_copy(g_det_env[ec][0..512], b"KUDANETES_TOKEN=")
-        tp = tp + b_copy(g_det_env[ec][tp..512], eff_tok.as_bytes())
+        var tp = b_copy(g_det_env[ec][0..4096], b"KUDANETES_TOKEN=")
+        tp = tp + b_copy(g_det_env[ec][tp..4096], eff_tok.as_bytes())
         envs[ec] = str.from_bytes(g_det_env[ec][0..tp])
         ec = ec + 1
     }
@@ -669,6 +675,8 @@ func run_up_detached(
 }
 
 func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    var cdbuf: [512]u8
+    let cdir = join_dir(dir, b".eusocia/cluster", cdbuf[0..512])
     var pid_path_b: [512]u8
     let pid_path = join_dir(dir, b".k8d/server.pid", pid_path_b[0..512])
     var ep_path_b: [512]u8
@@ -677,6 +685,10 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     if pid <= 0 {
         let _ = stdfs.RemoveIfExists(pid_path)
         let _ = stdfs.RemoveIfExists(ep_path)
+        let ovl_idle = cluster.UnmountClusterOverlays(cdir)
+        if ovl_idle > 0 {
+            println("k8d down: unmounted {} cluster overlay(s)", ovl_idle)
+        }
         println("k8d down: no running server found in {}", dir)
         return 0
     }
@@ -698,6 +710,7 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
             }
         }
     }
+    let ovl_unmounted = cluster.UnmountClusterOverlays(cdir)
     let _ = stdfs.RemoveIfExists(pid_path)
     let _ = stdfs.RemoveIfExists(ep_path)
     var p9_sock_b: [512]u8
@@ -706,6 +719,9 @@ func run_down_cmd(dir: str) -> i32 uses /fs:rw, /proc:exec, /clock:ro, /io/stdou
     var fact_sock_b: [512]u8
     let fact_sock = join_dir(dir, b".k8d/factotum.sock", fact_sock_b[0..512])
     let _ = stdfs.RemoveIfExists(fact_sock)
+    if ovl_unmounted > 0 {
+        println("k8d down: unmounted {} cluster overlay(s)", ovl_unmounted)
+    }
     println("stopped k8d server (pid={})", pid)
     return 0
 }

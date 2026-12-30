@@ -114,7 +114,7 @@ func StartLocalAsync(
         if !airgap { net_flag = "--network=host" }
         var launch: [10]str
         launch[0] = "-c"
-        launch[1] = "(\"$1\" --rootless \"$2\" run -bundle \"$3\" \"$4\" >\"$5\" 2>&1; printf \"%d\" $? >\"$6.tmp\" && mv \"$6.tmp\" \"$6\") </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$7\""
+        launch[1] = "(\"$1\" --rootless \"$2\" run -bundle \"$3\" \"$4\" >\"$5\" 2>&1; printf \"%d\" $? >\"$6.tmp\" && (/usr/bin/mv \"$6.tmp\" \"$6\" 2>/dev/null || /bin/mv \"$6.tmp\" \"$6\")) </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$7\""
         launch[2] = "_"
         launch[3] = runsc_bin
         launch[4] = net_flag
@@ -138,7 +138,7 @@ func StartLocalAsync(
         let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
         var launch: [8]str
         launch[0] = "-c"
-        launch[1] = "(/usr/bin/crun run -b \"$1\" \"$2\" >\"$3\" 2>&1 || /usr/bin/crun --cgroup-manager=disabled run -b \"$1\" \"$2-ncg\" >\"$3\" 2>&1; printf \"%d\" $? >\"$4.tmp\" && mv \"$4.tmp\" \"$4\") </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$5\""
+        launch[1] = "(/usr/bin/crun run -b \"$1\" \"$2\" >\"$3\" 2>&1 || /usr/bin/crun --cgroup-manager=disabled run -b \"$1\" \"$2-ncg\" >\"$3\" 2>&1; printf \"%d\" $? >\"$4.tmp\" && (/usr/bin/mv \"$4.tmp\" \"$4\" 2>/dev/null || /bin/mv \"$4.tmp\" \"$4\")) </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$5\""
         launch[2] = "_"
         launch[3] = str.from_bytes(g_par_p5[0..od_n])
         launch[4] = str.from_bytes(g_par_cid[0..cid_n])

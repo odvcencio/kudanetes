@@ -470,6 +470,119 @@ func unmount_ovl_if_active(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:
     fs.unlink(mpath)
 }
 
+var g_kud_mounts: [262144]u8
+
+// UnmountClusterOverlays kills stray async actor processes (.job.pid) and lazily
+// unmounts any fuse-overlayfs mountpoints strictly under <cluster_dir>/actors/.
+func UnmountClusterOverlays(cluster_dir: str) -> usize uses /fs:rw, /proc:exec {
+    if cluster_dir.len == 0 { return 0 }
+    var abs_cd_b: [640]u8
+    var abs_cd = cluster_dir
+    if cluster_dir.as_bytes()[0] != 47u8 {
+        var cwd_b: [512]u8
+        let cwd_s = proc.cell_here(cwd_b[0..512])
+        if cwd_s.len > 0 {
+            abs_cd = c_join(cwd_s, cluster_dir, abs_cd_b[0..640])
+        }
+    }
+    var actors_b: [640]u8
+    let actors_dir = c_join(abs_cd, "actors", actors_b[0..640])
+    var pfx_b: [656]u8
+    var pfx_n = c_copy(pfx_b[0..656], actors_dir.as_bytes())
+    if pfx_n > 0 && pfx_b[pfx_n - 1] != 47u8 && pfx_n < 656 {
+        pfx_b[pfx_n] = 47u8
+        pfx_n = pfx_n + 1
+    }
+    let pfx = pfx_b[0..pfx_n]
+
+    // Kill stray async actor child processes and clear stale markers.
+    if fs.exists(actors_dir) {
+        let raw_n = fs.list(actors_dir, g_dir_buf[0..65536]) ?? 0usize
+        var off = 0usize
+        while off + 19 <= raw_n {
+            let reclen = get_u16le(g_dir_buf[0..raw_n], off + 16) as usize
+            if reclen < 19 || off + reclen > raw_n { break }
+            let dtype = g_dir_buf[off + 18]
+            var end = off + 19
+            while end < off + reclen && g_dir_buf[end] != 0u8 { end = end + 1 }
+            let nm = g_dir_buf[off + 19..end]
+            off = off + reclen
+            if nm.len == 0 || c_eq(nm, b".") || c_eq(nm, b"..") || dtype != 4u8 { continue }
+            var ab: [640]u8
+            let adir = c_join(actors_dir, str.from_bytes(nm), ab[0..640])
+            var jp_b: [640]u8
+            let jp = c_join(adir, ".job.pid", jp_b[0..640])
+            if fs.exists(jp) {
+                var pb: [32]u8
+                let pn = read_file_bytes(jp, pb[0..32])
+                if pn > 0 {
+                    let jpid = parse_i64(pb[0..pn as usize]) as i32
+                    if jpid > 0 {
+                        let _ = proc.kill(jpid, 9i32)
+                    }
+                }
+                fs.unlink(jp)
+            }
+            var mp_b: [640]u8
+            let mp = c_join(adir, ".ovl.mounted", mp_b[0..640])
+            if fs.exists(mp) {
+                fs.unlink(mp)
+            }
+        }
+    }
+
+    // Lazily unmount every mountpoint in /proc/mounts strictly under <abs_cd>/actors/.
+    let mfd = fs.open_ro("/proc/mounts") ?? -1i32
+    if mfd < 0 { return 0 }
+    var mn: usize = 0
+    while mn < g_kud_mounts.len {
+        let rr = fs.read_fd(mfd, g_kud_mounts[mn..g_kud_mounts.len])
+        if rr.err != 0 || rr.val == 0 { break }
+        mn = mn + rr.val
+    }
+    fs.close(mfd)
+    if mn == 0 { return 0 }
+
+    var fm_bin = "/usr/bin/fusermount3"
+    if !fs.exists(fm_bin) { fm_bin = "/usr/bin/fusermount" }
+    if !fs.exists(fm_bin) { return 0 }
+
+    let data = g_kud_mounts[0..mn]
+    var unmounted: usize = 0
+    var pos: usize = 0
+    while pos < data.len {
+        var eol = pos
+        while eol < data.len && data[eol] != 10u8 { eol = eol + 1 }
+        let line = data[pos..eol]
+        pos = eol + 1
+        var sp1: usize = 0
+        while sp1 < line.len && line[sp1] != 32u8 { sp1 = sp1 + 1 }
+        if sp1 >= line.len { continue }
+        let mp_s = sp1 + 1
+        var mp_e = mp_s
+        while mp_e < line.len && line[mp_e] != 32u8 { mp_e = mp_e + 1 }
+        let mp = line[mp_s..mp_e]
+        if mp.len >= pfx.len {
+            var matched = true
+            for k in 0usize..pfx.len {
+                if mp[k] != pfx[k] { matched = false; break }
+            }
+            if matched {
+                var uargs: [3]str
+                uargs[0] = "-u"
+                uargs[1] = "-z"
+                uargs[2] = str.from_bytes(mp)
+                var un: usize = 0
+                let rc = proc.run(fm_bin, uargs[0..3], b"", g_ovl_out[0..g_ovl_out.len], &mut un, 5000) ?? -1i32
+                if rc == 0 {
+                    unmounted = unmounted + 1
+                }
+            }
+        }
+    }
+    return unmounted
+}
+
 func MountCoWWorkspace(cluster_dir: str, actor_id: []u8, digest: []u8) -> bool uses /fs:rw, /proc:exec {
     if digest.len != 64 || !has_fuse_overlayfs() { return false }
     if !EnsureImmutableLayer(cluster_dir, digest) { return false }

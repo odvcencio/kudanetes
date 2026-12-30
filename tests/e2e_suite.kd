@@ -4066,6 +4066,48 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         kill_all_bg(); eprintln("FAIL: missing kudanetes_cells_zygote_execs_total in /metrics"); return 573
     }
 
+    // 35w. Detached k8d up preserves long PATH for crun oci + k8d down unmounts mid-async overlays.
+    let det_dir = "/tmp/k8d_e2e_det_oci"
+    let det_ep = "127.0.0.1:19584"
+    let _ = stdfs.RemoveAll(det_dir)
+    let _ = fs.mkdir_all(det_dir)
+    var up_cmd: [8]str = ["up", "--detach", "--dir", det_dir, "--listen", det_ep, "--no-mtls", "--no-auth"]
+    if run_bin(k8d, up_cmd[0..8], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d up --detach failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 574
+    }
+    if fs.exists("/usr/bin/crun") {
+        let od_st = http_post(det_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"det-oci\",\"isolation\":\"oci\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"oci-detach-ok\"]}]}", &mut out_n)
+        if od_st != 200 || !b_has(g_e2e_body[0..out_n], b"oci-detach-ok") {
+            var dn_f: [3]str = ["down", "--dir", det_dir]
+            let _ = run_bin(k8d, dn_f[0..3], 10000u32, &mut out_n)
+            kill_all_bg(); eprintln("FAIL: detached oci job expected 200 oci-detach-ok, got {}: {}", od_st, str.from_bytes(g_e2e_body[0..out_n])); return 575
+        }
+    }
+    let as_st = http_post(det_ep, b"/api/v1/jobs/submit?async=1", b"", b"", b"{\"name\":\"det-slow\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sleep\",\"5\"]}]}", &mut out_n)
+    if as_st != 202 {
+        var dn_f2: [3]str = ["down", "--dir", det_dir]
+        let _ = run_bin(k8d, dn_f2[0..3], 10000u32, &mut out_n)
+        kill_all_bg(); eprintln("FAIL: detached async submit expected 202, got {}", as_st); return 576
+    }
+    cluster.WaitPollMs(150u32)
+    var dn_cmd: [3]str = ["down", "--dir", det_dir]
+    if run_bin(k8d, dn_cmd[0..3], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: k8d down failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 577
+    }
+    let mfd = fs.open_ro("/proc/mounts") ?? -1i32
+    if mfd >= 0 {
+        var mn_l: usize = 0
+        while mn_l < g_e2e_mounts.len {
+            let rr = fs.read_fd(mfd, g_e2e_mounts[mn_l..g_e2e_mounts.len])
+            if rr.err != 0 || rr.val == 0 { break }
+            mn_l = mn_l + rr.val
+        }
+        fs.close(mfd)
+        if b_has(g_e2e_mounts[0..mn_l], det_dir.as_bytes()) {
+            kill_all_bg(); eprintln("FAIL: k8d down left mount(s) behind under {}", det_dir); return 578
+        }
+    }
+
     kill_all_bg()
     unmount_e2e_overlays("/tmp/k8d_e2e_")
     clean_e2e_prefix_in_tmp()
