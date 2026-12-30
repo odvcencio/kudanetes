@@ -11,9 +11,10 @@ import (
     std.mesh
     std.plan9 as p9
     std.pqc
+    std.x509
 )
 
-func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var out: [512]u8
     let crc = cluster.SelfCheck(out[0..512])
     if crc != 0 { return 100 + crc }
@@ -123,7 +124,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.17.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.18.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -292,7 +293,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.17.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.18.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -1022,10 +1023,56 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     // Replay of identical packet MUST fail!
     let mrp_r = mesh.OpenPacket(&mut sess_b, m_pkt[0..ms_r.val], m_plain[0..8192])
     if mrp_r.err == 0 { return 1297 }
+
+    // v0.18.0: Zero-config keyless cluster PKI, leaf issuance, VerifyClient, SubjectCN, MtlsPolicyGate.
+    let pki_dir = "/tmp/k8d_ut_pki"
+    let _ = fs.mkdir_all(pki_dir)
+    if !cluster.EnsureClusterPKI(pki_dir) { return 1300 }
+    if !cluster.PkiIsInitialized() { return 1301 }
+    let ca_pem = cluster.PkiCaPem()
+    if ca_pem.len < 100 || !cluster.BytesHasSub(ca_pem, b"BEGIN CERTIFICATE") { return 1302 }
+    if cluster.PkiServerCertDer().len < 100 { return 1303 }
+    // Idempotent reload keeps the exact same CA cert.
+    var ca_copy: [4096]u8
+    let ca_copy_n = ca_pem.len
+    for ci in 0usize..ca_copy_n { ca_copy[ci] = ca_pem[ci] }
+    if !cluster.EnsureClusterPKI(pki_dir) { return 1304 }
+    if cluster.PkiCaPem().len != ca_copy_n || !cluster.BytesHasSub(cluster.PkiCaPem(), ca_copy[0..ca_copy_n]) { return 1305 }
+    // Keyless leaf cert issuance + x509.VerifyClient + x509.SubjectCN.
+    var leaf_pem: [4096]u8
+    var leaf_key: [32]u8
+    let now_s = (clock.wall_ns() / 1000000000u64) as i64
+    let leaf_pem_n = cluster.PkiIssueLeafCert(b"worker-ut", b"worker-ut", false, true, now_s, leaf_pem[0..4096], leaf_key[0..32])
+    if leaf_pem_n < 100 { return 1306 }
+    var leaf_der: [4096]u8
+    var pem_pos = 0usize
+    let lder_n = x509.NextPem(leaf_pem[0..leaf_pem_n], &mut pem_pos, leaf_der[0..4096]) ?? 0usize
+    if lder_n == 0 { return 1307 }
+    let parsed_leaf = x509.Parse(leaf_der[0..lder_n])
+    if parsed_leaf.err != 0 { return 1308 }
+    if str.from_bytes(x509.SubjectCN(&parsed_leaf.val)) != "worker-ut" { return 1309 }
+    var chain: [1][]u8
+    chain[0] = leaf_der[0..lder_n]
+    var cn_out: [256]u8
+    var cn_len = 0usize
+    let vc = x509.VerifyClient(chain[0..1], ca_pem, now_s, cn_out[0..256], &mut cn_len)
+    if vc.err != 0 || str.from_bytes(cn_out[0..cn_len]) != "worker-ut" { return 1310 }
+    // Untrusted CA must fail VerifyClient.
+    let bad_vc = x509.VerifyClient(chain[0..1], leaf_pem[0..leaf_pem_n], now_s, cn_out[0..256], &mut cn_len)
+    if bad_vc.err == 0 { return 1311 }
+    // MtlsPolicyGate fail-closed checks.
+    if !cluster.MtlsPolicyGate(false, false, 0usize) { return 1312 }
+    if cluster.MtlsPolicyGate(true, false, 5usize) { return 1313 }
+    if cluster.MtlsPolicyGate(true, true, 0usize) { return 1314 }
+    if !cluster.MtlsPolicyGate(true, true, 9usize) { return 1315 }
+    // WriteCaStatusJSON includes pq_group and peer_cn when set.
+    var ca_js: [512]u8
+    let ca_jn = cluster.WriteCaStatusJSON(true, b"k8d-admin", ca_js[0..512])
+    if ca_jn == 0 || !cluster.BytesHasSub(ca_js[0..ca_jn], b"X25519MLKEM768") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"mtls_only\":true") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"peer_cn\":\"k8d-admin\"") { return 1316 }
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     let rc = test_core_cluster()
     if rc != 0 {
         eprintln("FAIL kudanetes unit test code={}", rc)

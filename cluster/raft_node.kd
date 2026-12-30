@@ -160,7 +160,7 @@ func VerifyClusterToken(provided: []u8) -> bool {
 
 // ReplicateSnapshotToPeers appends an LSN in deltadb.raft and ships the committed
 // TBS1 binary snapshot to every configured follower peer over HTTP.
-func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /net:rw, /clock:ro {
+func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     if !g_raft.Enabled || g_raft.PeerCount == 0 {
         return 0u32
     }
@@ -198,7 +198,7 @@ func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /n
     return acks
 }
 
-func replicate_snapshot_to_peer(cluster_dir: str, peer_idx: usize, rev: u64) -> bool uses /fs:ro, /net:rw, /clock:ro {
+func replicate_snapshot_to_peer(cluster_dir: str, peer_idx: usize, rev: u64) -> bool uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     var pbuf: [512]u8
     let spath = c_join(cluster_dir, "state.tbs1", pbuf[0..512])
     let sn = read_file_bytes(spath, g_raft_snap_buf[0..2097152])
@@ -224,7 +224,7 @@ func replicate_snapshot_to_peer(cluster_dir: str, peer_idx: usize, rev: u64) -> 
 
 // ReplicateToPeers ships incremental row-delta JSON over POST /api/v1/raft/append,
 // falling back automatically to a full TBS1 snapshot if a peer lags or deltas overflow.
-func ReplicateToPeers(cluster_dir: str, t: &Tables, prev_rev: u64, new_rev: u64) -> u32 uses /fs:ro, /net:rw, /clock:ro {
+func ReplicateToPeers(cluster_dir: str, t: &Tables, prev_rev: u64, new_rev: u64) -> u32 uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     if !g_raft.Enabled || g_raft.PeerCount == 0 {
         return 0u32
     }
@@ -387,7 +387,7 @@ func HandleRaftAppend(
 
 // RaftTick sends leader heartbeats every 250 ms and triggers autonomous majority-quorum
 // leader elections when a follower misses heartbeats beyond ElectionTimeoutMs.
-func RaftTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:ro, /net:rw, /clock:ro {
+func RaftTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     if !g_raft.Enabled || g_raft.PeerCount == 0 {
         return
     }

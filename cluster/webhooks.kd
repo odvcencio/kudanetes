@@ -46,7 +46,7 @@ func TriggerWebhookHTTP(
     now_ms: i64,
     mut resp_out: []mut u8,
     mut status_out: &mut i32,
-) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *status_out = 500
     let row = FindRowByKey(t.Webhooks, name)
     if row < 0 {

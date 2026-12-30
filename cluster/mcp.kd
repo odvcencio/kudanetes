@@ -106,7 +106,7 @@ func HandleMCPRequest(
     req_body: []u8,
     now_ms: i64,
     mut resp_out: []mut u8,
-) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> usize uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let idf = json.Field(req_body, b"id")
     var id_raw = b"null"[0..4]
     if idf.err == 0 {
@@ -151,7 +151,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.17.0")
+        json.StrVal(&mut w, resp_out, b"0.18.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)

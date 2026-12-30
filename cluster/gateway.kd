@@ -9,6 +9,7 @@ import (
     std.http
     std.json
     std.text
+    std.tls
     std.url
 )
 
@@ -21,6 +22,16 @@ var g_srv_man_dir: [512]u8
 var g_srv_last_reconcile_ms: i64 = 0
 var g_srv_p9_addr: [160]u8
 var g_srv_p9_addr_len: usize = 0
+var g_srv_tls: tls.Conn
+var g_srv_is_tls: bool = false
+var g_srv_mtls_only: bool = false
+var g_srv_no_mtls: bool = false
+var g_srv_peer_cn: [256]u8
+var g_srv_peer_cn_len: usize = 0
+var g_srv_ch_rec: [16645]u8
+var g_srv_tx_hdr: [4096]u8
+var g_srv_file_chunk: [16384]u8
+var g_ca_issue_pem: [4096]u8
 var g_factotum_payload: [65536]u8
 var g_factotum_nonce: [64]u8
 var g_factotum_aad: [1024]u8
@@ -32,6 +43,120 @@ var g_sse_hdr: [128]u8
 // host:port or unix:/path) started alongside ServeHTTP.
 func SetServerP9Addr(addr: str) {
     g_srv_p9_addr_len = c_copy(g_srv_p9_addr[0..160], addr.as_bytes())
+}
+
+func SetServerMtlsOnly(v: bool) {
+    g_srv_mtls_only = v
+}
+
+func SetServerNoMtls(v: bool) {
+    g_srv_no_mtls = v
+}
+
+func gw_write_raw(conn: i32, data: []u8) -> bool uses /net:rw, /clock:ro {
+    if data.len == 0 { return true }
+    if g_srv_is_tls {
+        let wr = tls.Write(&mut g_srv_tls, conn, data)
+        return wr.err == 0
+    }
+    let wr = net.write_timeout(conn, data, 5000u32)
+    return wr.err == 0 && wr.val == data.len
+}
+
+func gw_hdr_has_conn_close(extra_hdrs: []u8) -> bool {
+    return reg_find_sub(extra_hdrs, b"Connection:") >= 0 || reg_find_sub(extra_hdrs, b"connection:") >= 0
+}
+
+func gw_write_resp_hdr(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, body_len: u64) -> bool uses /net:rw, /clock:ro {
+    var n = http.Head(g_srv_tx_hdr[0..4096], status, extra_hdrs)
+    if mime.len > 0 {
+        n = n + c_copy(g_srv_tx_hdr[n..4096], b"Content-Type: ")
+        n = n + c_copy(g_srv_tx_hdr[n..4096], mime)
+        n = n + c_copy(g_srv_tx_hdr[n..4096], b"\r\n")
+    }
+    var nb: [32]u8
+    n = n + c_copy(g_srv_tx_hdr[n..4096], b"Content-Length: ")
+    n = n + c_copy(g_srv_tx_hdr[n..4096], fmt_u64(body_len, nb[0..32]))
+    if gw_hdr_has_conn_close(extra_hdrs) {
+        n = n + c_copy(g_srv_tx_hdr[n..4096], b"\r\n\r\n")
+    } else {
+        n = n + c_copy(g_srv_tx_hdr[n..4096], b"\r\nConnection: close\r\n\r\n")
+    }
+    return gw_write_raw(conn, g_srv_tx_hdr[0..n])
+}
+
+func gw_send_bytes(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, body: []u8) -> bool uses /net:rw, /clock:ro {
+    if !g_srv_is_tls {
+        return http.SendBytes(conn, status, mime, extra_hdrs, body)
+    }
+    if !gw_write_resp_hdr(conn, status, mime, extra_hdrs, body.len as u64) { return false }
+    if body.len == 0 { return true }
+    var off = 0usize
+    while off < body.len {
+        var end = off + 16384usize
+        if end > body.len { end = body.len }
+        let wr = tls.Write(&mut g_srv_tls, conn, body[off..end])
+        if wr.err != 0 { return false }
+        off = end
+    }
+    return true
+}
+
+func gw_send_json(conn: i32, status: usize, extra_hdrs: []u8, body: []u8) -> bool uses /net:rw, /clock:ro {
+    if !g_srv_is_tls {
+        return http.SendJSON(conn, status, extra_hdrs, body)
+    }
+    return gw_send_bytes(conn, status, b"application/json", extra_hdrs, body)
+}
+
+func gw_write_json(conn: i32, status: usize, body: []u8) -> bool uses /net:rw, /clock:ro {
+    return gw_send_json(conn, status, b"", body)
+}
+
+func gw_write_no_content(conn: i32) -> bool uses /net:rw, /clock:ro {
+    if !g_srv_is_tls {
+        return http.WriteNoContent(conn)
+    }
+    return gw_write_resp_hdr(conn, 204, b"", b"", 0u64)
+}
+
+func gw_send_file_stream(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, path: str) -> bool uses /fs:ro, /net:rw, /clock:ro {
+    if !g_srv_is_tls {
+        return http.SendFileStream(conn, status, mime, extra_hdrs, path)
+    }
+    let fd = fs.open_ro(path) ?? -1i32
+    if fd < 0 { return false }
+    defer fs.close(fd)
+    let fsz = fs.fsize(fd) ?? 0u64
+    if !gw_write_resp_hdr(conn, status, mime, extra_hdrs, fsz) { return false }
+    var off = 0u64
+    while off < fsz {
+        var want = g_srv_file_chunk.len
+        if fsz - off < (want as u64) { want = (fsz - off) as usize }
+        let got = fs.pread(fd, off, g_srv_file_chunk[0..want]) ?? 0usize
+        if got == 0 { return false }
+        if !gw_write_raw(conn, g_srv_file_chunk[0..got]) { return false }
+        off = off + (got as u64)
+    }
+    return true
+}
+
+func gw_j_bool(obj: []u8, key: []u8, def: bool) -> bool {
+    let f = json.Field(obj, key)
+    if f.err != 0 { return def }
+    let raw = strip_quotes(obj[f.val.start..f.val.end])
+    if c_eq(raw, b"true") || c_eq(raw, b"1") { return true }
+    if c_eq(raw, b"false") || c_eq(raw, b"0") { return false }
+    return def
+}
+
+func gw_close_conn(conn: i32) uses /net:rw, /clock:ro {
+    if g_srv_is_tls {
+        tls.Close(&mut g_srv_tls, conn)
+        g_srv_is_tls = false
+        g_srv_peer_cn_len = 0
+    }
+    net.close(conn)
 }
 var g_redir_hdr: [256]u8
 var g_gw_exec_argv_b: [31][256]u8
@@ -53,7 +178,7 @@ func InvokeActorWithSecrets(
     mut woke_out: &mut bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *woke_out = false
     *out_len = 0
     let arow = FindRowByKey(t.Actors, actor_id)
@@ -109,12 +234,12 @@ func InvokeActor(
     mut woke_out: &mut bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var empty_s: [1]str
     return InvokeActorWithSecrets(cluster_dir, t, actor_id, argv, cost_micros, egress_host, empty_s[0..0], empty_s[0..0], now_ms, woke_out, out_buf, out_len)
 }
 
-func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+func SuspendActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64, mut digest_out: []mut u8) -> usize uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     let arow = FindRowByKey(t.Actors, actor_id)
     if arow < 0 { return 0 }
     var node_b: [128]u8
@@ -161,7 +286,7 @@ func ForkActor(
     child_id: []u8,
     now_ms: i64,
     mut ckpt_out: []mut u8,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     let prow = FindRowByKey(t.Actors, parent_id)
     if prow < 0 { return -1 }
     var tmpl_b: [128]u8
@@ -232,7 +357,7 @@ func CallService(
     mut woke_out: &mut bool,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *actor_len = 0
     *woke_out = false
     *out_len = 0
@@ -321,7 +446,7 @@ func ResumeActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, now_ms: i64) 
 // SubmitJob lowers a standalone JobSpec (kudanetes.io/v1alpha1) into DeltaDB
 // resources (Gateway, WorkerPool, ActorTemplate, WorkflowRun, SandboxClaim) and
 // runs `race` branches and DAG waves in parallel across Ready cluster nodes.
-func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if out_json.len > 0 { out_json[0] = 0u8 }
     let pipe = job.Name[0..job.NameLen]
     let phash = job.PlanHash[0..job.PlanHashLen]
@@ -610,7 +735,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     return 0
 }
 
-func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func SubmitJobJSON(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if !ParseJobSpecJSON(raw_json, &mut g_job) {
         let msg = b"{\"error\":\"invalid kudanetes job JSON (expected non-empty steps array)\"}"
         let n = c_copy(out_json, msg)
@@ -680,6 +805,7 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/factotum/transit/rewrap" ||
         ps == "/api/v1/ingress/routes" ||
         ps == "/api/v1/mesh/status" ||
+        ps == "/api/v1/ca/issue" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore"
 }
@@ -704,7 +830,7 @@ func verify_request_token(req_buf: []u8, hdr_off: usize) -> bool {
     return verify_request_token_role(req_buf, hdr_off, 0i64, role_b[0..32], &mut role_n)
 }
 
-func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     let prev_rev = t.Revision
     var dirty = TickAsyncJobs(cluster_dir, t, now_ms)
     if RaftIsLeader() && TickCronJobs(cluster_dir, t, now_ms) {
@@ -747,15 +873,15 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
     if conn < 0 { return false }
     let req_opt = srv_read_http_request(conn, g_pump_req[0..g_pump_req.len], 2000u32)
     if req_opt.is_none() {
-        net.close(conn)
+        gw_close_conn(conn)
         return true
     }
     let req = req_opt.unwrap_or(http.Request.{})
     let ps = str.from_bytes(http.StripQuery(req.target))
     let is_ro = req.method == http.Method.Get || req.method == http.Method.Head
     if !is_ro || !str.starts_with(ps, "/v2/") || ps.len <= 4 {
-        let _ = http.SendJSON(conn, 503, b"Retry-After: 1\r\n", b"{\"error\":\"busy pulling image\"}")
-        net.close(conn)
+        let _ = gw_send_json(conn, 503, b"Retry-After: 1\r\n", b"{\"error\":\"busy pulling image\"}")
+        gw_close_conn(conn)
         return true
     }
     if g_raft.TokenLen > 0 {
@@ -764,7 +890,7 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
         var role_n = 0usize
         if !verify_request_token_role(g_pump_req[0..g_pump_req.len], req.headersOff, now_unix, role_b[0..32], &mut role_n) {
             reg_send_error(conn, 401, b"UNAUTHORIZED", b"authentication required")
-            net.close(conn)
+            gw_close_conn(conn)
             return true
         }
     }
@@ -776,13 +902,13 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
         let dig = tail[(bl_idx as usize) + 7..tail.len]
         if !IsValidRegistryRepo(repo) || !IsValidRegistryDigest(dig) {
             reg_send_error(conn, 400, b"DIGEST_INVALID", b"invalid repo or digest")
-            net.close(conn)
+            gw_close_conn(conn)
             return true
         }
         let bpath = reg_blob_path(cluster_dir, dig[7..71], g_reg_p2[0..512])
         if !fs.exists(bpath) {
             reg_send_error(conn, 404, b"BLOB_UNKNOWN", b"blob not found")
-            net.close(conn)
+            gw_close_conn(conn)
             return true
         }
         var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
@@ -796,9 +922,9 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
                 let _ = reg_send_raw_head(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], sr.val)
             }
         } else {
-            let _ = http.SendFileStream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
+            let _ = gw_send_file_stream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
         }
-        net.close(conn)
+        gw_close_conn(conn)
         return true
     }
     let mf_idx = reg_find_sub(tail, b"/manifests/")
@@ -807,7 +933,7 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
         let ref_b = tail[(mf_idx as usize) + 11..tail.len]
         if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(ref_b) {
             reg_send_error(conn, 400, b"MANIFEST_INVALID", b"invalid repo or manifest ref")
-            net.close(conn)
+            gw_close_conn(conn)
             return true
         }
         var dig_b: [72]u8
@@ -828,13 +954,13 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
         }
         if dig_n != 71 || !IsValidRegistryDigest(dig_b[0..71]) {
             reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest not found")
-            net.close(conn)
+            gw_close_conn(conn)
             return true
         }
         let bpath = reg_blob_path(cluster_dir, dig_b[7..71], g_reg_p2[0..512])
         if !fs.exists(bpath) {
             reg_send_error(conn, 404, b"MANIFEST_UNKNOWN", b"manifest blob missing")
-            net.close(conn)
+            gw_close_conn(conn)
             return true
         }
         var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
@@ -848,9 +974,9 @@ func PumpRegistryOnce(cluster_dir: str, t: &mut Tables) -> bool uses /fs:ro, /ne
                 let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sr.val)
             }
         } else {
-            let _ = http.SendFileStream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
+            let _ = gw_send_file_stream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
         }
-        net.close(conn)
+        gw_close_conn(conn)
         return true
     }
     reg_send_error(conn, 404, b"UNSUPPORTED", b"unsupported registry route")
@@ -894,7 +1020,88 @@ func srv_read_http_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?ht
     return some(rr.val)
 }
 
-func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func srv_read_exact_net(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> usize uses /net:rw {
+    var got = 0usize
+    while got < buf.len {
+        let rr = net.read_timeout(conn, buf[got..buf.len], timeout_ms)
+        if rr.err != 0 || rr.val == 0 { break }
+        got = got + rr.val
+    }
+    return got
+}
+
+// srv_read_multiplexed_request detects TLS ClientHello (0x16 0x03) on the first 5 bytes.
+// TLS connections complete a keyless Hybrid PQ (X25519MLKEM768) mTLS handshake against the Cluster CA.
+// Plaintext connections are rejected with 426 Upgrade Required when g_srv_mtls_only is set.
+func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32) -> ?http.Request uses /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
+    g_srv_is_tls = false
+    g_srv_peer_cn_len = 0
+    var hdr5: [5]u8
+    let got5 = srv_read_exact_net(conn, hdr5[0..5], timeout_ms)
+    if got5 == 0 { return none }
+
+    if got5 == 5 && hdr5[0] == 22u8 && hdr5[1] == 3u8 {
+        if !PkiIsInitialized() { return none }
+        let rec_len = (hdr5[3] as usize) * 256usize + (hdr5[4] as usize)
+        if rec_len < 4 || rec_len > 16640 { return none }
+        let _ = c_copy(g_srv_ch_rec[0..5], hdr5[0..5])
+        let body_got = srv_read_exact_net(conn, g_srv_ch_rec[5..5 + rec_len], timeout_ms)
+        if body_got != rec_len { return none }
+        var seed: [96]u8
+        if os.random(seed[0..96]).err != 0 { return none }
+        let now_sec = (clock.wall_ns() / 1000000000u64) as i64
+        var cv_dig: [32]u8
+        let sh = tls.ServerStartHandshakeMtls(
+            &mut g_srv_tls,
+            g_srv_ch_rec[0..5 + rec_len],
+            seed[0..32],
+            seed[32..64],
+            seed[64..96],
+            PkiServerCertDer(),
+            PkiCaPem(),
+            now_sec,
+            cv_dig[0..32],
+        )
+        zero_slice(seed[0..96])
+        if sh.err != 0 { return none }
+        var der_sig: [96]u8
+        let sig_len = PkiSignServerCv(cv_dig[0..32], der_sig[0..96])
+        if sig_len == 0 { return none }
+        let ac = tls.AcceptMtlsComplete(&mut g_srv_tls, conn, der_sig[0..sig_len], timeout_ms)
+        if ac.err != 0 || !tls.IsMutualTls(&g_srv_tls) { return none }
+        g_srv_is_tls = true
+        let pcn = tls.PeerCommonName(&g_srv_tls)
+        g_srv_peer_cn_len = c_copy(g_srv_peer_cn[0..256], pcn)
+
+        var total = 0usize
+        while total < buf.len {
+            let rr = tls.Read(&mut g_srv_tls, conn, buf[total..buf.len])
+            if rr.err != 0 || rr.val == 0 { break }
+            total = total + rr.val
+            let m = http.ParseWire(buf[0..total])
+            if m.state == 1 { return http.Parse(conn, buf[0..total]) }
+            if m.state < 0 { return none }
+        }
+        return none
+    }
+
+    if g_srv_mtls_only {
+        let _ = gw_send_json(conn, 426, b"", b"{\"error\":\"mTLS required (X25519MLKEM768)\"}")
+        return none
+    }
+    var total = c_copy(buf[0..buf.len], hdr5[0..got5])
+    while total < buf.len {
+        let m = http.ParseWire(buf[0..total])
+        if m.state == 1 { return http.Parse(conn, buf[0..total]) }
+        if m.state < 0 { return none }
+        let rr = net.read_timeout(conn, buf[total..buf.len], timeout_ms)
+        if rr.err != 0 || rr.val == 0 { break }
+        total = total + rr.val
+    }
+    return http.Parse(conn, buf[0..total])
+}
+
+func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
         eprintln("kudanetes server: bind failed on {}", listen_addr)
@@ -911,6 +1118,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         println("kudanetes vault: initialized (sealed — run `k8d vault unseal`)")
     }
     let _ = LoadSecretVersions(cluster_dir)
+    if !g_srv_no_mtls {
+        if EnsureClusterPKI(cluster_dir) {
+            println("kudanetes mTLS (default): https://{} (Keyless X25519MLKEM768, CA: {})", listen_addr, PkiCaPemPath())
+        } else {
+            eprintln("kudanetes server: warning - failed to initialize cluster PKI")
+        }
+    }
     // Auto-apply declarative manifests from <cluster_dir>/manifests on startup.
     let man_dir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
     let boot_ms = (clock.wall_ns() / 1000000u64) as i64
@@ -952,9 +1166,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if p9_enabled || fact_enabled { accept_ms = 10u32 }
         let conn = net.accept_timeout(listener.fd, accept_ms) ?? -1i32
         if conn < 0 { continue }
-        let req_opt = srv_read_http_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
+        let req_opt = srv_read_multiplexed_request(conn, g_srv_req[0..g_srv_req.len], 8000u32)
         if req_opt.is_none() {
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
         let req = req_opt.unwrap_or(http.Request.{})
@@ -962,24 +1176,59 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         let now_ms = (clock.wall_ns() / 1000000u64) as i64
 
         if ps == "/healthz" {
-            let _ = http.WriteJSON(conn, 200, b"{\"ok\":true,\"backend\":\"deltadb-v0.6.0\",\"runtime\":\"kudanetes\",\"version\":\"0.17.0\"}")
-            net.close(conn)
+            var hw = json.JsonInit(256)
+            json.ObjBegin(&mut hw, g_http_resp[0..256])
+            json.Key(&mut hw, g_http_resp[0..256], b"ok")
+            json.BoolVal(&mut hw, g_http_resp[0..256], true)
+            json.Key(&mut hw, g_http_resp[0..256], b"backend")
+            json.StrVal(&mut hw, g_http_resp[0..256], b"deltadb-v0.6.0")
+            json.Key(&mut hw, g_http_resp[0..256], b"runtime")
+            json.StrVal(&mut hw, g_http_resp[0..256], b"kudanetes")
+            json.Key(&mut hw, g_http_resp[0..256], b"version")
+            json.StrVal(&mut hw, g_http_resp[0..256], b"0.18.0")
+            json.Key(&mut hw, g_http_resp[0..256], b"mtls")
+            json.BoolVal(&mut hw, g_http_resp[0..256], g_srv_is_tls)
+            json.Key(&mut hw, g_http_resp[0..256], b"pq_group")
+            json.StrVal(&mut hw, g_http_resp[0..256], b"X25519MLKEM768")
+            if g_srv_is_tls && g_srv_peer_cn_len > 0 {
+                json.Key(&mut hw, g_http_resp[0..256], b"peer_cn")
+                json.StrVal(&mut hw, g_http_resp[0..256], g_srv_peer_cn[0..g_srv_peer_cn_len])
+            }
+            json.ObjEnd(&mut hw, g_http_resp[0..256])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..hw.pos])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/ca/cert" && req.method == http.Method.Get {
+            let capem = PkiCaPem()
+            if capem.len == 0 {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"cluster PKI not initialized\"}")
+            } else {
+                let _ = gw_send_bytes(conn, 200, b"application/x-pem-file", b"", capem)
+            }
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/ca/status" && req.method == http.Method.Get {
+            let cn = WriteCaStatusJSON(g_srv_mtls_only, g_srv_peer_cn[0..g_srv_peer_cn_len], g_http_resp[0..1024])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..cn])
+            gw_close_conn(conn)
             continue
         }
         if ps == "/ui/registry" {
             var rhdr_b: [1024]u8
             var rhdr_n = 0usize
             let rn = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], rhdr_b[0..1024], &mut rhdr_n)
-            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", rhdr_b[0..rhdr_n], g_http_resp[0..rn])
-            net.close(conn)
+            let _ = gw_send_bytes(conn, 200, b"text/html; charset=utf-8", rhdr_b[0..rhdr_n], g_http_resp[0..rn])
+            gw_close_conn(conn)
             continue
         }
         if ps == "/ui/events" {
             var ehdr_b: [1024]u8
             var ehdr_n = 0usize
             let en = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], ehdr_b[0..1024], &mut ehdr_n)
-            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", ehdr_b[0..ehdr_n], g_http_resp[0..en])
-            net.close(conn)
+            let _ = gw_send_bytes(conn, 200, b"text/html; charset=utf-8", ehdr_b[0..ehdr_n], g_http_resp[0..en])
+            gw_close_conn(conn)
             continue
         }
         if ps == "/v2" || str.starts_with(ps, "/v2/") {
@@ -989,25 +1238,25 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = Save(cluster_dir)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_reg_rev, t.Revision)
             }
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
         if ps == "/metrics" && req.method == http.Method.Get {
             let mn = WritePrometheusMetrics(&t, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendBytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", g_http_resp[0..mn])
-            net.close(conn)
+            let _ = gw_send_bytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", g_http_resp[0..mn])
+            gw_close_conn(conn)
             continue
         }
         if ps == "/api/v1/doctor" {
             let n = ProbeDoctorJSON(g_http_resp[0..g_http_resp.len])
-            let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
-            net.close(conn)
+            let _ = gw_write_json(conn, 200, g_http_resp[0..n])
+            gw_close_conn(conn)
             continue
         }
         if ps == "/api/v1/raft/status" && req.method == http.Method.Get {
             let n = WriteRaftStatusJSON(&t, g_http_resp[0..g_http_resp.len])
-            let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
-            net.close(conn)
+            let _ = gw_write_json(conn, 200, g_http_resp[0..n])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1026,17 +1275,67 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             ps == "/api/v1/mesh/status" ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore"
-        if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
+        let has_mtls = g_srv_is_tls && g_srv_peer_cn_len > 0
+        if has_mtls && !has_tok {
+            let pcn = g_srv_peer_cn[0..g_srv_peer_cn_len]
+            if c_eq(pcn, b"k8d-admin") || str.starts_with(str.from_bytes(pcn), "admin") {
+                req_role_n = c_copy(req_role_b[0..32], b"admin")
+            } else {
+                req_role_n = c_copy(req_role_b[0..32], b"worker")
+            }
+            if c_eq(req_role_b[0..req_role_n], b"worker") && (is_admin_route(ps) || !is_worker_allowed_route(ps, req.method)) {
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: worker cert cannot call admin endpoint\"}")
+                gw_close_conn(conn)
+                continue
+            }
+        } else if (needs_auth || has_tok) && g_raft.TokenLen > 0 {
             if !verify_request_token_role(g_srv_req[0..g_srv_req.len], req.headersOff, now_unix, req_role_b[0..32], &mut req_role_n) {
-                let _ = http.SendJSON(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 401, b"", b"{\"error\":\"unauthorized\"}")
+                gw_close_conn(conn)
                 continue
             }
             if c_eq(req_role_b[0..req_role_n], b"worker") && (is_admin_route(ps) || !is_worker_allowed_route(ps, req.method)) {
-                let _ = http.SendJSON(conn, 403, b"", b"{\"error\":\"forbidden: worker token cannot call admin endpoint\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: worker token cannot call admin endpoint\"}")
+                gw_close_conn(conn)
                 continue
             }
+        }
+
+        if ps == "/api/v1/ca/issue" && req.method == http.Method.Post {
+            if !PkiIsInitialized() {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"cluster PKI not initialized\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            let icn = j_str(req.body, b"cn")
+            var isan = j_str(req.body, b"san")
+            if isan.len == 0 { isan = icn }
+            let is_srv = gw_j_bool(req.body, b"server", false)
+            let is_cli = gw_j_bool(req.body, b"client", true)
+            var ikey: [32]u8
+            let ipem_n = PkiIssueLeafCert(icn, isan, is_srv, is_cli, now_unix, g_ca_issue_pem[0..g_ca_issue_pem.len], ikey[0..32])
+            if ipem_n == 0 {
+                zero_slice(ikey[0..32])
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to issue leaf certificate\"}")
+                gw_close_conn(conn)
+                continue
+            }
+            var ihex: [64]u8
+            let _ = hex.Encode(ikey[0..32], ihex[0..64])
+            zero_slice(ikey[0..32])
+            var iw = json.JsonInit(g_http_resp.len)
+            json.ObjBegin(&mut iw, g_http_resp[0..g_http_resp.len])
+            json.Key(&mut iw, g_http_resp[0..g_http_resp.len], b"cn")
+            json.StrVal(&mut iw, g_http_resp[0..g_http_resp.len], icn)
+            json.Key(&mut iw, g_http_resp[0..g_http_resp.len], b"cert_pem")
+            json.StrVal(&mut iw, g_http_resp[0..g_http_resp.len], g_ca_issue_pem[0..ipem_n])
+            json.Key(&mut iw, g_http_resp[0..g_http_resp.len], b"key_hex")
+            json.StrVal(&mut iw, g_http_resp[0..g_http_resp.len], ihex[0..64])
+            json.ObjEnd(&mut iw, g_http_resp[0..g_http_resp.len])
+            zero_slice(ihex[0..64])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..iw.pos])
+            gw_close_conn(conn)
+            continue
         }
 
         // Follower 307 leader redirect for non-Raft mutating writes.
@@ -1057,8 +1356,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 json.Key(&mut w, g_http_resp[0..512], b"leader_addr")
                 json.StrVal(&mut w, g_http_resp[0..512], la_b[0..la_n])
                 json.ObjEnd(&mut w, g_http_resp[0..512])
-                let _ = http.SendBytes(conn, 307, b"application/json", g_redir_hdr[0..hp], g_http_resp[0..w.pos])
-                net.close(conn)
+                let _ = gw_send_bytes(conn, 307, b"application/json", g_redir_hdr[0..hp], g_http_resp[0..w.pos])
+                gw_close_conn(conn)
                 continue
             }
         }
@@ -1067,11 +1366,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = Save(cluster_dir)
             let sn = EncodeSnapshotBytes(g_cluster_snap[0..SNAP_CAP])
             if sn == 0 {
-                let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"snapshot encode failed\"}")
+                let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"snapshot encode failed\"}")
             } else {
-                let _ = http.SendBytes(conn, 200, b"application/octet-stream", b"", g_cluster_snap[0..sn])
+                let _ = gw_send_bytes(conn, 200, b"application/octet-stream", b"", g_cluster_snap[0..sn])
             }
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
 
@@ -1090,11 +1389,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 json.Key(&mut w, g_http_resp[0..256], b"revision")
                 json.U64Val(&mut w, g_http_resp[0..256], t.Revision)
                 json.ObjEnd(&mut w, g_http_resp[0..256])
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
             } else {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid TBS1 snapshot\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid TBS1 snapshot\"}")
             }
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
 
@@ -1105,22 +1404,22 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if !dry_run {
                 let _ = EmitClusterEvent(now_ms, b"image.gc", b"registry", g_http_resp[0..gn])
             }
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..gn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..gn])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/vault/status" && req.method == http.Method.Get {
             let vn = WriteVaultStatusJSON(g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..vn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..vn])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/ingress/routes" && req.method == http.Method.Get {
             let rn = IngressRouteListGlobalJSON(g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..rn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..rn])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1129,23 +1428,23 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let pfx = j_str(req.body, b"prefix")
             if c_eq(act, b"del") || c_eq(act, b"delete") {
                 if pfx.len == 0 || !IngressRouteDeleteGlobal(pfx) {
-                    let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"route not found\"}")
+                    let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"route not found\"}")
                 } else {
                     let _ = EmitClusterEvent(now_ms, b"ingress.routes.updated", b"http", pfx)
                     let rn = IngressRouteListGlobalJSON(g_http_resp[0..g_http_resp.len])
-                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..rn])
+                    let _ = gw_send_json(conn, 200, b"", g_http_resp[0..rn])
                 }
             } else {
                 let up = j_str(req.body, b"upstream")
                 if pfx.len == 0 || up.len == 0 || !IngressRouteSetGlobal(pfx, up) {
-                    let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid ingress route (prefix starting with / and upstream required)\"}")
+                    let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid ingress route (prefix starting with / and upstream required)\"}")
                 } else {
                     let _ = EmitClusterEvent(now_ms, b"ingress.routes.updated", pfx, up)
                     let rn = IngressRouteListGlobalJSON(g_http_resp[0..g_http_resp.len])
-                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..rn])
+                    let _ = gw_send_json(conn, 200, b"", g_http_resp[0..rn])
                 }
             }
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
 
@@ -1159,8 +1458,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 mesh_base = str.from_bytes(mesh_base_b[0..bn])
             }
             let mn = WriteMeshStatusJSON(mesh_base, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..mn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..mn])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1173,8 +1472,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if vst == 200 && t.Revision != prev_v_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_v_rev, t.Revision)
             }
-            let _ = http.SendJSON(conn, vst, b"", g_http_resp[0..vlen])
-            net.close(conn)
+            let _ = gw_send_json(conn, vst as usize, b"", g_http_resp[0..vlen])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1182,23 +1481,23 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let sh = j_str(req.body, b"share")
             var vlen = 0usize
             let vst = VaultUnseal(cluster_dir, sh, now_ms, g_http_resp[0..g_http_resp.len], &mut vlen)
-            let _ = http.SendJSON(conn, vst, b"", g_http_resp[0..vlen])
-            net.close(conn)
+            let _ = gw_send_json(conn, vst as usize, b"", g_http_resp[0..vlen])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/vault/seal" && req.method == http.Method.Post {
             VaultSeal(now_ms)
             let vn = WriteVaultStatusJSON(g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..vn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..vn])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/sign" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1208,8 +1507,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
             let pf = json.Field(req.body, b"payload")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || pf.err != 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum sign request (valid secret and payload required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid factotum sign request (valid secret and payload required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             let pay_raw = strip_quotes(req.body[pf.val.start..pf.val.end])
@@ -1217,8 +1516,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var sig_hex: [64]u8
             let hn = FactotumSignHMAC(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_payload[0..pay_n], sig_hex[0..64])
             if hn != 64 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = EmitClusterEvent(now_ms, b"factotum.signed", fname_b[0..fname_n], fns_b[0..fns_n])
@@ -1229,15 +1528,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..512], b"hmac_sha256")
             json.StrVal(&mut w, g_http_resp[0..512], sig_hex[0..64])
             json.ObjEnd(&mut w, g_http_resp[0..512])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/verify" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1248,13 +1547,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let pf = json.Field(req.body, b"payload")
             let sig_in = j_str(req.body, b"hmac_sha256")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || pf.err != 0 || sig_in.len != 64 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum verify request (secret, payload, and 64-char hmac_sha256 required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid factotum verify request (secret, payload, and 64-char hmac_sha256 required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let pay_raw = strip_quotes(req.body[pf.val.start..pf.val.end])
@@ -1267,15 +1566,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..256], b"valid")
             json.BoolVal(&mut w, g_http_resp[0..256], valid)
             json.ObjEnd(&mut w, g_http_resp[0..256])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/seal" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1286,19 +1585,19 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let nhex = j_str(req.body, b"nonce_hex")
             let pf = json.Field(req.body, b"plaintext")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || nhex.len == 0 || pf.err != 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum seal request (secret, nonce_hex, and plaintext required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid factotum seal request (secret, nonce_hex, and plaintext required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let nr = hex.Decode(nhex, g_factotum_nonce[0..64])
             if nr.err != 0 || nr.val == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid nonce_hex\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid nonce_hex\"}")
+                gw_close_conn(conn)
                 continue
             }
             let aad_raw = j_str(req.body, b"aad")
@@ -1307,8 +1606,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let pt_n = json_unescape_copy(pt_raw, g_factotum_payload[0..g_factotum_payload.len])
             let sn = FactotumSealAEAD(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_nonce[0..nr.val], g_factotum_aad[0..aad_n], g_factotum_payload[0..pt_n], g_factotum_bin[0..g_factotum_bin.len])
             if sn == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"aead seal failed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"aead seal failed\"}")
+                gw_close_conn(conn)
                 continue
             }
             let hn = hex.Encode(g_factotum_bin[0..sn], g_factotum_hex[0..g_factotum_hex.len]) ?? 0usize
@@ -1321,15 +1620,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"sealed_hex")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_factotum_hex[0..hn])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/open" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1340,28 +1639,28 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let nhex = j_str(req.body, b"nonce_hex")
             let shex = j_str(req.body, b"sealed_hex")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || nhex.len == 0 || shex.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid factotum open request (secret, nonce_hex, and sealed_hex required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid factotum open request (secret, nonce_hex, and sealed_hex required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let nr = hex.Decode(nhex, g_factotum_nonce[0..64])
             let sr = hex.Decode(shex, g_factotum_bin[0..g_factotum_bin.len])
             if nr.err != 0 || nr.val == 0 || sr.err != 0 || sr.val == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid hex input\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid hex input\"}")
+                gw_close_conn(conn)
                 continue
             }
             let aad_raw = j_str(req.body, b"aad")
             let aad_n = json_unescape_copy(aad_raw, g_factotum_aad[0..1024])
             let pn = FactotumOpenAEAD(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_nonce[0..nr.val], g_factotum_aad[0..aad_n], g_factotum_bin[0..sr.val], g_factotum_payload[0..g_factotum_payload.len])
             if pn < 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"aead open failed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"aead open failed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var w = json.JsonInit(g_http_resp.len)
@@ -1371,15 +1670,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"plaintext")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_factotum_payload[0..pn as usize])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/transit/encrypt" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1389,13 +1688,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
             let pf = json.Field(req.body, b"plaintext")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || pf.err != 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid transit encrypt request (name and plaintext required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid transit encrypt request (name and plaintext required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let nhex = j_str(req.body, b"nonce_hex")
@@ -1403,15 +1702,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if nhex.len > 0 {
                 let nr = hex.Decode(nhex, g_factotum_nonce[0..64])
                 if nr.err != 0 || nr.val != 12 {
-                    let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid nonce_hex (12 bytes required)\"}")
-                    net.close(conn)
+                    let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid nonce_hex (12 bytes required)\"}")
+                    gw_close_conn(conn)
                     continue
                 }
                 nonce_len = 12
             } else {
                 if os.random(g_factotum_nonce[0..12]).err != 0 {
-                    let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"random failed\"}")
-                    net.close(conn)
+                    let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"random failed\"}")
+                    gw_close_conn(conn)
                     continue
                 }
                 nonce_len = 12
@@ -1422,8 +1721,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var tver = 0u32
             let tn = FactotumTransitEncrypt(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_nonce[0..nonce_len], g_factotum_aad[0..aad_n], g_factotum_payload[0..pt_n], g_factotum_hex[0..g_factotum_hex.len], &mut tver)
             if tn == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"transit encrypt failed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"transit encrypt failed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var w = json.JsonInit(g_http_resp.len)
@@ -1433,15 +1732,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"version")
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], tver as u64)
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/transit/decrypt" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1451,20 +1750,20 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
             let tok = j_str(req.body, b"token")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || tok.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid transit decrypt request (name and token required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid transit decrypt request (name and token required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let aad_n = json_unescape_copy(j_str(req.body, b"aad"), g_factotum_aad[0..1024])
             let pn = FactotumTransitDecrypt(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_aad[0..aad_n], tok, g_factotum_payload[0..g_factotum_payload.len])
             if pn < 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"transit decrypt failed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"transit decrypt failed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var w = json.JsonInit(g_http_resp.len)
@@ -1472,15 +1771,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"plaintext")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_factotum_payload[0..pn as usize])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/factotum/transit/rewrap" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var fname_b: [128]u8
@@ -1490,34 +1789,34 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if fns_n == 0 { fns_n = c_copy(fns_b[0..128], b"default") }
             let tok = j_str(req.body, b"token")
             if fname_n == 0 || !IsValidSecretName(fname_b[0..fname_n]) || tok.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid transit rewrap request (name and token required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid transit rewrap request (name and token required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Secrets, fname_b[0..fname_n]) < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let nhex = j_str(req.body, b"nonce_hex")
             if nhex.len > 0 {
                 let nr = hex.Decode(nhex, g_factotum_nonce[0..64])
                 if nr.err != 0 || nr.val != 12 {
-                    let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid nonce_hex (12 bytes required)\"}")
-                    net.close(conn)
+                    let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid nonce_hex (12 bytes required)\"}")
+                    gw_close_conn(conn)
                     continue
                 }
             } else if os.random(g_factotum_nonce[0..12]).err != 0 {
-                let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"random failed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"random failed\"}")
+                gw_close_conn(conn)
                 continue
             }
             let aad_n = json_unescape_copy(j_str(req.body, b"aad"), g_factotum_aad[0..1024])
             var tver = 0u32
             let tn = FactotumTransitRewrap(&t, fname_b[0..fname_n], fns_b[0..fns_n], g_factotum_nonce[0..12], g_factotum_aad[0..aad_n], tok, g_factotum_hex[0..g_factotum_hex.len], &mut tver)
             if tn == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"transit rewrap failed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"transit rewrap failed\"}")
+                gw_close_conn(conn)
                 continue
             }
             var w = json.JsonInit(g_http_resp.len)
@@ -1527,15 +1826,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"version")
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], tver as u64)
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/secrets/rotate" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             let prev_rot_rev = t.Revision
@@ -1547,20 +1846,20 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var sval_b: [4096]u8
             let sval_n = json_unescape_copy(j_str(req.body, b"value"), sval_b[0..4096])
             if sname_n == 0 || sval_n == 0 || !IsValidSecretName(sname_b[0..sname_n]) {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid secret rotate request\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid secret rotate request\"}")
+                gw_close_conn(conn)
                 continue
             }
             let new_ver = RotateSecret(cluster_dir, &mut t, sname_b[0..sname_n], sns_b[0..sns_n], sval_b[0..sval_n], now_ms)
             zero_slice(sval_b[0..sval_n])
             if new_ver == -2 {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             if new_ver <= 0 {
-                let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"failed to rotate secret\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"failed to rotate secret\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = Save(cluster_dir)
@@ -1580,27 +1879,27 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..512], b"version")
             json.I64Val(&mut w, g_http_resp[0..512], new_ver)
             json.ObjEnd(&mut w, g_http_resp[0..512])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/secrets" && req.method == http.Method.Get {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             let sn = WriteSecretsMetadataJSON(&t, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..sn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..sn])
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/secrets" && req.method == http.Method.Post {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             let prev_sec_rev = t.Revision
@@ -1612,19 +1911,19 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var sval_b: [4096]u8
             let sval_n = json_unescape_copy(j_str(req.body, b"value"), sval_b[0..4096])
             if sname_n == 0 || sval_n == 0 || !IsValidSecretName(sname_b[0..sname_n]) {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid secret (valid name and non-empty value required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid secret (valid name and non-empty value required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             let s_rc = UpsertSecret(&mut t, sname_b[0..sname_n], sns_b[0..sns_n], sval_b[0..sval_n], now_ms)
             if s_rc == -2 {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             if s_rc < 0 {
-                let _ = http.SendJSON(conn, 500, b"", b"{\"error\":\"failed to store secret\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"failed to store secret\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = SaveSecretVersions(cluster_dir)
@@ -1646,15 +1945,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..512], b"value_sha256")
             json.StrVal(&mut w, g_http_resp[0..512], sdig[0..64])
             json.ObjEnd(&mut w, g_http_resp[0..512])
-            let _ = http.SendJSON(conn, 201, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 201, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
         if str.starts_with(ps, "/api/v1/secrets/") && req.method == http.Method.Delete {
             if VaultIsSealed() {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed\"}")
+                gw_close_conn(conn)
                 continue
             }
             let prev_sdel_rev = t.Revision
@@ -1662,8 +1961,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var dec_sname: [128]u8
             let dsn = URLDecodeCopy(raw_sname, dec_sname[0..128])
             if dsn == 0 || !DeleteSecret(&mut t, dec_sname[0..dsn]) {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"secret not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"secret not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = Save(cluster_dir)
@@ -1672,15 +1971,15 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_sdel_rev, t.Revision)
             }
             let _ = EmitClusterEvent(now_ms, b"secret.deleted", dec_sname[0..dsn], b"")
-            let _ = http.WriteNoContent(conn)
-            net.close(conn)
+            let _ = gw_write_no_content(conn)
+            gw_close_conn(conn)
             continue
         }
 
         if ps == "/api/v1/cron" && req.method == http.Method.Get {
             let cn = WriteResourceJSON(&t, "crons", g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..cn])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..cn])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1690,8 +1989,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var cname_n = 0usize
             var civ_ms = 0i64
             if !CreateCronJobFromJSON(&mut t, req.body, cname_b[0..128], &mut cname_n, &mut civ_ms) {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid cron job (name, every_seconds/interval_ms > 0, and command/argv required)\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid cron job (name, every_seconds/interval_ms > 0, and command/argv required)\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = Save(cluster_dir)
@@ -1711,8 +2010,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..512], b"every_seconds")
             json.I64Val(&mut w, g_http_resp[0..512], civ_ms / 1000i64)
             json.ObjEnd(&mut w, g_http_resp[0..512])
-            let _ = http.SendJSON(conn, 201, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 201, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1722,8 +2021,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var dec_cname: [128]u8
             let dcn = URLDecodeCopy(raw_cname, dec_cname[0..128])
             if dcn == 0 || !DeleteCronJob(&mut t, dec_cname[0..dcn]) {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"cron job not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"cron job not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = Save(cluster_dir)
@@ -1731,8 +2030,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_cdel_rev, t.Revision)
             }
             let _ = EmitClusterEvent(now_ms, b"cron.deleted", dec_cname[0..dcn], b"")
-            let _ = http.WriteNoContent(conn)
-            net.close(conn)
+            let _ = gw_write_no_content(conn)
+            gw_close_conn(conn)
             continue
         }
 
@@ -1757,13 +2056,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if c_eq(stream_q, b"1") || c_eq(stream_q, b"true") || BytesHasSub(accept_h, b"text/event-stream") {
                 let hdr_p = c_copy(g_sse_hdr[0..128], b"Cache-Control: no-cache\r\nConnection: close\r\n")
                 let sn = WriteClusterEventsSSE(since_id, limit, g_sse_body[0..g_sse_body.len])
-                let _ = http.SendBytes(conn, 200, b"text/event-stream; charset=utf-8", g_sse_hdr[0..hdr_p], g_sse_body[0..sn])
+                let _ = gw_send_bytes(conn, 200, b"text/event-stream; charset=utf-8", g_sse_hdr[0..hdr_p], g_sse_body[0..sn])
             } else {
                 var last_id = since_id
                 let en = WriteClusterEventsJSON(since_id, limit, g_http_resp[0..g_http_resp.len], &mut last_id)
-                let _ = http.WriteJSON(conn, 200, g_http_resp[0..en])
+                let _ = gw_write_json(conn, 200, g_http_resp[0..en])
             }
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
 
@@ -1772,8 +2071,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var exec_argv_s: [31]str
             let ac = gw_parse_exec_argv(req.body, g_gw_exec_argv_b[0..31], g_gw_exec_argv_l[0..31], exec_argv_s[0..31])
             if aid.len == 0 || ac == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"actor_id and non-empty argv are required\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"actor_id and non-empty argv are required\"}")
+                gw_close_conn(conn)
                 continue
             }
             if FindRowByKey(t.Actors, aid) < 0 {
@@ -1788,8 +2087,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 json.Key(&mut w, g_http_resp[0..512], b"stderr")
                 json.StrVal(&mut w, g_http_resp[0..512], b"actor not found")
                 json.ObjEnd(&mut w, g_http_resp[0..512])
-                let _ = http.SendJSON(conn, 404, b"", g_http_resp[0..w.pos])
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", g_http_resp[0..w.pos])
+                gw_close_conn(conn)
                 continue
             }
             let prev_exec_rev = t.Revision
@@ -1810,8 +2109,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stderr")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], b"")
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1820,19 +2119,19 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let svc = j_str(req.body, b"name")
             let img = j_str(req.body, b"image")
             if svc.len == 0 || img.len == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"name and image are required\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"name and image are required\"}")
+                gw_close_conn(conn)
                 continue
             }
             let rc = ServiceRollout(cluster_dir, &mut t, svc, img, now_ms)
             if rc == -1 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"service or template not found\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"service or template not found\"}")
+                gw_close_conn(conn)
                 continue
             }
             if rc < 0 {
-                let _ = http.SendJSON(conn, 503, b"", b"{\"error\":\"no ready node for rollout\"}")
-                net.close(conn)
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"no ready node for rollout\"}")
+                gw_close_conn(conn)
                 continue
             }
             let _ = Save(cluster_dir)
@@ -1848,8 +2147,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..512], b"replaced")
             json.I64Val(&mut w, g_http_resp[0..512], rc as i64)
             json.ObjEnd(&mut w, g_http_resp[0..512])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
-            net.close(conn)
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+            gw_close_conn(conn)
             continue
         }
 
@@ -1857,7 +2156,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
 
         if ps == "/api/v1/tokens/mint" && req.method == http.Method.Post {
             if g_raft.TokenLen == 0 {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"cluster token not configured\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"cluster token not configured\"}")
             } else {
                 var role_in = j_str(req.body, b"role")
                 if role_in.len == 0 { role_in = b"worker" }
@@ -1870,7 +2169,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 var tok_out: [384]u8
                 let tn = MintScopedToken(g_raft.Token[0..g_raft.TokenLen], role_in, subj_in, exp_unix, tok_out[0..384])
                 if tn == 0 {
-                    let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"failed to mint token\"}")
+                    let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to mint token\"}")
                 } else {
                     var w = json.JsonInit(1024)
                     json.ObjBegin(&mut w, g_http_resp[0..1024])
@@ -1883,10 +2182,10 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                     json.Key(&mut w, g_http_resp[0..1024], b"expires_unix")
                     json.I64Val(&mut w, g_http_resp[0..1024], exp_unix)
                     json.ObjEnd(&mut w, g_http_resp[0..1024])
-                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+                    let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
                 }
             }
-            net.close(conn)
+            gw_close_conn(conn)
             continue
         }
 
@@ -1894,26 +2193,26 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var hdr_b: [1024]u8
             var hdr_n = 0usize
             let n = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], hdr_b[0..1024], &mut hdr_n)
-            let _ = http.SendBytes(conn, 200, b"text/html; charset=utf-8", hdr_b[0..hdr_n], g_http_resp[0..n])
+            let _ = gw_send_bytes(conn, 200, b"text/html; charset=utf-8", hdr_b[0..hdr_n], g_http_resp[0..n])
         } else if ps == "/mcp" && req.method == http.Method.Post {
             let mn = HandleMCPRequest(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
             if t.Revision != prev_rev {
                 let _ = Save(cluster_dir)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             }
-            let _ = http.WriteJSON(conn, 200, g_http_resp[0..mn])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..mn])
         } else if ps == "/api/v1/status" {
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
-            let _ = http.WriteJSON(conn, 200, g_http_resp[0..n])
+            let _ = gw_write_json(conn, 200, g_http_resp[0..n])
         } else if (ps == "/api/v1/jobs/logs" || ps == "/api/v1/jobs/status") && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let sid = query_param(req.target, b"step")
             let n = WriteJobLogsJSON(&t, rid, sid, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
         } else if ps == "/api/v1/artifacts" && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let an = WriteArtifactsJSON(&t, rid, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..an])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..an])
         } else if ps == "/api/v1/artifacts/blob" && req.method == http.Method.Get {
             let key_raw = query_param(req.target, b"key")
             var key_dec: [256]u8
@@ -1937,16 +2236,16 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 bn = GetArtifactBlobByDigest(cluster_dir, dig_hex, g_art_blob[0..g_art_blob.len])
             }
             if bn < 0 {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"artifact not found\"}")
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"artifact not found\"}")
             } else {
                 if ct_n == 0 {
                     ct_n = c_copy(ct_b[0..128], b"application/octet-stream")
                 }
-                let _ = http.SendBytes(conn, 200, ct_b[0..ct_n], b"", g_art_blob[0..bn as usize])
+                let _ = gw_send_bytes(conn, 200, ct_b[0..ct_n], b"", g_art_blob[0..bn as usize])
             }
         } else if ps == "/api/v1/webhooks" && req.method == http.Method.Get {
             let wn = WriteResourceJSON(&t, "webhooks", g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..wn])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..wn])
         } else if str.starts_with(ps, "/api/v1/webhooks/") && req.method == http.Method.Post {
             let wname = str.slice(ps, 17, ps.len)
             var sig = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Hub-Signature-256")
@@ -1959,14 +2258,14 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if t.Revision != prev_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             }
-            let _ = http.SendJSON(conn, wst, b"", g_http_resp[0..wn])
+            let _ = gw_send_json(conn, wst as usize, b"", g_http_resp[0..wn])
         } else if str.starts_with(ps, "/api/v1/") && req.method == http.Method.Get {
             let kind = str.slice(ps, 8, ps.len)
             let n = WriteResourceJSON(&t, kind, g_http_resp[0..g_http_resp.len])
             if n > 0 {
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..n])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
             } else {
-                let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"unknown resource\"}")
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"unknown resource\"}")
             }
         } else if ps == "/api/v1/raft/vote" && req.method == http.Method.Post {
             let et = j_i64(req.body, b"term", 0i64) as u64
@@ -1990,11 +2289,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"term")
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], g_raft.Term)
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/raft/append" && req.method == http.Method.Post {
             var ast = 200i32
             let an = HandleRaftAppend(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len], &mut ast)
-            let _ = http.SendJSON(conn, ast, b"", g_http_resp[0..an])
+            let _ = gw_send_json(conn, ast as usize, b"", g_http_resp[0..an])
         } else if ps == "/api/v1/raft/replicate" && req.method == http.Method.Post {
             if RestoreSnapshotLocal(cluster_dir, &mut t, req.body) {
                 g_raft.LastHeartbeatMs = now_ms
@@ -2005,9 +2304,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"revision")
                 json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], t.Revision)
                 json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
             } else {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"invalid tbs1 snapshot\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid tbs1 snapshot\"}")
             }
         } else if ps == "/api/v1/nodes/register" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
@@ -2019,7 +2318,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
             let _ = Save(cluster_dir)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
-            let _ = http.SendJSON(conn, 200, b"", b"{\"registered\":true}")
+            let _ = gw_send_json(conn, 200, b"", b"{\"registered\":true}")
         } else if ps == "/api/v1/nodes/heartbeat" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let addr = j_str(req.body, b"addr")
@@ -2028,7 +2327,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = RefreshNodeHeartbeat(&mut t, nid, addr, cap_v, iso, now_ms)
             let _ = Save(cluster_dir)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
-            let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+            let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true}")
         } else if ps == "/api/v1/nodes/cordon" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let ok = CordonNode(&mut t, nid)
@@ -2036,7 +2335,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"ok\":false}"
             if ok { msg = b"{\"ok\":true,\"status\":\"Cordoned\"}" }
-            let _ = http.SendJSON(conn, 200, b"", msg)
+            let _ = gw_send_json(conn, 200, b"", msg)
         } else if ps == "/api/v1/nodes/uncordon" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let ok = UncordonNode(&mut t, nid)
@@ -2044,7 +2343,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"ok\":false}"
             if ok { msg = b"{\"ok\":true,\"status\":\"Ready\"}" }
-            let _ = http.SendJSON(conn, 200, b"", msg)
+            let _ = gw_send_json(conn, 200, b"", msg)
         } else if ps == "/api/v1/nodes/drain" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let drained = DrainNode(cluster_dir, &mut t, nid, now_ms)
@@ -2057,7 +2356,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..256], b"drained")
             json.U64Val(&mut w, g_http_resp[0..256], drained as u64)
             json.ObjEnd(&mut w, g_http_resp[0..256])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/artifacts" && req.method == http.Method.Post {
             let key_raw = query_param(req.target, b"key")
             var key_dec: [256]u8
@@ -2087,9 +2386,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 json.Key(&mut w, g_http_resp[0..512], b"digest")
                 json.StrVal(&mut w, g_http_resp[0..512], dig[0..64])
                 json.ObjEnd(&mut w, g_http_resp[0..512])
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
             } else {
-                let _ = http.SendJSON(conn, 400, b"", b"{\"error\":\"failed to store artifact\"}")
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to store artifact\"}")
             }
         } else if ps == "/api/v1/apply" && req.method == http.Method.Post {
             let applied = ApplyAnyManifestBytes(&mut t, req.body, now_ms)
@@ -2102,7 +2401,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"revision")
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], t.Revision)
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/egress/forward" && req.method == http.Method.Post {
             var gw = query_param(req.target, b"gateway")
             if gw.len == 0 { gw = j_str(req.body, b"gateway") }
@@ -2128,7 +2427,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let rn = EgressForwardHTTPEx(&mut t, gw, method, url, cost, fwd_body, true, g_http_resp[0..g_http_resp.len], &mut out_st)
             let _ = Save(cluster_dir)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
-            let _ = http.SendJSON(conn, out_st, b"", g_http_resp[0..rn])
+            let _ = gw_send_json(conn, out_st as usize, b"", g_http_resp[0..rn])
         } else if (ps == "/api/v1/jobs/submit" || ps == "/api/v1/runs/submit") && req.method == http.Method.Post {
             let aq = query_param(req.target, b"async")
             let is_async = c_eq(aq, b"1") || c_eq(aq, b"true") || c_eq(j_str(req.body, b"async"), b"true")
@@ -2137,20 +2436,20 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let arc = EnqueueAsyncJob(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
                 let plen = cstr_len(g_http_resp[0..g_http_resp.len])
                 if arc < 0 {
-                    let _ = http.SendJSON(conn, 400, b"", g_http_resp[0..plen])
+                    let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
                 } else {
                     let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
-                    let _ = http.SendJSON(conn, 202, b"", g_http_resp[0..plen])
+                    let _ = gw_send_json(conn, 202, b"", g_http_resp[0..plen])
                 }
             } else {
                 g_http_resp[0] = 0u8
                 let jrc = SubmitJobJSON(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
                 let plen = cstr_len(g_http_resp[0..g_http_resp.len])
                 if jrc < 0 {
-                    let _ = http.SendJSON(conn, 400, b"", g_http_resp[0..plen])
+                    let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
                 } else {
                     let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
-                    let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..plen])
+                    let _ = gw_send_json(conn, 200, b"", g_http_resp[0..plen])
                 }
             }
         } else if ps == "/api/v1/jobs/cancel" && req.method == http.Method.Post {
@@ -2160,7 +2459,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"cancelled\":false}"
             if ok { msg = b"{\"cancelled\":true}" }
-            let _ = http.SendJSON(conn, 200, b"", msg)
+            let _ = gw_send_json(conn, 200, b"", msg)
         } else if ps == "/api/v1/jobs/approve" && req.method == http.Method.Post {
             let rid = j_str(req.body, b"run_id")
             let sid = j_str(req.body, b"step_id")
@@ -2169,7 +2468,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"approved\":false}"
             if ok { msg = b"{\"approved\":true}" }
-            let _ = http.SendJSON(conn, 200, b"", msg)
+            let _ = gw_send_json(conn, 200, b"", msg)
         } else if ps == "/api/v1/reconcile" && req.method == http.Method.Post {
             let mdir = c_join(cluster_dir, "manifests", g_srv_man_dir[0..512])
             let synced = SyncManifestsDir(cluster_dir, mdir, &mut t, now_ms)
@@ -2191,7 +2490,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"idle_suspended")
             json.U64Val(&mut w, g_http_resp[0..g_http_resp.len], stats.IdleSuspended as u64)
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/claims" && req.method == http.Method.Post {
             var cid_b: [96]u8
             var cid_n = c_copy(cid_b[0..96], j_str(req.body, b"id"))
@@ -2221,7 +2520,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"actor_id")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], aid_b[0..aid_n])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/actors/fork" && req.method == http.Method.Post {
             let pid = j_str(req.body, b"parent_id")
             var cid_b: [128]u8
@@ -2242,7 +2541,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"actor_id")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], cid_b[0..cid_n])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/actors/suspend" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
             var dig: [64]u8
@@ -2256,7 +2555,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"checkpoint")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], dig[0..dn])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/actors/session" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
             let act = j_str(req.body, b"action")
@@ -2266,10 +2565,10 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
                 var smsg = b"{\"ok\":false}"
                 if rc == 0 { smsg = b"{\"ok\":true}" }
-                let _ = http.SendJSON(conn, 200, b"", smsg)
+                let _ = gw_send_json(conn, 200, b"", smsg)
             } else if c_eq(act, b"stop") {
                 StopActorSession(cluster_dir, aid)
-                let _ = http.SendJSON(conn, 200, b"", b"{\"ok\":true}")
+                let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true}")
             } else {
                 let cmd = str.from_bytes(j_str(req.body, b"command"))
                 let cost = j_i64(req.body, b"cost_micros", 0i64)
@@ -2290,7 +2589,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stdout")
                 json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_gw_out[0..slen])
                 json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-                let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
             }
         } else if ps == "/api/v1/actors/invoke" && req.method == http.Method.Post {
             let aid = j_str(req.body, b"actor_id")
@@ -2317,7 +2616,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stdout")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_gw_out[0..slen])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/services/call" && req.method == http.Method.Post {
             let svc = j_str(req.body, b"service")
             let cmd = str.from_bytes(j_str(req.body, b"command"))
@@ -2347,11 +2646,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut w, g_http_resp[0..g_http_resp.len], b"stdout")
             json.StrVal(&mut w, g_http_resp[0..g_http_resp.len], g_gw_out[0..slen])
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
-            let _ = http.SendJSON(conn, 200, b"", g_http_resp[0..w.pos])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else {
-            let _ = http.SendJSON(conn, 404, b"", b"{\"error\":\"not found\"}")
+            let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"not found\"}")
         }
-        net.close(conn)
+        gw_close_conn(conn)
     }
     return 0
 }

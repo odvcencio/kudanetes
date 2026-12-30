@@ -282,7 +282,7 @@ func aj_expand_scatter(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: us
     return true
 }
 
-func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var nb: [32]u8
     var base_id: [128]u8
     let base_n = c_copy(base_id[0..128], g_async_jobs[slot_idx].ActorID[0..g_async_jobs[slot_idx].ActorIDLen])
@@ -360,7 +360,7 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
     return true
 }
 
-func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var slot_idx = -1i32
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { slot_idx = s as i32; break }
@@ -497,7 +497,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     return 0
 }
 
-func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var changed = false
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { continue }
@@ -751,7 +751,7 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
     return changed
 }
 
-func CancelAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+func CancelAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { continue }
         if !c_eq(g_async_jobs[s].RunID[0..g_async_jobs[s].RunIDLen], run_id) { continue }
@@ -786,7 +786,7 @@ func CancelAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8) -> bool uses
     return false
 }
 
-func ApproveAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8, step_id: []u8, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func ApproveAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8, step_id: []u8, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { continue }
         if !c_eq(g_async_jobs[s].RunID[0..g_async_jobs[s].RunIDLen], run_id) { continue }

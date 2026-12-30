@@ -205,7 +205,7 @@ func reg_put_blob_file(cluster_dir: str, src_path: str, mut hex_out: []mut u8, m
     return true
 }
 
-func reg_send_raw_head(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, content_len: u64) -> bool uses /net:rw {
+func reg_send_raw_head(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, content_len: u64) -> bool uses /net:rw, /clock:ro {
     var head: [1536]u8
     var n = http.Head(head[0..1536], status, extra_hdrs)
     if mime.len > 0 {
@@ -217,11 +217,10 @@ func reg_send_raw_head(conn: i32, status: usize, mime: []u8, extra_hdrs: []u8, c
     n = n + c_copy(head[n..1536], b"Content-Length: ")
     n = n + c_copy(head[n..1536], fmt_u64(content_len, nb[0..32]))
     n = n + c_copy(head[n..1536], b"\r\nConnection: close\r\n\r\n")
-    let wr = net.write_timeout(conn, head[0..n], 5000u32)
-    return wr.err == 0 && wr.val == n
+    return gw_write_raw(conn, head[0..n])
 }
 
-func reg_send_error(conn: i32, status: usize, code: []u8, msg: []u8) uses /net:rw {
+func reg_send_error(conn: i32, status: usize, code: []u8, msg: []u8) uses /net:rw, /clock:ro {
     var w = json.JsonInit(512)
     json.ObjBegin(&mut w, g_reg_resp[0..512])
     json.Key(&mut w, g_reg_resp[0..512], b"errors")
@@ -234,7 +233,7 @@ func reg_send_error(conn: i32, status: usize, code: []u8, msg: []u8) uses /net:r
     json.ObjEnd(&mut w, g_reg_resp[0..512])
     json.ArrEnd(&mut w, g_reg_resp[0..512])
     json.ObjEnd(&mut w, g_reg_resp[0..512])
-    let _ = http.SendJSON(conn, status, b"Docker-Distribution-Api-Version: registry/2.0\r\n", g_reg_resp[0..w.pos])
+    let _ = gw_send_json(conn, status, b"Docker-Distribution-Api-Version: registry/2.0\r\n", g_reg_resp[0..w.pos])
 }
 
 func reg_append_file(path: str, data: []u8, mut new_size_out: &mut u64) -> bool uses /fs:rw {
@@ -333,7 +332,15 @@ func HandleRegistryHTTP(
     }
 
     let is_ro = req.method == http.Method.Get || req.method == http.Method.Head
-    if g_raft.TokenLen > 0 {
+    let has_tok = extract_request_token(raw_req, req.headersOff).len > 0
+    if g_srv_is_tls && g_srv_peer_cn_len > 0 && !has_tok {
+        let pcn = g_srv_peer_cn[0..g_srv_peer_cn_len]
+        let is_adm = c_eq(pcn, b"k8d-admin") || str.starts_with(str.from_bytes(pcn), "admin")
+        if !is_ro && !is_adm {
+            reg_send_error(conn, 403, b"DENIED", b"admin cert required for registry writes")
+            return true
+        }
+    } else if g_raft.TokenLen > 0 {
         let now_unix = now_ms / 1000i64
         var role_b: [32]u8
         var role_n = 0usize
@@ -354,7 +361,7 @@ func HandleRegistryHTTP(
         if req.method == http.Method.Head {
             let _ = reg_send_raw_head(conn, 200, b"application/json; charset=utf-8", api_hdr, 2u64)
         } else {
-            let _ = http.SendJSON(conn, 200, api_hdr, b"{}")
+            let _ = gw_send_json(conn, 200, api_hdr, b"{}")
         }
         return true
     }
@@ -362,7 +369,7 @@ func HandleRegistryHTTP(
     // GET /v2/_catalog
     if ps == "/v2/_catalog" && req.method == http.Method.Get {
         let cn = WriteRegistryCatalogJSON(t, g_reg_resp[0..g_reg_resp.len])
-        let _ = http.SendJSON(conn, 200, api_hdr, g_reg_resp[0..cn])
+        let _ = gw_send_json(conn, 200, api_hdr, g_reg_resp[0..cn])
         return true
     }
 
@@ -380,7 +387,7 @@ func HandleRegistryHTTP(
             return true
         }
         let tn = WriteRegistryTagsJSON(t, repo, g_reg_resp[0..g_reg_resp.len])
-        let _ = http.SendJSON(conn, 200, api_hdr, g_reg_resp[0..tn])
+        let _ = gw_send_json(conn, 200, api_hdr, g_reg_resp[0..tn])
         return true
     }
 
@@ -423,7 +430,7 @@ func HandleRegistryHTTP(
                 hp = hp + c_copy(g_reg_hdr[hp..1024], b"/blobs/")
                 hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
                 hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
-                let _ = http.SendBytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+                let _ = gw_send_bytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
                 return true
             }
             // Start chunked upload session
@@ -449,7 +456,7 @@ func HandleRegistryHTTP(
             hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nRange: 0-")
             hp = hp + c_copy(g_reg_hdr[hp..1024], fmt_u64(range_end, nb[0..32]))
             hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
-            let _ = http.SendBytes(conn, 202, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+            let _ = gw_send_bytes(conn, 202, b"application/octet-stream", g_reg_hdr[0..hp], b"")
             return true
         }
 
@@ -484,7 +491,7 @@ func HandleRegistryHTTP(
                 hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\nRange: 0-")
                 hp = hp + c_copy(g_reg_hdr[hp..1024], fmt_u64(range_end, nb[0..32]))
                 hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
-                let _ = http.SendBytes(conn, 202, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+                let _ = gw_send_bytes(conn, 202, b"application/octet-stream", g_reg_hdr[0..hp], b"")
                 return true
             }
             if req.method == http.Method.Put {
@@ -523,7 +530,7 @@ func HandleRegistryHTTP(
                 hp = hp + c_copy(g_reg_hdr[hp..1024], b"/blobs/")
                 hp = hp + c_copy(g_reg_hdr[hp..1024], dig)
                 hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
-                let _ = http.SendBytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+                let _ = gw_send_bytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
                 return true
             }
         }
@@ -545,7 +552,7 @@ func HandleRegistryHTTP(
         }
         if req.method == http.Method.Delete {
             let _ = stdfs.RemoveIfExists(bpath)
-            let _ = http.SendBytes(conn, 202, b"application/octet-stream", api_hdr, b"")
+            let _ = gw_send_bytes(conn, 202, b"application/octet-stream", api_hdr, b"")
             return true
         }
         var hp = c_copy(g_reg_hdr[0..1024], api_hdr)
@@ -562,7 +569,7 @@ func HandleRegistryHTTP(
             return true
         }
         if req.method == http.Method.Get {
-            let _ = http.SendFileStream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
+            let _ = gw_send_file_stream(conn, 200, b"application/octet-stream", g_reg_hdr[0..hp], bpath)
             return true
         }
     }
@@ -602,7 +609,7 @@ func HandleRegistryHTTP(
             hp = hp + c_copy(g_reg_hdr[hp..1024], b"/manifests/")
             hp = hp + c_copy(g_reg_hdr[hp..1024], dig_b[0..71])
             hp = hp + c_copy(g_reg_hdr[hp..1024], b"\r\n")
-            let _ = http.SendBytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
+            let _ = gw_send_bytes(conn, 201, b"application/octet-stream", g_reg_hdr[0..hp], b"")
             return true
         }
         if req.method == http.Method.Delete {
@@ -614,7 +621,7 @@ func HandleRegistryHTTP(
             }
             reg_unlink_ref_ptr(cluster_dir, repo, ref_b)
             let _ = EmitClusterEvent(now_ms, b"image.deleted", rk[0..rkn], b"")
-            let _ = http.SendBytes(conn, 202, b"application/octet-stream", api_hdr, b"")
+            let _ = gw_send_bytes(conn, 202, b"application/octet-stream", api_hdr, b"")
             return true
         }
         if is_ro {
@@ -656,7 +663,7 @@ func HandleRegistryHTTP(
                 let _ = reg_send_raw_head(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], sr.val)
                 return true
             }
-            let _ = http.SendFileStream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
+            let _ = gw_send_file_stream(conn, 200, ct_b[0..ct_n], g_reg_hdr[0..hp], bpath)
             return true
         }
     }
@@ -805,7 +812,7 @@ func PushTarToRemoteRegistry(
     tag: []u8,
     tar_path: str,
     mut dig_out: []mut u8,
-) -> bool uses /fs:ro, /net:rw, /clock:ro {
+) -> bool uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
     if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
     var layer_hex: [64]u8
     let sh = stdfs.Sha256File(tar_path, layer_hex[0..64])
