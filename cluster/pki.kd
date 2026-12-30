@@ -324,6 +324,116 @@ func PkiReloadAfterUnseal(cluster_dir: str) -> bool uses /fs:ro, /factotum:ctl {
     return true
 }
 
+func pki_verify_cert_key_match(cert_pem: []u8, priv32: []u8) -> bool {
+    if cert_pem.len == 0 || priv32.len != 32 { return false }
+    var der_b: [4096]u8
+    let dn = pki_pem_to_der(cert_pem, der_b[0..4096])
+    if dn == 0 { return false }
+    let pr = x509.Parse(der_b[0..dn])
+    if pr.err != 0 || pr.val.key.kind != x509.KeyKind.P256 { return false }
+    var pub65: [65]u8
+    if !ec.PublicKey(ec.Curve.P256, priv32[0..32], pub65[0..65]) { return false }
+    return c_eq(pr.val.key.point, pub65[0..65])
+}
+
+func pki_acquire_init_lock(lock_path: str, pki_dir: str) -> bool uses /fs:rw, /clock:ro {
+    var waited = 0u32
+    while waited < 5000u32 {
+        let lfd = fs.open_new(lock_path)
+        if lfd.err == 0 && lfd.val >= 0 {
+            let now_ms = (clock.wall_ns() / 1000000u64) as i64
+            var ts_b: [32]u8
+            let ts = fmt_i64(now_ms, ts_b[0..32])
+            let _ = fs.pwrite(lfd.val, 0u64, ts)
+            fs.close(lfd.val)
+            return true
+        }
+        // Check if another process already finished writing all 6 files.
+        var tmp_p: [512]u8
+        if fs.exists(pki_path(pki_dir, "ca.pem", tmp_p[0..512])) &&
+            fs.exists(pki_path(pki_dir, "ca.key", tmp_p[0..512])) &&
+            fs.exists(pki_path(pki_dir, "server.crt", tmp_p[0..512])) &&
+            fs.exists(pki_path(pki_dir, "server.key", tmp_p[0..512])) &&
+            fs.exists(pki_path(pki_dir, "client.crt", tmp_p[0..512])) &&
+            fs.exists(pki_path(pki_dir, "client.key", tmp_p[0..512])) {
+            clock.sleep_ms(10u32)
+            waited = waited + 10u32
+            if !fs.exists(lock_path) { return false }
+            continue
+        }
+        // Break stale locks older than 30 seconds.
+        var ts_raw: [64]u8
+        let tn = read_file_bytes(lock_path, ts_raw[0..64])
+        if tn > 0 {
+            let lts = parse_i64(ing_trim_ws(ts_raw[0..tn as usize]))
+            let now_ms = (clock.wall_ns() / 1000000u64) as i64
+            if lts > 0 && now_ms > lts && (now_ms - lts) > 30000i64 {
+                fs.unlink(lock_path)
+                continue
+            }
+        }
+        clock.sleep_ms(10u32)
+        waited = waited + 10u32
+    }
+    return false
+}
+
+func pki_has_all_files(pki_dir: str) -> bool uses /fs:ro {
+    var p: [512]u8
+    if fs.exists(pki_path(pki_dir, ".init.lock", p[0..512])) { return false }
+    return fs.exists(pki_path(pki_dir, "ca.pem", p[0..512])) &&
+        fs.exists(pki_path(pki_dir, "ca.key", p[0..512])) &&
+        fs.exists(pki_path(pki_dir, "server.crt", p[0..512])) &&
+        fs.exists(pki_path(pki_dir, "server.key", p[0..512])) &&
+        fs.exists(pki_path(pki_dir, "client.crt", p[0..512])) &&
+        fs.exists(pki_path(pki_dir, "client.key", p[0..512]))
+}
+
+func pki_load_existing_files(pki_dir: str) -> bool uses /fs:ro, /factotum:ctl {
+    var p: [512]u8
+    if VaultIsSealed() && (pki_file_is_encrypted(pki_path(pki_dir, "ca.key", p[0..512])) || pki_file_is_encrypted(pki_path(pki_dir, "server.key", p[0..512]))) {
+        g_pki_ready = false
+        return false
+    }
+    let ca_n = read_file_bytes(pki_path(pki_dir, "ca.pem", p[0..512]), g_pki_ca_pem[0..g_pki_ca_pem.len])
+    let sp_n = read_file_bytes(pki_path(pki_dir, "server.crt", p[0..512]), g_pki_pem_tmp[0..g_pki_pem_tmp.len])
+    if ca_n <= 0 || sp_n <= 0 { return false }
+    g_pki_ca_pem_len = ca_n as usize
+    g_pki_srv_der_len = pki_pem_to_der(g_pki_pem_tmp[0..sp_n as usize], g_pki_srv_der[0..g_pki_srv_der.len])
+    if g_pki_srv_der_len == 0 { return false }
+
+    var priv32: [32]u8
+    if !pki_read_key32_maybe_enc(pki_path(pki_dir, "ca.key", p[0..512]), b"pki/ca.key", priv32[0..32]) { return false }
+    let ca_ok = pki_seal_key("cluster-ca", priv32[0..32])
+    zero_slice(priv32[0..32])
+    if !ca_ok { return false }
+
+    if !pki_read_key32_maybe_enc(pki_path(pki_dir, "server.key", p[0..512]), b"pki/server.key", priv32[0..32]) { return false }
+    let srv_ok = pki_seal_key("server-tls", priv32[0..32])
+    zero_slice(priv32[0..32])
+    if !srv_ok { return false }
+
+    pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
+    pki_refresh_ca_cn_from_loaded()
+    PkiRebuildTrustBundle()
+    g_pki_ready = true
+    return true
+}
+
+// LoadClusterPKI loads an existing cluster PKI strictly read-only without ever creating or overwriting files.
+func LoadClusterPKI(cluster_dir: str) -> bool uses /fs:ro, /factotum:ctl {
+    g_pki_ready = false
+    let kdir = DeriveK8dDir(cluster_dir, g_pki_path[0..512])
+    let pki_dir = c_join(kdir, "pki", g_pki_dir_buf[0..512])
+    let ca_pem_p = pki_path(pki_dir, "ca.pem", g_pki_ca_pem_path[0..512])
+    g_pki_ca_pem_path_len = ca_pem_p.len
+    if !pki_has_all_files(pki_dir) {
+        return false
+    }
+    factotum.VaultInit(&mut g_pki_vault)
+    return pki_load_existing_files(pki_dir)
+}
+
 // PkiIssueLeafCertWithTTL mints a P-256 leaf certificate signed keylessly via g_pki_vault ("cluster-ca").
 func PkiIssueLeafCertWithTTL(
     cn: []u8,
@@ -383,6 +493,10 @@ func PkiIssueLeafCertWithTTL(
     }
     let pem_r = x509.DerToPem(g_pki_der_tmp[0..der_r.val], cert_pem_out)
     if pem_r.err != 0 || pem_r.val == 0 {
+        zero_slice(key_priv32_out[0..32])
+        return 0
+    }
+    if !pki_verify_cert_key_match(cert_pem_out[0..pem_r.val], key_priv32_out[0..32]) {
         zero_slice(key_priv32_out[0..32])
         return 0
     }
@@ -521,46 +635,44 @@ func EnsureClusterPKI(cluster_dir: str) -> bool uses /fs:rw, /rand:ro, /clock:ro
     g_pki_ca_pem_path_len = ca_pem_p.len
     let ca_pem_s = str.from_bytes(g_pki_ca_pem_path[0..g_pki_ca_pem_path_len])
 
-    let has_all = fs.exists(ca_pem_s) &&
-        fs.exists(pki_path(pki_dir, "ca.key", g_pki_path[0..512])) &&
-        fs.exists(pki_path(pki_dir, "server.crt", g_pki_path[0..512])) &&
-        fs.exists(pki_path(pki_dir, "server.key", g_pki_path[0..512])) &&
-        fs.exists(pki_path(pki_dir, "client.crt", g_pki_path[0..512])) &&
-        fs.exists(pki_path(pki_dir, "client.key", g_pki_path[0..512]))
+    let has_all = pki_has_all_files(pki_dir)
 
     factotum.VaultInit(&mut g_pki_vault)
     g_pki_ready = false
     var priv32: [32]u8
 
     if has_all {
-        if VaultIsSealed() && (pki_file_is_encrypted(pki_path(pki_dir, "ca.key", g_pki_path[0..512])) || pki_file_is_encrypted(pki_path(pki_dir, "server.key", g_pki_path[0..512]))) {
-            g_pki_ready = false
-            return false
-        }
-        let ca_n = read_file_bytes(pki_path(pki_dir, "ca.pem", g_pki_path[0..512]), g_pki_ca_pem[0..g_pki_ca_pem.len])
-        let sp_n = read_file_bytes(pki_path(pki_dir, "server.crt", g_pki_path[0..512]), g_pki_pem_tmp[0..g_pki_pem_tmp.len])
-        if ca_n <= 0 || sp_n <= 0 { return false }
-        g_pki_ca_pem_len = ca_n as usize
-        g_pki_srv_der_len = pki_pem_to_der(g_pki_pem_tmp[0..sp_n as usize], g_pki_srv_der[0..g_pki_srv_der.len])
-        if g_pki_srv_der_len == 0 { return false }
-
-        if !pki_read_key32_maybe_enc(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), b"pki/ca.key", priv32[0..32]) { return false }
-        let ca_ok = pki_seal_key("cluster-ca", priv32[0..32])
-        zero_slice(priv32[0..32])
-        if !ca_ok { return false }
-
-        if !pki_read_key32_maybe_enc(pki_path(pki_dir, "server.key", g_pki_path[0..512]), b"pki/server.key", priv32[0..32]) { return false }
-        let srv_ok = pki_seal_key("server-tls", priv32[0..32])
-        zero_slice(priv32[0..32])
-        if !srv_ok { return false }
-
+        if !pki_load_existing_files(pki_dir) { return false }
         let _ = fs.chmod(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), 0o600u32)
         let _ = fs.chmod(pki_path(pki_dir, "server.key", g_pki_path[0..512]), 0o600u32)
         let _ = fs.chmod(pki_path(pki_dir, "client.key", g_pki_path[0..512]), 0o600u32)
-        pki_compute_ca_sha256(g_pki_ca_pem[0..g_pki_ca_pem_len])
-        pki_refresh_ca_cn_from_loaded()
-        PkiRebuildTrustBundle()
-        g_pki_ready = true
+        return true
+    }
+
+    var lock_buf: [512]u8
+    let lock_path = pki_path(pki_dir, ".init.lock", lock_buf[0..512])
+    let got_lock = pki_acquire_init_lock(lock_path, pki_dir)
+    if !got_lock {
+        if pki_has_all_files(pki_dir) {
+            return pki_load_existing_files(pki_dir)
+        }
+        return false
+    }
+    defer fs.unlink(lock_path)
+
+    // Re-check under the init lock (check all 6 files directly since we hold lock_path).
+    var pchk: [512]u8
+    let have_all_locked = fs.exists(pki_path(pki_dir, "ca.pem", pchk[0..512])) &&
+        fs.exists(pki_path(pki_dir, "ca.key", pchk[0..512])) &&
+        fs.exists(pki_path(pki_dir, "server.crt", pchk[0..512])) &&
+        fs.exists(pki_path(pki_dir, "server.key", pchk[0..512])) &&
+        fs.exists(pki_path(pki_dir, "client.crt", pchk[0..512])) &&
+        fs.exists(pki_path(pki_dir, "client.key", pchk[0..512]))
+    if have_all_locked {
+        if !pki_load_existing_files(pki_dir) { return false }
+        let _ = fs.chmod(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), 0o600u32)
+        let _ = fs.chmod(pki_path(pki_dir, "server.key", g_pki_path[0..512]), 0o600u32)
+        let _ = fs.chmod(pki_path(pki_dir, "client.key", g_pki_path[0..512]), 0o600u32)
         return true
     }
 
@@ -585,6 +697,10 @@ func EnsureClusterPKI(cluster_dir: str) -> bool uses /fs:rw, /rand:ro, /clock:ro
         return false
     }
     g_pki_ca_pem_len = ca_pem_r.val
+    if !pki_verify_cert_key_match(g_pki_ca_pem[0..g_pki_ca_pem_len], priv32[0..32]) {
+        zero_slice(priv32[0..32])
+        return false
+    }
     let saved_ca = pki_write_file_mode(pki_path(pki_dir, "ca.pem", g_pki_path[0..512]), g_pki_ca_pem[0..g_pki_ca_pem_len], 0o644u32) &&
         pki_write_key_maybe_enc(pki_path(pki_dir, "ca.key", g_pki_path[0..512]), b"pki/ca.key", priv32[0..32])
     let sealed_ca = saved_ca && pki_seal_key("cluster-ca", priv32[0..32])
@@ -680,7 +796,7 @@ func PkiSignServerCv(cv_dig32: []u8, mut der_sig_out: []mut u8) -> usize uses /f
     return sr.val
 }
 
-func WriteCaStatusJSON(mtls_only: bool, peer_cn: []u8, mut dst: []mut u8) -> usize {
+func WriteCaStatusJSON(mtls_only: bool, peer_cn: []u8, pq_group: []u8, mut dst: []mut u8) -> usize {
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"initialized")
@@ -695,7 +811,8 @@ func WriteCaStatusJSON(mtls_only: bool, peer_cn: []u8, mut dst: []mut u8) -> usi
     json.Key(&mut w, dst, b"mtls_only")
     json.BoolVal(&mut w, dst, mtls_only)
     json.Key(&mut w, dst, b"pq_group")
-    json.StrVal(&mut w, dst, b"X25519MLKEM768")
+    if pq_group.len > 0 { json.StrVal(&mut w, dst, pq_group) }
+    else { json.StrVal(&mut w, dst, b"none") }
     if peer_cn.len > 0 {
         json.Key(&mut w, dst, b"peer_cn")
         json.StrVal(&mut w, dst, peer_cn)

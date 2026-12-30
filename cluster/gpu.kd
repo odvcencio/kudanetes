@@ -1,0 +1,318 @@
+// Native GPU discovery, exclusive actor leasing, and federated GPU spillover metadata.
+// Zero DaemonSet, zero nvidia-container-toolkit: probes /dev/nvidia*, /dev/kfd, and
+// /sys/class/drm directly. Simulated devices are registered ONLY when K8D_SIMULATED_GPUS
+// is explicitly set (1..8) and are tagged "simulated": true.
+pkg cluster
+
+import (
+    std.env
+    std.json
+)
+
+const MAX_GPU_DEVICES: usize = 8
+
+struct GpuDevice {
+    InUse: bool,
+    Index: u32,
+    Vendor: [16]u8,
+    VendorLen: usize,
+    Name: [64]u8,
+    NameLen: usize,
+    DevPath: [64]u8,
+    DevPathLen: usize,
+    VramMB: i64,
+    Simulated: bool,
+    LeasedTo: [128]u8,
+    LeasedToLen: usize,
+    LeaseExpiresMs: i64,
+    RateMicrosPerSec: i64,
+    LeasesTotal: u64,
+}
+
+var g_gpus: [8]GpuDevice
+var g_gpu_probed: bool = false
+var g_gpu_path_b: [64]u8
+
+// GpuLeaseGate enforces exclusive GPU allocation bounds.
+func GpuLeaseGate(total: u64, leased: u64, want: u64) -> bool {
+    return want > 0u64 && leased <= total && want <= total - leased
+}
+
+func GpuResetForTest() {
+    for i in 0usize..MAX_GPU_DEVICES {
+        g_gpus[i].InUse = false
+        g_gpus[i].LeasedToLen = 0
+        g_gpus[i].LeaseExpiresMs = 0i64
+        g_gpus[i].LeasesTotal = 0u64
+        g_gpus[i].Simulated = false
+    }
+    g_gpu_probed = false
+}
+
+func GpuRegisterSimulated(count: usize, vram_mb: i64, rate_micros: i64) -> usize {
+    var n = count
+    if n > MAX_GPU_DEVICES { n = MAX_GPU_DEVICES }
+    var nb: [32]u8
+    var added = 0usize
+    for i in 0usize..n {
+        if g_gpus[i].InUse { continue }
+        g_gpus[i].InUse = true
+        g_gpus[i].Index = i as u32
+        g_gpus[i].VendorLen = c_copy(g_gpus[i].Vendor[0..16], b"simulated")
+        var np = c_copy(g_gpus[i].Name[0..64], b"sim-gpu-")
+        np = np + c_copy(g_gpus[i].Name[np..64], fmt_u64(i as u64, nb[0..32]))
+        g_gpus[i].NameLen = np
+        var dp = c_copy(g_gpus[i].DevPath[0..64], b"/dev/k8d-simgpu")
+        dp = dp + c_copy(g_gpus[i].DevPath[dp..64], fmt_u64(i as u64, nb[0..32]))
+        g_gpus[i].DevPathLen = dp
+        g_gpus[i].VramMB = vram_mb
+        g_gpus[i].Simulated = true
+        g_gpus[i].LeasedToLen = 0
+        g_gpus[i].LeaseExpiresMs = 0i64
+        g_gpus[i].RateMicrosPerSec = rate_micros
+        g_gpus[i].LeasesTotal = 0u64
+        added = added + 1
+    }
+    g_gpu_probed = true
+    return added
+}
+
+func GpuProbeLocal() -> usize uses /fs:ro, /env:ro {
+    for i in 0usize..MAX_GPU_DEVICES {
+        g_gpus[i].InUse = false
+        g_gpus[i].LeasedToLen = 0
+        g_gpus[i].LeaseExpiresMs = 0i64
+        g_gpus[i].Simulated = false
+    }
+    var nb: [32]u8
+    var found = 0usize
+
+    // 1. NVIDIA devices (/dev/nvidia0 .. /dev/nvidia7).
+    for i in 0usize..MAX_GPU_DEVICES {
+        var dp = c_copy(g_gpu_path_b[0..64], b"/dev/nvidia")
+        dp = dp + c_copy(g_gpu_path_b[dp..64], fmt_u64(i as u64, nb[0..32]))
+        if fs.exists(str.from_bytes(g_gpu_path_b[0..dp])) {
+            g_gpus[found].InUse = true
+            g_gpus[found].Index = i as u32
+            g_gpus[found].VendorLen = c_copy(g_gpus[found].Vendor[0..16], b"nvidia")
+            var np = c_copy(g_gpus[found].Name[0..64], b"nvidia-")
+            np = np + c_copy(g_gpus[found].Name[np..64], fmt_u64(i as u64, nb[0..32]))
+            g_gpus[found].NameLen = np
+            g_gpus[found].DevPathLen = c_copy(g_gpus[found].DevPath[0..64], g_gpu_path_b[0..dp])
+            g_gpus[found].VramMB = 0i64
+            g_gpus[found].Simulated = false
+            g_gpus[found].RateMicrosPerSec = 500i64
+            found = found + 1
+        }
+    }
+
+    // 2. AMD ROCm / KFD + Intel DRM devices if no NVIDIA nodes were found.
+    if found == 0 {
+        let has_kfd = fs.exists("/dev/kfd")
+        for i in 0usize..MAX_GPU_DEVICES {
+            var vp = c_copy(g_gpu_path_b[0..64], b"/sys/class/drm/card")
+            vp = vp + c_copy(g_gpu_path_b[vp..64], fmt_u64(i as u64, nb[0..32]))
+            vp = vp + c_copy(g_gpu_path_b[vp..64], b"/device/vendor")
+            let vpath = str.from_bytes(g_gpu_path_b[0..vp])
+            if !fs.exists(vpath) { continue }
+            var vb: [32]u8
+            let vn = read_file_bytes(vpath, vb[0..32])
+            if vn <= 0 { continue }
+            let vs = ing_trim_ws(vb[0..vn as usize])
+            var is_amd = c_eq(vs, b"0x1002") || has_kfd
+            var is_intel = c_eq(vs, b"0x8086")
+            if !is_amd && !is_intel { continue }
+            g_gpus[found].InUse = true
+            g_gpus[found].Index = i as u32
+            if c_eq(vs, b"0x1002") {
+                g_gpus[found].VendorLen = c_copy(g_gpus[found].Vendor[0..16], b"amd")
+                g_gpus[found].DevPathLen = c_copy(g_gpus[found].DevPath[0..64], b"/dev/kfd")
+            } else {
+                g_gpus[found].VendorLen = c_copy(g_gpus[found].Vendor[0..16], b"intel")
+                var dp = c_copy(g_gpus[found].DevPath[0..64], b"/dev/dri/renderD")
+                dp = dp + c_copy(g_gpus[found].DevPath[dp..64], fmt_u64((128 + i) as u64, nb[0..32]))
+                g_gpus[found].DevPathLen = dp
+            }
+            var np = c_copy(g_gpus[found].Name[0..64], b"drm-card-")
+            np = np + c_copy(g_gpus[found].Name[np..64], fmt_u64(i as u64, nb[0..32]))
+            g_gpus[found].NameLen = np
+            g_gpus[found].VramMB = 0i64
+            g_gpus[found].Simulated = false
+            g_gpus[found].RateMicrosPerSec = 250i64
+            found = found + 1
+            if found >= MAX_GPU_DEVICES { break }
+        }
+    }
+
+    // 3. Explicit test-only simulation via K8D_SIMULATED_GPUS=1..8 when no hardware exists.
+    if found == 0 {
+        let sim_n = env.Int("K8D_SIMULATED_GPUS", 0i64)
+        if sim_n > 0i64 {
+            var sn = sim_n as usize
+            if sn > MAX_GPU_DEVICES { sn = MAX_GPU_DEVICES }
+            found = GpuRegisterSimulated(sn, 16384i64, 500i64)
+        }
+    }
+    g_gpu_probed = true
+    return found
+}
+
+func gpu_reap_expired(now_ms: i64) {
+    for i in 0usize..MAX_GPU_DEVICES {
+        if g_gpus[i].InUse && g_gpus[i].LeasedToLen > 0 {
+            if g_gpus[i].LeaseExpiresMs > 0i64 && now_ms >= g_gpus[i].LeaseExpiresMs {
+                g_gpus[i].LeasedToLen = 0
+                g_gpus[i].LeaseExpiresMs = 0i64
+            }
+        }
+    }
+}
+
+func GpuTotalCount() -> i32 {
+    var cnt = 0i32
+    for i in 0usize..MAX_GPU_DEVICES {
+        if g_gpus[i].InUse { cnt = cnt + 1 }
+    }
+    return cnt
+}
+
+func GpuLeasedCount() -> i32 {
+    var cnt = 0i32
+    for i in 0usize..MAX_GPU_DEVICES {
+        if g_gpus[i].InUse && g_gpus[i].LeasedToLen > 0 { cnt = cnt + 1 }
+    }
+    return cnt
+}
+
+func GpuFreeCount() -> i32 {
+    let total = GpuTotalCount()
+    let leased = GpuLeasedCount()
+    if total > leased { return total - leased }
+    return 0i32
+}
+
+// GpuLease atomically claims `count` exclusive GPU devices for `actor_id`.
+// Rolls back all partial claims if fewer than `count` devices are free.
+// Writes comma-separated device indices to `cuda_devs_out` (e.g. "0,1").
+func GpuLease(
+    actor_id: []u8,
+    count: i32,
+    ttl_ms: i64,
+    now_ms: i64,
+    mut cuda_devs_out: []mut u8,
+    mut cuda_devs_len: &mut usize,
+) -> bool {
+    *cuda_devs_len = 0
+    if actor_id.len == 0 || count <= 0 { return false }
+    gpu_reap_expired(now_ms)
+    let total = GpuTotalCount() as u64
+    let leased = GpuLeasedCount() as u64
+    if !GpuLeaseGate(total, leased, count as u64) {
+        return false
+    }
+    var claimed: [8]usize
+    var ccnt = 0usize
+    var eff_ttl = ttl_ms
+    if eff_ttl <= 0i64 { eff_ttl = 300000i64 }
+    for i in 0usize..MAX_GPU_DEVICES {
+        if ccnt >= (count as usize) { break }
+        if !g_gpus[i].InUse || g_gpus[i].LeasedToLen > 0 { continue }
+        g_gpus[i].LeasedToLen = c_copy(g_gpus[i].LeasedTo[0..128], actor_id)
+        g_gpus[i].LeaseExpiresMs = now_ms + eff_ttl
+        g_gpus[i].LeasesTotal = g_gpus[i].LeasesTotal + 1u64
+        claimed[ccnt] = i
+        ccnt = ccnt + 1
+    }
+    if ccnt < (count as usize) {
+        for k in 0usize..ccnt {
+            let idx = claimed[k]
+            g_gpus[idx].LeasedToLen = 0
+            g_gpus[idx].LeaseExpiresMs = 0i64
+        }
+        return false
+    }
+    var nb: [32]u8
+    var pos = 0usize
+    for k in 0usize..ccnt {
+        if k > 0 && pos < cuda_devs_out.len {
+            cuda_devs_out[pos] = 44u8
+            pos = pos + 1
+        }
+        pos = pos + c_copy(cuda_devs_out[pos..cuda_devs_out.len], fmt_u64(g_gpus[claimed[k]].Index as u64, nb[0..32]))
+    }
+    *cuda_devs_len = pos
+    return true
+}
+
+func GpuRelease(actor_id: []u8) -> usize {
+    if actor_id.len == 0 { return 0 }
+    var released = 0usize
+    for i in 0usize..MAX_GPU_DEVICES {
+        if g_gpus[i].InUse && g_gpus[i].LeasedToLen > 0 && c_eq(g_gpus[i].LeasedTo[0..g_gpus[i].LeasedToLen], actor_id) {
+            g_gpus[i].LeasedToLen = 0
+            g_gpus[i].LeaseExpiresMs = 0i64
+            released = released + 1
+        }
+    }
+    return released
+}
+
+// GpuCollectRealDevPaths writes leased non-simulated device paths (up to out.len) for OCI crun config.
+func GpuCollectRealDevPaths(actor_id: []u8, mut out: []mut [64]u8, mut lens: []mut usize) -> usize {
+    if actor_id.len == 0 { return 0 }
+    var cnt = 0usize
+    for i in 0usize..MAX_GPU_DEVICES {
+        if cnt >= out.len || cnt >= lens.len { break }
+        if !g_gpus[i].InUse || g_gpus[i].Simulated { continue }
+        if g_gpus[i].LeasedToLen > 0 && c_eq(g_gpus[i].LeasedTo[0..g_gpus[i].LeasedToLen], actor_id) {
+            lens[cnt] = c_copy(out[cnt][0..64], g_gpus[i].DevPath[0..g_gpus[i].DevPathLen])
+            cnt = cnt + 1
+        }
+    }
+    return cnt
+}
+
+func WriteGpusJSON(now_ms: i64, mut dst: []mut u8) -> usize {
+    gpu_reap_expired(now_ms)
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"total")
+    json.I64Val(&mut w, dst, GpuTotalCount() as i64)
+    json.Key(&mut w, dst, b"leased")
+    json.I64Val(&mut w, dst, GpuLeasedCount() as i64)
+    json.Key(&mut w, dst, b"free")
+    json.I64Val(&mut w, dst, GpuFreeCount() as i64)
+    json.Key(&mut w, dst, b"devices")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..MAX_GPU_DEVICES {
+        if !g_gpus[i].InUse { continue }
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"index")
+        json.U64Val(&mut w, dst, g_gpus[i].Index as u64)
+        json.Key(&mut w, dst, b"vendor")
+        json.StrVal(&mut w, dst, g_gpus[i].Vendor[0..g_gpus[i].VendorLen])
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, g_gpus[i].Name[0..g_gpus[i].NameLen])
+        json.Key(&mut w, dst, b"dev_path")
+        json.StrVal(&mut w, dst, g_gpus[i].DevPath[0..g_gpus[i].DevPathLen])
+        json.Key(&mut w, dst, b"vram_mb")
+        json.I64Val(&mut w, dst, g_gpus[i].VramMB)
+        json.Key(&mut w, dst, b"simulated")
+        json.BoolVal(&mut w, dst, g_gpus[i].Simulated)
+        json.Key(&mut w, dst, b"rate_micros_per_sec")
+        json.I64Val(&mut w, dst, g_gpus[i].RateMicrosPerSec)
+        json.Key(&mut w, dst, b"leases_total")
+        json.U64Val(&mut w, dst, g_gpus[i].LeasesTotal)
+        if g_gpus[i].LeasedToLen > 0 {
+            json.Key(&mut w, dst, b"leased_to")
+            json.StrVal(&mut w, dst, g_gpus[i].LeasedTo[0..g_gpus[i].LeasedToLen])
+            json.Key(&mut w, dst, b"lease_expires_ms")
+            json.I64Val(&mut w, dst, g_gpus[i].LeaseExpiresMs)
+        }
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}

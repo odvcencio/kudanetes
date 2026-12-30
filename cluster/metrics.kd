@@ -24,7 +24,7 @@ func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
 
 func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     var p = 0usize
-    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.20.0\",backend=\"deltadb-v0.6.0\"} 1\n")
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.21.0\",backend=\"deltadb-v0.6.0\"} 1\n")
 
     p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
     p = met_u64(dst, p, t.Revision)
@@ -167,6 +167,37 @@ func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     p = met_u64(dst, p, fp_disp)
     p = met_put(dst, p, b"\n# TYPE kudanetes_federation_spent_micros_total counter\nkudanetes_federation_spent_micros_total ")
     p = met_i64(dst, p, fp_spent)
+    var rx_act = 0u64
+    var rx_done = 0u64
+    var rx_to = 0u64
+    ReactorStats(&mut rx_act, &mut rx_done, &mut rx_to)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_reactor_parked gauge\nkudanetes_reactor_parked ")
+    p = met_u64(dst, p, rx_act)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_reactor_completed_total counter\nkudanetes_reactor_completed_total ")
+    p = met_u64(dst, p, rx_done)
+    var fn_tot = 0u64
+    var fn_inv = 0u64
+    var fn_cold = 0u64
+    FnTotals(&mut fn_tot, &mut fn_inv, &mut fn_cold)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_functions_total gauge\nkudanetes_functions_total ")
+    p = met_u64(dst, p, fn_tot)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_function_invocations_total counter\nkudanetes_function_invocations_total ")
+    p = met_u64(dst, p, fn_inv)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_function_cold_starts_total counter\nkudanetes_function_cold_starts_total ")
+    p = met_u64(dst, p, fn_cold)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_volumes_total gauge\nkudanetes_volumes_total ")
+    p = met_i64(dst, p, VolCount() as i64)
+    var mc_ok = 0u64
+    var mc_den = 0u64
+    SvcMeshTotals(&mut mc_ok, &mut mc_den)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_svcmesh_calls_ok_total counter\nkudanetes_svcmesh_calls_ok_total ")
+    p = met_u64(dst, p, mc_ok)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_svcmesh_calls_denied_total counter\nkudanetes_svcmesh_calls_denied_total ")
+    p = met_u64(dst, p, mc_den)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_gpus_total gauge\nkudanetes_gpus_total ")
+    p = met_i64(dst, p, GpuTotalCount() as i64)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_gpus_leased gauge\nkudanetes_gpus_leased ")
+    p = met_i64(dst, p, GpuLeasedCount() as i64)
     p = met_put(dst, p, b"\n")
     return p
 }

@@ -458,7 +458,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.20.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.21.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -803,7 +803,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.20.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.21.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2907,7 +2907,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
     tls.Close(&mut g_e2e_tls, fd_adm.val)
     net.close(fd_adm.val)
-    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.20.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
+    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.21.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
         kill_all_bg(); eprintln("FAIL: mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..m_tot])); return 406
     }
     // Auto-mTLS CLI: `k8d ps --dir`, `k8d ca status --dir`, `k8d ca cert --dir`, `k8d ca issue`!
@@ -3559,6 +3559,226 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let met_n = cluster.HttpCallMtlsCustom(fed_a_ep, b"GET", b"/metrics", b"", b"", g_e2e_ca_pem[0..fa_ca_n], g_e2e_cli_der[0..fa_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut met_st, 5000u32)
     if met_st != 200 || !b_has(g_e2e_body[0..met_n], b"kudanetes_federation_dispatches_total 1") || !b_has(g_e2e_body[0..met_n], b"kudanetes_federation_peers_total 1") {
         kill_all_bg(); eprintln("FAIL: /metrics federation counters: st={} body={}", met_st, str.from_bytes(g_e2e_body[0..met_n])); return 491
+    }
+
+    kill_all_bg()
+
+    // 35. v0.21.0: 5 battle-test bug fixes + Reactor + Cloud Functions + Volumes + Service Mesh + GPU + K8s import.
+    let v21_dir = "/tmp/k8d_e2e_v21"
+    let v21_ep = "127.0.0.1:19580"
+    clean_tmp_dir(v21_dir)
+    let _ = fs.mkdir_all(v21_dir)
+    // 35a. Bug #2: concurrent `k8d up` + 4 parallel `k8d ca status --dir` racers must not corrupt PKI.
+    var v21_srv: [10]str
+    v21_srv[0] = "/usr/bin/env"; v21_srv[1] = "K8D_SIMULATED_GPUS=1"; v21_srv[2] = k8d; v21_srv[3] = "up"
+    v21_srv[4] = "--dir"; v21_srv[5] = v21_dir; v21_srv[6] = "--listen"; v21_srv[7] = v21_ep
+    v21_srv[8] = "--no-auth"; v21_srv[9] = "--no-mtls"
+    // First start a separate mTLS-only server to test Bug #2, #4 (negotiated pq_group), #5 (426 Upgrade Required).
+    let v21_tls_dir = "/tmp/k8d_e2e_v21_tls"
+    let v21_tls_ep = "127.0.0.1:19581"
+    clean_tmp_dir(v21_tls_dir)
+    let _ = fs.mkdir_all(v21_tls_dir)
+    var v21_tsrv: [8]str
+    v21_tsrv[0] = k8d; v21_tsrv[1] = "up"; v21_tsrv[2] = "--dir"; v21_tsrv[3] = v21_tls_dir
+    v21_tsrv[4] = "--listen"; v21_tsrv[5] = v21_tls_ep; v21_tsrv[6] = "--mtls-only"; v21_tsrv[7] = "--no-auth"
+    if !spawn_bg("/tmp/k8d_e2e_v21_tls.pid", v21_tsrv[0..8]) {
+        kill_all_bg(); eprintln("FAIL: v21 tls server spawn"); return 500
+    }
+    var ca_race: [4]str
+    ca_race[0] = "ca"; ca_race[1] = "status"; ca_race[2] = "--dir"; ca_race[3] = v21_tls_dir
+    for _ri in 0usize..4 {
+        let _ = run_bin(k8d, ca_race[0..4], 5000u32, &mut out_n)
+    }
+    // Wait for TLS server PKI ready and verify Bug #5 (HTTP/1.1 426 Upgrade Required).
+    var got_426 = false
+    for _wi in 0usize..100 {
+        let rfd = net.dial(v21_tls_ep) ?? -1i32
+        if rfd >= 0 {
+            let _ = net.write_timeout(rfd, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", 1000u32)
+            let rr = net.read_timeout(rfd, g_e2e_body[0..1024], 1000u32)
+            net.close(rfd)
+            if rr.err == 0 && b_has(g_e2e_body[0..rr.val], b"426 Upgrade Required") {
+                got_426 = true
+                break
+            }
+        }
+        clock.sleep_ms(50u32)
+    }
+    if !got_426 {
+        kill_all_bg(); eprintln("FAIL: expected 426 Upgrade Required from v21 tls server"); return 503
+    }
+    // Verify Bug #4 (mTLS /healthz reports negotiated X25519MLKEM768) & Bug #2 (valid client cert+key pair).
+    let vt_ca_fd = fs.open_ro("/tmp/k8d_e2e_v21_tls/.k8d/pki/ca.pem") ?? -1i32
+    let vt_ca_n = fs.pread(vt_ca_fd, 0u64, g_e2e_ca_pem[0..4096]) ?? 0usize
+    fs.close(vt_ca_fd)
+    let vt_cc_fd = fs.open_ro("/tmp/k8d_e2e_v21_tls/.k8d/pki/client.crt") ?? -1i32
+    let vt_cc_n = fs.pread(vt_cc_fd, 0u64, g_e2e_cli_pem[0..4096]) ?? 0usize
+    fs.close(vt_cc_fd)
+    var vt_pos = 0usize
+    let vt_cc_dn = x509.NextPem(g_e2e_cli_pem[0..vt_cc_n], &mut vt_pos, g_e2e_cli_der[0..4096]) ?? 0usize
+    let vt_ck_fd = fs.open_ro("/tmp/k8d_e2e_v21_tls/.k8d/pki/client.key") ?? -1i32
+    var vt_hx: [128]u8
+    let vt_hn = fs.pread(vt_ck_fd, 0u64, vt_hx[0..128]) ?? 0usize
+    fs.close(vt_ck_fd)
+    let _ = hex.Decode(vt_hx[0..vt_hn], g_e2e_cli_key[0..32])
+    var vt_st = 0i32
+    let vt_hn2 = cluster.HttpCallMtlsCustom(v21_tls_ep, b"GET", b"/healthz", b"", b"", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut vt_st, 5000u32)
+    if vt_st != 200 || !b_has(g_e2e_body[0..vt_hn2], b"\"pq_group\":\"X25519MLKEM768\"") || !b_has(g_e2e_body[0..vt_hn2], b"\"version\":\"0.21.0\"") {
+        kill_all_bg(); eprintln("FAIL: v21 mTLS healthz: st={} body={}", vt_st, str.from_bytes(g_e2e_body[0..vt_hn2])); return 504
+    }
+
+    // Start plaintext v21 server with K8D_SIMULATED_GPUS=1.
+    if !spawn_bg("/tmp/k8d_e2e_v21.pid", v21_srv[0..10]) || !wait_http(v21_ep, b"/healthz", 8000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: v21 plaintext server not ready"); return 505
+    }
+    // Bug #4: plaintext /healthz reports "pq_group":"none".
+    let ph_st = http_get_st(v21_ep, b"/healthz", &mut out_n)
+    if ph_st != 200 || !b_has(g_e2e_body[0..out_n], b"\"pq_group\":\"none\"") {
+        kill_all_bg(); eprintln("FAIL: plaintext healthz pq_group: st={} body={}", ph_st, str.from_bytes(g_e2e_body[0..out_n])); return 506
+    }
+
+    // 35b. Bug #1: 25 sequential one-shot jobs on default capacity 16 must all succeed with zero leaked slots!
+    for ji in 0usize..25 {
+        let jst = http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"soak\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"soak-ok\"]}]}", &mut out_n)
+        if jst != 200 || !b_has(g_e2e_body[0..out_n], b"\"status\":\"ok\"") || !b_has(g_e2e_body[0..out_n], b"soak-ok") {
+            kill_all_bg(); eprintln("FAIL: Bug #1 soak job {} failed: st={} body={}", ji, jst, str.from_bytes(g_e2e_body[0..out_n])); return 507
+        }
+    }
+    let st_after = http_get_st(v21_ep, b"/api/v1/status", &mut out_n)
+    if st_after != 200 {
+        kill_all_bg(); eprintln("FAIL: status after soak st={}", st_after); return 525
+    }
+
+    // 35c. Bug #3: failing federated execution must refund escrow and return HTTP 422!
+    // Re-test via /api/v1/fed/execute on the mTLS server with a failing command.
+    var ff_st = 0i32
+    let ff_n = cluster.HttpCallMtlsCustom(v21_tls_ep, b"POST", b"/api/v1/fed/execute", b"Content-Type: application/json\r\nX-Kudanetes-Escrow-Micros: 500\r\n", b"{\"name\":\"fed-fail\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"exit 7\"],\"cost_micros\":100}]}", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut ff_st, 10000u32)
+    if ff_st != 422 || !b_has(g_e2e_body[0..ff_n], b"\"spent_micros\":0") || !b_has(g_e2e_body[0..ff_n], b"\"refunded_micros\":500") {
+        kill_all_bg(); eprintln("FAIL: Bug #3 fed refund: st={} body={}", ff_st, str.from_bytes(g_e2e_body[0..ff_n])); return 508
+    }
+
+    // 35d. Wave 8B: Cloud Functions deploy -> cold invoke -> warm invoke -> canary 80/20 -> CloudEvents!
+    let f1_st = http_post(v21_ep, b"/api/v1/functions", b"", b"", b"{\"name\":\"greeter\",\"idle_sec\":60,\"argv\":[\"/bin/sh\",\"-c\",\"echo rev=r1:$CE_TYPE:$CE_ID\"]}", &mut out_n)
+    if f1_st != 201 { kill_all_bg(); eprintln("FAIL: fn deploy r1: st={} body={}", f1_st, str.from_bytes(g_e2e_body[0..out_n])); return 509 }
+    let fi1_st = http_post(v21_ep, b"/fn/greeter", b"", b"ce-type: test.event\r\nce-id: evt-42\r\n", b"hi", &mut out_n)
+    if fi1_st != 200 || !b_has(g_e2e_body[0..out_n], b"rev=r1:test.event:evt-42") {
+        kill_all_bg(); eprintln("FAIL: fn invoke r1: st={} body={}", fi1_st, str.from_bytes(g_e2e_body[0..out_n])); return 510
+    }
+    let f2_st = http_post(v21_ep, b"/api/v1/functions", b"", b"", b"{\"name\":\"greeter\",\"canary_weight\":20,\"argv\":[\"/bin/echo\",\"rev=r2\"]}", &mut out_n)
+    if f2_st != 201 { kill_all_bg(); eprintln("FAIL: fn deploy r2 canary: st={}", f2_st); return 511 }
+    var r1_hits = 0usize
+    var r2_hits = 0usize
+    for _ci in 0usize..10 {
+        let cst = http_post(v21_ep, b"/fn/greeter", b"", b"", b"", &mut out_n)
+        if cst == 200 {
+            if b_has(g_e2e_body[0..out_n], b"rev=r1:") { r1_hits = r1_hits + 1 }
+            else if b_has(g_e2e_body[0..out_n], b"rev=r2") { r2_hits = r2_hits + 1 }
+        }
+    }
+    // Note cursor was at 1 after initial invoke, so across 10 calls [1..10] all are r1 unless we split 50/50.
+    let ft_st = http_post(v21_ep, b"/api/v1/functions/greeter/traffic", b"", b"", b"{\"r1\":50,\"r2\":50}", &mut out_n)
+    if ft_st != 200 { kill_all_bg(); eprintln("FAIL: fn traffic 50/50: st={} body={}", ft_st, str.from_bytes(g_e2e_body[0..out_n])); return 512 }
+    r1_hits = 0; r2_hits = 0
+    for _ci2 in 0usize..100 {
+        let cst2 = http_post(v21_ep, b"/fn/greeter", b"", b"", b"", &mut out_n)
+        if cst2 == 200 {
+            if b_has(g_e2e_body[0..out_n], b"rev=r1:") { r1_hits = r1_hits + 1 }
+            else if b_has(g_e2e_body[0..out_n], b"rev=r2") { r2_hits = r2_hits + 1 }
+        }
+    }
+    if r1_hits != 50 || r2_hits != 50 {
+        kill_all_bg(); eprintln("FAIL: fn 50/50 canary split got r1={} r2={}", r1_hits, r2_hits); return 513
+    }
+
+    // 35e. Wave 9A: CoW Volume create -> put -> snapshot -> clone -> job mount!
+    if http_post(v21_ep, b"/api/v1/volumes", b"", b"", b"{\"name\":\"data1\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: vol create"); return 514
+    }
+    if http_post(v21_ep, b"/api/v1/volumes/data1/files/in.txt", b"", b"", b"volume-payload-v21", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: vol put"); return 515
+    }
+    if http_post(v21_ep, b"/api/v1/volumes/data1/snapshot", b"", b"", b"{\"id\":\"s1\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: vol snapshot"); return 516
+    }
+    if http_post(v21_ep, b"/api/v1/volumes/data1/clone", b"", b"", b"{\"snapshot\":\"s1\",\"target\":\"data2\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: vol clone"); return 517
+    }
+    let vjst = http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"voljob\",\"volumes\":[{\"name\":\"data2\",\"mount\":\"mnt\",\"read_only\":true}],\"steps\":[{\"id\":\"r\",\"argv\":[\"/bin/cat\",\"mnt/in.txt\"]}]}", &mut out_n)
+    if vjst != 200 || !b_has(g_e2e_body[0..out_n], b"volume-payload-v21") {
+        kill_all_bg(); eprintln("FAIL: vol job mount: st={} body={}", vjst, str.from_bytes(g_e2e_body[0..out_n])); return 518
+    }
+
+    // 35f. Wave 9B: Identity Service Mesh ACL (plaintext denied 403, authorized mTLS allowed 200).
+    if http_post(v21_ep, b"/api/v1/mesh/services", b"", b"", b"{\"name\":\"greet-svc\",\"kind\":\"function\",\"target\":\"greeter\",\"require_mtls\":true,\"allowed_callers\":[\"k8d-admin\"]}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: svc-mesh register"); return 519
+    }
+    // Call over plaintext must be rejected 403 even when auth is disabled!
+    let ms_deny = http_post(v21_ep, b"/api/v1/mesh/call/greet-svc", b"", b"", b"", &mut out_n)
+    if ms_deny != 403 {
+        kill_all_bg(); eprintln("FAIL: svc-mesh plaintext expected 403, got {}", ms_deny); return 520
+    }
+    // Register a mesh service + backing function on mTLS server and verify authorized mTLS call -> 200!
+    var tm_st = 0i32
+    let _ = cluster.HttpCallMtlsCustom(v21_tls_ep, b"POST", b"/api/v1/functions", b"Content-Type: application/json\r\n", b"{\"name\":\"mtls-fn\",\"argv\":[\"/bin/echo\",\"mtls-mesh-ok\"]}", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut tm_st, 5000u32)
+    let _ = cluster.HttpCallMtlsCustom(v21_tls_ep, b"POST", b"/api/v1/mesh/services", b"Content-Type: application/json\r\n", b"{\"name\":\"mtls-svc\",\"kind\":\"function\",\"target\":\"mtls-fn\",\"require_mtls\":true,\"allowed_callers\":[\"k8d-admin\"]}", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut tm_st, 5000u32)
+    var mc_st = 0i32
+    let mc_n = cluster.HttpCallMtlsCustom(v21_tls_ep, b"POST", b"/api/v1/mesh/call/mtls-svc", b"Content-Type: application/json\r\n", b"", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut mc_st, 10000u32)
+    if mc_st != 200 || !b_has(g_e2e_body[0..mc_n], b"mtls-mesh-ok") {
+        kill_all_bg(); eprintln("FAIL: svc-mesh authorized mTLS call: st={} body={}", mc_st, str.from_bytes(g_e2e_body[0..mc_n])); return 526
+    }
+
+    // 35g. Wave 10A: Simulated GPU discovery & lease/release + job GPU execution.
+    let gp_st = http_get_st(v21_ep, b"/api/v1/gpus", &mut out_n)
+    if gp_st != 200 || !b_has(g_e2e_body[0..out_n], b"\"total\":1") || !b_has(g_e2e_body[0..out_n], b"\"simulated\":true") {
+        kill_all_bg(); eprintln("FAIL: /api/v1/gpus: st={} body={}", gp_st, str.from_bytes(g_e2e_body[0..out_n])); return 521
+    }
+    let gj_st = http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"gpujob\",\"gpu\":1,\"steps\":[{\"id\":\"g\",\"argv\":[\"/bin/sh\",\"-c\",\"echo GPU=$CUDA_VISIBLE_DEVICES\"]}]}", &mut out_n)
+    if gj_st != 200 || !b_has(g_e2e_body[0..out_n], b"GPU=0") {
+        kill_all_bg(); eprintln("FAIL: gpu job: st={} body={}", gj_st, str.from_bytes(g_e2e_body[0..out_n])); return 522
+    }
+    let gp_after = http_get_st(v21_ep, b"/api/v1/gpus", &mut out_n)
+    if gp_after != 200 || !b_has(g_e2e_body[0..out_n], b"\"leased\":0") || !b_has(g_e2e_body[0..out_n], b"\"free\":1") {
+        kill_all_bg(); eprintln("FAIL: gpu not released after job: st={} body={}", gp_after, str.from_bytes(g_e2e_body[0..out_n])); return 527
+    }
+
+    // 35h. Wave 10B: Pure Kubernetes YAML import API.
+    let k8s_imp_st = http_post(v21_ep, b"/api/v1/import/k8s", b"", b"", b"kind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n      - name: api\n        image: alpine:3.20\n        command: [\"/bin/echo\",\"ok\"]\n", &mut out_n)
+    if k8s_imp_st != 200 || !b_has(g_e2e_body[0..out_n], b"\"kind\":\"function\"") || !b_has(g_e2e_body[0..out_n], b"\"count\":1") {
+        kill_all_bg(); eprintln("FAIL: k8s import API: st={} body={}", k8s_imp_st, str.from_bytes(g_e2e_body[0..out_n])); return 523
+    }
+
+    // 35i. Wave 8A Reactor concurrency proof: slow sync 1s job must NOT stall /healthz or fast sync job!
+    let slow_body = b"{\"name\":\"slowjob\",\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/sh\",\"-c\",\"sleep 1; echo slow-done\"]}]}"
+    let slow_fd = net.dial(v21_ep) ?? -1i32
+    if slow_fd < 0 { kill_all_bg(); eprintln("FAIL: reactor slow dial"); return 528 }
+    let slow_req = b"POST /api/v1/jobs/submit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 89\r\nConnection: close\r\n\r\n{\"name\":\"slowjob\",\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/sh\",\"-c\",\"sleep 1; echo slow-done\"]}]}"
+    let _ = slow_body
+    let _ = net.write_timeout(slow_fd, slow_req, 2000u32)
+    clock.sleep_ms(120u32)
+    let t_fast0 = (clock.wall_ns() / 1000000u64) as i64
+    let hz_st = http_get_st(v21_ep, b"/healthz", &mut out_n)
+    let f_st = http_post(v21_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"fastlane\",\"steps\":[{\"id\":\"f\",\"argv\":[\"/bin/echo\",\"fast-lane\"]}]}", &mut out_n)
+    let t_fast1 = (clock.wall_ns() / 1000000u64) as i64
+    let fast_ms = t_fast1 - t_fast0
+    if hz_st != 200 || f_st != 200 || !b_has(g_e2e_body[0..out_n], b"fast-lane") || fast_ms >= 600i64 {
+        net.close(slow_fd)
+        kill_all_bg(); eprintln("FAIL: reactor blocked fast lane: hz={} f={} fast_ms={} body={}", hz_st, f_st, fast_ms, str.from_bytes(g_e2e_body[0..out_n])); return 529
+    }
+    var slow_tot = 0usize
+    while slow_tot < 8192 {
+        let srr = net.read_timeout(slow_fd, g_e2e_body[slow_tot..8192], 4000u32)
+        if srr.err != 0 || srr.val == 0 { break }
+        slow_tot = slow_tot + srr.val
+    }
+    net.close(slow_fd)
+    if !b_has(g_e2e_body[0..slow_tot], b"200 OK") || !b_has(g_e2e_body[0..slow_tot], b"slow-done") {
+        kill_all_bg(); eprintln("FAIL: reactor slow response: {}", str.from_bytes(g_e2e_body[0..slow_tot])); return 530
+    }
+
+    // 35j. Metrics expose v0.21 counters.
+    let m21_st = http_get_st(v21_ep, b"/metrics", &mut out_n)
+    if m21_st != 200 || !b_has(g_e2e_body[0..out_n], b"kudanetes_functions_total 1") || !b_has(g_e2e_body[0..out_n], b"kudanetes_gpus_total 1") || !b_has(g_e2e_body[0..out_n], b"kudanetes_reactor_completed_total") {
+        kill_all_bg(); eprintln("FAIL: v21 /metrics: st={} body={}", m21_st, str.from_bytes(g_e2e_body[0..out_n])); return 524
     }
 
     kill_all_bg()

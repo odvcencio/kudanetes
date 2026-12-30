@@ -13,7 +13,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.20.0"
+const K8D_VERSION: str = "0.21.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -410,7 +410,8 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
         sub == "backup" || sub == "restore" || sub == "exec" ||
         sub == "cron" || sub == "artifacts" || sub == "secret" ||
-        sub == "vault" || sub == "rollout" || sub == "ca" || sub == "fed"
+        sub == "vault" || sub == "rollout" || sub == "ca" || sub == "fed" ||
+        sub == "fn" || sub == "vol" || sub == "svc-mesh" || sub == "gpu" || sub == "import"
 }
 
 func absolutize_path(path: str, mut dst: []mut u8) -> str {
@@ -3027,6 +3028,14 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     if sub == "_cell-exec" {
         return cluster.RunCellExecChild(argc)
     }
+    if sub == "fn" || sub == "vol" || sub == "svc-mesh" || sub == "gpu" || sub == "import" {
+        var v21_dir = ".k8d"
+        var v21_srv = ""
+        var v21_tok = os.env("KUDANETES_TOKEN") ?? ""
+        let v21_now = (clock.wall_ns() / 1000000u64) as i64
+        let v21_rc = cmd_v21_dispatch(sub, argc, v21_dir, v21_srv, v21_tok, v21_now)
+        if v21_rc >= 0 { return v21_rc }
+    }
     if sub == "version" || sub == "--version" || sub == "-v" {
         println("kudanetes v{} (k8d, pure-kuda 0.20.0, deltadb v0.6.0)", K8D_VERSION)
         return 0
@@ -4037,11 +4046,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
                 if st >= 200 && st < 300 { return 0 }
                 return 1
             }
-            if !cluster.EnsureClusterPKI(cdir) {
-                eprintln("k8d ca status: failed to initialize PKI")
-                return 1
-            }
-            let wn = cluster.WriteCaStatusJSON(false, b"", g_out[0..1024])
+            let _ = cluster.LoadClusterPKI(cdir)
+            let wn = cluster.WriteCaStatusJSON(false, b"", b"none", g_out[0..1024])
             println("{}", str.from_bytes(g_out[0..wn]))
             return 0
         }
@@ -4052,8 +4058,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
                 if st >= 200 && st < 300 { return 0 }
                 return 1
             }
-            if !cluster.EnsureClusterPKI(cdir) {
-                eprintln("k8d ca cert: failed to initialize PKI")
+            if !cluster.LoadClusterPKI(cdir) {
+                eprintln("k8d ca cert: cluster PKI not initialized")
                 return 1
             }
             print("{}", str.from_bytes(cluster.PkiCaPem()))

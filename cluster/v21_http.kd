@@ -1,0 +1,490 @@
+// Wave 8-10 HTTP route handlers extracted from gateway.kd to keep dispatch shallow:
+// Cloud Functions (/fn/*, /api/v1/functions*), CoW Volumes (/api/v1/volumes*),
+// Identity-Routed PQ Service Mesh (/api/v1/mesh/*), Native GPU Leasing (/api/v1/gpus*),
+// and pure Kubernetes YAML import (/api/v1/import/k8s).
+pkg cluster
+
+import (
+    std.http
+    std.json
+)
+
+var g_v21_out: [131072]u8
+var g_v21_hdr: [512]u8
+var g_v21_blob: [2097152]u8
+
+func v21_split_after_prefix(ps: str, prefix: str, mut seg1: []mut u8, mut seg1_len: &mut usize, mut rest: []mut u8, mut rest_len: &mut usize) {
+    *seg1_len = 0
+    *rest_len = 0
+    if !str.starts_with(ps, prefix) { return }
+    let tail = str.slice(ps, prefix.len, ps.len).as_bytes()
+    var slash = -1i64
+    for i in 0usize..tail.len {
+        if tail[i] == 47u8 { slash = i as i64; break }
+    }
+    if slash < 0 {
+        *seg1_len = c_copy(seg1, tail)
+        return
+    }
+    *seg1_len = c_copy(seg1, tail[0..slash as usize])
+    if (slash as usize) + 1 < tail.len {
+        *rest_len = c_copy(rest, tail[(slash as usize) + 1..tail.len])
+    }
+}
+
+func v21_handle_functions(
+    conn: i32,
+    cluster_dir: str,
+    t: &mut Tables,
+    req_buf: []u8,
+    req: &http.Request,
+    ps: str,
+    now_ms: i64,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    if ps == "/api/v1/functions" && req.method == http.Method.Get {
+        let n = FnWriteListJSON(g_http_resp[0..g_http_resp.len])
+        let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+        return true
+    }
+    if ps == "/api/v1/functions" && req.method == http.Method.Post {
+        g_http_resp[0] = 0u8
+        let rc = FnDeploy(cluster_dir, t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
+        let plen = cstr_len(g_http_resp[0..g_http_resp.len])
+        if rc == 0 {
+            let _ = Save(cluster_dir)
+            let _ = gw_send_json(conn, 201, b"", g_http_resp[0..plen])
+        } else {
+            let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
+        }
+        return true
+    }
+    if str.starts_with(ps, "/api/v1/functions/") {
+        var name_b: [64]u8
+        var name_n = 0usize
+        var rest_b: [128]u8
+        var rest_n = 0usize
+        v21_split_after_prefix(ps, "/api/v1/functions/", name_b[0..64], &mut name_n, rest_b[0..128], &mut rest_n)
+        if rest_n == 0 && req.method == http.Method.Delete {
+            if FnDelete(cluster_dir, t, name_b[0..name_n], now_ms) {
+                let _ = Save(cluster_dir)
+                let _ = gw_write_no_content(conn)
+            } else {
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"function not found\"}")
+            }
+            return true
+        }
+        if c_eq(rest_b[0..rest_n], b"stats") && req.method == http.Method.Get {
+            let n = FnWriteStatsJSON(name_b[0..name_n], g_http_resp[0..g_http_resp.len])
+            if n == 0 {
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"function not found\"}")
+            } else {
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+            }
+            return true
+        }
+        if c_eq(rest_b[0..rest_n], b"traffic") && req.method == http.Method.Post {
+            g_http_resp[0] = 0u8
+            let rc = FnSetTraffic(cluster_dir, name_b[0..name_n], req.body, now_ms, g_http_resp[0..g_http_resp.len])
+            let plen = cstr_len(g_http_resp[0..g_http_resp.len])
+            if rc == 0 {
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..plen])
+            } else if rc == -1 {
+                let _ = gw_send_json(conn, 404, b"", g_http_resp[0..plen])
+            } else {
+                let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
+            }
+            return true
+        }
+        let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"unknown function endpoint\"}")
+        return true
+    }
+    if str.starts_with(ps, "/fn/") {
+        var name_b: [64]u8
+        var name_n = 0usize
+        var sub_b: [256]u8
+        var sub_n = 0usize
+        v21_split_after_prefix(ps, "/fn/", name_b[0..64], &mut name_n, sub_b[0..256], &mut sub_n)
+        var path_b: [260]u8
+        path_b[0] = 47u8
+        var path_n = 1usize
+        if sub_n > 0 { path_n = path_n + c_copy(path_b[1..260], sub_b[0..sub_n]) }
+        var meth: []u8 = b"GET"
+        if req.method == http.Method.Post { meth = b"POST" }
+        else if req.method == http.Method.Put { meth = b"PUT" }
+        else if req.method == http.Method.Delete { meth = b"DELETE" }
+        let ce_type = gw_req_header(req_buf, req.headersOff, b"ce-type")
+        let ce_src = gw_req_header(req_buf, req.headersOff, b"ce-source")
+        let ce_id = gw_req_header(req_buf, req.headersOff, b"ce-id")
+        var rev_b: [48]u8
+        var rev_n = 0usize
+        var cold = false
+        var dur_ms = 0i64
+        var out_len = 0usize
+        let rc = FnInvoke(
+            cluster_dir, t, name_b[0..name_n], meth, path_b[0..path_n],
+            ce_type, ce_src, ce_id, req.body, now_ms,
+            rev_b[0..48], &mut rev_n, &mut cold, &mut dur_ms,
+            g_v21_out[0..g_v21_out.len], &mut out_len,
+        )
+        let _ = Save(cluster_dir)
+        var nb: [32]u8
+        var hp = c_copy(g_v21_hdr[0..512], b"X-K8d-Function: ")
+        hp = hp + c_copy(g_v21_hdr[hp..512], name_b[0..name_n])
+        hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Revision: ")
+        hp = hp + c_copy(g_v21_hdr[hp..512], rev_b[0..rev_n])
+        hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Cold-Start: ")
+        if cold { hp = hp + c_copy(g_v21_hdr[hp..512], b"true") }
+        else { hp = hp + c_copy(g_v21_hdr[hp..512], b"false") }
+        hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\nX-K8d-Duration-Ms: ")
+        hp = hp + c_copy(g_v21_hdr[hp..512], fmt_i64(dur_ms, nb[0..32]))
+        hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\n")
+        if rc == -1 {
+            let _ = gw_send_json(conn, 404, g_v21_hdr[0..hp], b"{\"error\":\"function not found\"}")
+        } else if rc == -4 {
+            let _ = gw_send_json(conn, 403, g_v21_hdr[0..hp], b"{\"error\":\"forbidden: service mesh bind denied\"}")
+        } else if rc == -3 || rc == -5 {
+            let _ = gw_send_json(conn, 503, g_v21_hdr[0..hp], g_v21_out[0..out_len])
+        } else if rc != 0 {
+            let _ = gw_send_bytes(conn, 500, b"text/plain; charset=utf-8", g_v21_hdr[0..hp], g_v21_out[0..out_len])
+        } else {
+            let _ = gw_send_bytes(conn, 200, b"text/plain; charset=utf-8", g_v21_hdr[0..hp], g_v21_out[0..out_len])
+        }
+        return true
+    }
+    return false
+}
+
+func v21_handle_volumes(
+    conn: i32,
+    cluster_dir: str,
+    req: &http.Request,
+    ps: str,
+    now_ms: i64,
+    is_admin: bool,
+) -> bool uses /fs:rw, /net:rw, /clock:ro, /rand:ro {
+    if ps == "/api/v1/volumes" && req.method == http.Method.Get {
+        let n = VolWriteListJSON(g_http_resp[0..g_http_resp.len])
+        let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+        return true
+    }
+    if ps == "/api/v1/volumes" && req.method == http.Method.Post {
+        let nm = j_str(req.body, b"name")
+        var owner = j_str(req.body, b"owner_cn")
+        if owner.len == 0 && g_srv_peer_cn_len > 0 { owner = g_srv_peer_cn[0..g_srv_peer_cn_len] }
+        let ro = c_eq(j_str(req.body, b"read_only"), b"true")
+        let lim = j_i64(req.body, b"size_limit_mb", 0i64)
+        if !VolCreate(cluster_dir, nm, owner, ro, lim, now_ms) {
+            let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to create volume (invalid or exists)\"}")
+        } else {
+            let _ = gw_send_json(conn, 201, b"", b"{\"ok\":true}")
+        }
+        return true
+    }
+    if !str.starts_with(ps, "/api/v1/volumes/") { return false }
+    var name_b: [64]u8
+    var name_n = 0usize
+    var rest_b: [256]u8
+    var rest_n = 0usize
+    v21_split_after_prefix(ps, "/api/v1/volumes/", name_b[0..64], &mut name_n, rest_b[0..256], &mut rest_n)
+    let vname = name_b[0..name_n]
+    let rest = rest_b[0..rest_n]
+    if rest_n == 0 && req.method == http.Method.Delete {
+        let vi = VolFind(vname)
+        if vi < 0 { let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"volume not found\"}"); return true }
+        if !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], true, is_admin) {
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+            return true
+        }
+        let _ = VolDelete(cluster_dir, vname)
+        let _ = gw_write_no_content(conn)
+        return true
+    }
+    if c_eq(rest, b"snapshot") && req.method == http.Method.Post {
+        let vi = VolFind(vname)
+        if vi < 0 { let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"volume not found\"}"); return true }
+        if !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], true, is_admin) {
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+            return true
+        }
+        let sid = j_str(req.body, b"id")
+        var dig: [64]u8
+        if !VolSnapshot(cluster_dir, vname, sid, now_ms, dig[0..64]) {
+            let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"snapshot failed\"}")
+            return true
+        }
+        var w = json.JsonInit(256)
+        json.ObjBegin(&mut w, g_http_resp[0..256])
+        json.Key(&mut w, g_http_resp[0..256], b"ok")
+        json.BoolVal(&mut w, g_http_resp[0..256], true)
+        json.Key(&mut w, g_http_resp[0..256], b"sha256")
+        json.StrVal(&mut w, g_http_resp[0..256], dig[0..64])
+        json.ObjEnd(&mut w, g_http_resp[0..256])
+        let _ = gw_send_json(conn, 201, b"", g_http_resp[0..w.pos])
+        return true
+    }
+    if c_eq(rest, b"clone") && req.method == http.Method.Post {
+        let vi = VolFind(vname)
+        if vi < 0 { let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"volume not found\"}"); return true }
+        if !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], false, is_admin) {
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+            return true
+        }
+        let sid = j_str(req.body, b"snapshot")
+        let dst = j_str(req.body, b"target")
+        var owner = g_srv_peer_cn[0..g_srv_peer_cn_len]
+        if !VolClone(cluster_dir, vname, sid, dst, owner, now_ms) {
+            let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"clone failed\"}")
+        } else {
+            let _ = gw_send_json(conn, 201, b"", b"{\"ok\":true}")
+        }
+        return true
+    }
+    if c_eq(rest, b"sync") && req.method == http.Method.Post {
+        let vi = VolFind(vname)
+        if vi >= 0 {
+            if !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], true, is_admin) {
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+                return true
+            }
+        } else if !is_admin {
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: admin required to sync new volume\"}")
+            return true
+        }
+        let peer = j_str(req.body, b"peer_id")
+        let sid = j_str(req.body, b"snapshot")
+        var olen = 0usize
+        let st = VolSyncFromPeer(cluster_dir, peer, vname, sid, g_srv_peer_cn[0..g_srv_peer_cn_len], now_ms, g_http_resp[0..4096], &mut olen)
+        let _ = gw_send_json(conn, st as usize, b"", g_http_resp[0..olen])
+        return true
+    }
+    if c_eq(rest, b"blob") && req.method == http.Method.Get {
+        let vi = VolFind(vname)
+        if vi < 0 { let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"volume not found\"}"); return true }
+        let is_fed_peer = g_srv_is_tls && g_srv_peer_issuer_cn_len > 0 && FedFindPeerByCaCn(g_srv_peer_issuer_cn[0..g_srv_peer_issuer_cn_len]) >= 0
+        if !is_fed_peer && !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], false, is_admin) {
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+            return true
+        }
+        let sid = query_param(req.target, b"snap")
+        var sha: [64]u8
+        let n = VolReadSnapBlob(cluster_dir, vname, sid, g_v21_blob[0..g_v21_blob.len], sha[0..64])
+        if n <= 0 {
+            let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"snapshot not found\"}")
+        } else {
+            var hp = c_copy(g_v21_hdr[0..512], b"X-K8d-Volume-Sha256: ")
+            hp = hp + c_copy(g_v21_hdr[hp..512], sha[0..64])
+            hp = hp + c_copy(g_v21_hdr[hp..512], b"\r\n")
+            let _ = gw_send_bytes(conn, 200, b"application/octet-stream", g_v21_hdr[0..hp], g_v21_blob[0..n as usize])
+        }
+        return true
+    }
+    if str.starts_with(str.from_bytes(rest), "files/") {
+        let rel = rest[6..rest.len]
+        let vi = VolFind(vname)
+        if vi < 0 { let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"volume not found\"}"); return true }
+        if req.method == http.Method.Put || req.method == http.Method.Post {
+            if !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], true, is_admin) {
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+                return true
+            }
+            if !VolPutFile(cluster_dir, vname, rel, req.body, now_ms) {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid path or write failed\"}")
+            } else {
+                let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true}")
+            }
+            return true
+        }
+        if req.method == http.Method.Get {
+            if !VolAclGate(&g_volumes[vi as usize], g_srv_peer_cn[0..g_srv_peer_cn_len], false, is_admin) {
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
+                return true
+            }
+            let n = VolGetFile(cluster_dir, vname, rel, g_v21_out[0..g_v21_out.len])
+            if n < 0 {
+                let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"file not found\"}")
+            } else {
+                let _ = gw_send_bytes(conn, 200, b"application/octet-stream", b"", g_v21_out[0..n as usize])
+            }
+            return true
+        }
+    }
+    let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"unknown volume endpoint\"}")
+    return true
+}
+
+func v21_handle_mesh_gpu_import(
+    conn: i32,
+    cluster_dir: str,
+    t: &mut Tables,
+    req: &http.Request,
+    ps: str,
+    now_ms: i64,
+    is_admin: bool,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    if ps == "/api/v1/mesh/services" && req.method == http.Method.Get {
+        let n = SvcMeshWriteListJSON(g_http_resp[0..g_http_resp.len])
+        let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+        return true
+    }
+    if ps == "/api/v1/mesh/services" && req.method == http.Method.Post {
+        if !SvcMeshRegisterJSON(cluster_dir, req.body) {
+            let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid mesh service spec\"}")
+        } else {
+            let _ = gw_send_json(conn, 201, b"", b"{\"ok\":true}")
+        }
+        return true
+    }
+    if str.starts_with(ps, "/api/v1/mesh/services/") && req.method == http.Method.Delete {
+        let nm = str.slice(ps, 22, ps.len).as_bytes()
+        if SvcMeshDelete(cluster_dir, nm) { let _ = gw_write_no_content(conn) }
+        else { let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"mesh service not found\"}") }
+        return true
+    }
+    if str.starts_with(ps, "/api/v1/mesh/call/") && req.method == http.Method.Post {
+        let nm = str.slice(ps, 18, ps.len).as_bytes()
+        let si_i = SvcMeshFind(nm)
+        if si_i < 0 {
+            let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"mesh service not found\"}")
+            return true
+        }
+        let si = si_i as usize
+        if !SvcMeshAclGate(&g_mesh_svcs[si], g_srv_peer_cn[0..g_srv_peer_cn_len], g_srv_is_tls, is_admin) {
+            g_mesh_svcs[si].CallsDenied = g_mesh_svcs[si].CallsDenied + 1u64
+            let _ = SaveSvcMesh(cluster_dir)
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: caller CN not authorized for service\"}")
+            return true
+        }
+        if g_mesh_svcs[si].TargetKind == MESH_TARGET_FN {
+            var tgt_b: [192]u8
+            let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
+            var rev_b: [48]u8
+            var rev_n = 0usize
+            var cold = false
+            var dur_ms = 0i64
+            var olen = 0usize
+            let rc = FnInvoke(cluster_dir, t, tgt_b[0..tgt_n], b"POST", b"/", b"", b"", b"", req.body, now_ms, rev_b[0..48], &mut rev_n, &mut cold, &mut dur_ms, g_v21_out[0..g_v21_out.len], &mut olen)
+            if rc == 0 {
+                g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
+                let _ = SaveSvcMesh(cluster_dir)
+                let _ = gw_send_bytes(conn, 200, b"text/plain; charset=utf-8", b"", g_v21_out[0..olen])
+            } else {
+                let _ = gw_send_bytes(conn, 502, b"text/plain; charset=utf-8", b"", g_v21_out[0..olen])
+            }
+            return true
+        }
+        if g_mesh_svcs[si].TargetKind == MESH_TARGET_FED {
+            var pid_b: [64]u8
+            let pid_n = c_copy(pid_b[0..64], g_mesh_svcs[si].PeerID[0..g_mesh_svcs[si].PeerIDLen])
+            var tgt_b: [192]u8
+            let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
+            let pidx_i = FedFindPeerByID(pid_b[0..pid_n])
+            if pidx_i < 0 || !ClientMtlsReady() {
+                let _ = gw_send_json(conn, 502, b"", b"{\"error\":\"federated mesh peer unavailable\"}")
+                return true
+            }
+            let pidx = pidx_i as usize
+            var fpath_b: [224]u8
+            var fp = c_copy(fpath_b[0..224], b"/api/v1/mesh/call/")
+            fp = fp + c_copy(fpath_b[fp..224], tgt_b[0..tgt_n])
+            let ep = str.from_bytes(g_fed_peers[pidx].Endpoint[0..g_fed_peers[pidx].EndpointLen])
+            var fst = 0i32
+            let fn_rn = HttpCallMtlsCustom(ep, b"POST", fpath_b[0..fp], b"Content-Type: application/json\r\n", req.body, g_fed_peers[pidx].CaPem[0..g_fed_peers[pidx].CaPemLen], ClientMtlsCertDer(), ClientMtlsKeyPriv32(), g_v21_out[0..g_v21_out.len], &mut fst, 15000u32)
+            if fst >= 200 && fst < 300 {
+                g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
+                let _ = SaveSvcMesh(cluster_dir)
+            }
+            if fst <= 0 { fst = 502i32 }
+            let _ = gw_send_bytes(conn, fst as usize, b"application/octet-stream", b"", g_v21_out[0..fn_rn])
+            return true
+        }
+        // MESH_TARGET_HTTP: forward POST body directly to registered target URL/host:port.
+        var tgt_b: [192]u8
+        let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
+        let tgt_s = str.from_bytes(tgt_b[0..tgt_n])
+        var host_s = tgt_s
+        var path_s: []u8 = b"/"
+        if str.starts_with(host_s, "https://") { host_s = str.slice(host_s, 8, host_s.len) }
+        else if str.starts_with(host_s, "http://") { host_s = str.slice(host_s, 7, host_s.len) }
+        let hb = host_s.as_bytes()
+        var sl = -1i64
+        for hi in 0usize..hb.len { if hb[hi] == 47u8 { sl = hi as i64; break } }
+        if sl > 0 {
+            path_s = hb[sl as usize..hb.len]
+            host_s = str.from_bytes(hb[0..sl as usize])
+        }
+        var hst = 0i32
+        let hrn = HttpCallWithHeadersTimeout(host_s, b"POST", path_s, b"", b"application/json", b"", req.body, g_v21_out[0..g_v21_out.len], &mut hst, 15000u32)
+        if hst >= 200 && hst < 300 {
+            g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
+            let _ = SaveSvcMesh(cluster_dir)
+        }
+        if hst <= 0 {
+            let _ = gw_send_json(conn, 502, b"", b"{\"error\":\"mesh HTTP upstream unreachable\"}")
+        } else {
+            let _ = gw_send_bytes(conn, hst as usize, b"application/octet-stream", b"", g_v21_out[0..hrn])
+        }
+        return true
+    }
+    if ps == "/api/v1/gpus" && req.method == http.Method.Get {
+        let n = WriteGpusJSON(now_ms, g_http_resp[0..g_http_resp.len])
+        let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+        return true
+    }
+    if ps == "/api/v1/gpus/lease" && req.method == http.Method.Post {
+        let aid = j_str(req.body, b"actor_id")
+        let cnt = j_i64(req.body, b"count", 1i64) as i32
+        let ttl = j_i64(req.body, b"ttl_ms", 300000i64)
+        var devs: [64]u8
+        var dlen = 0usize
+        if !GpuLease(aid, cnt, ttl, now_ms, devs[0..64], &mut dlen) {
+            let _ = gw_send_json(conn, 409, b"", b"{\"error\":\"insufficient free GPUs\"}")
+        } else {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_http_resp[0..256])
+            json.Key(&mut w, g_http_resp[0..256], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..256], true)
+            json.Key(&mut w, g_http_resp[0..256], b"devices")
+            json.StrVal(&mut w, g_http_resp[0..256], devs[0..dlen])
+            json.ObjEnd(&mut w, g_http_resp[0..256])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+        }
+        return true
+    }
+    if ps == "/api/v1/gpus/release" && req.method == http.Method.Post {
+        let aid = j_str(req.body, b"actor_id")
+        let rel = GpuRelease(aid)
+        var w = json.JsonInit(128)
+        json.ObjBegin(&mut w, g_http_resp[0..128])
+        json.Key(&mut w, g_http_resp[0..128], b"released")
+        json.U64Val(&mut w, g_http_resp[0..128], rel as u64)
+        json.ObjEnd(&mut w, g_http_resp[0..128])
+        let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
+        return true
+    }
+    if ps == "/api/v1/import/k8s" && req.method == http.Method.Post {
+        let n = K8sImportYAML(req.body, g_http_resp[0..g_http_resp.len])
+        if n == 0 {
+            let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to parse k8s YAML\"}")
+        } else {
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+        }
+        return true
+    }
+    return false
+}
+
+func gw_handle_v21_routes(
+    conn: i32,
+    cluster_dir: str,
+    t: &mut Tables,
+    req_buf: []u8,
+    req: &http.Request,
+    ps: str,
+    now_ms: i64,
+    is_admin: bool,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    if v21_handle_functions(conn, cluster_dir, t, req_buf, req, ps, now_ms) { return true }
+    if v21_handle_volumes(conn, cluster_dir, req, ps, now_ms, is_admin) { return true }
+    if v21_handle_mesh_gpu_import(conn, cluster_dir, t, req, ps, now_ms, is_admin) { return true }
+    return false
+}

@@ -58,6 +58,14 @@ struct JobLimits {
     FsizeMb: u64,
 }
 
+struct JobVolumeMount {
+    Name: [64]u8,
+    NameLen: usize,
+    Mount: [64]u8,
+    MountLen: usize,
+    ReadOnly: bool,
+}
+
 struct JobSpec {
     Name: [128]u8,
     NameLen: usize,
@@ -70,6 +78,7 @@ struct JobSpec {
     Allowlist: [256]u8,
     AllowlistLen: usize,
     BudgetMicros: i64,
+    GpuCount: i32,
     HasRace: bool,
     Async: bool,
     HasP9Mount: bool,
@@ -77,6 +86,11 @@ struct JobSpec {
     P9MountAddrLen: usize,
     P9MountRW: bool,
     Limits: JobLimits,
+    Volumes: [4]JobVolumeMount,
+    VolumeCount: usize,
+    ServiceBinds: [4][64]u8,
+    ServiceBindLens: [4]usize,
+    ServiceBindCount: usize,
     HasFederation: bool,
     FedRegions: [4][64]u8,
     FedRegionLens: [4]usize,
@@ -134,6 +148,9 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     job.ImageLen = 0
     job.AllowlistLen = 0
     job.BudgetMicros = 0
+    job.GpuCount = 0
+    job.VolumeCount = 0
+    job.ServiceBindCount = 0
     job.HasRace = false
     job.HasFederation = false
     job.FedRegionCount = 0
@@ -168,6 +185,8 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
     else { job.AllowlistLen = c_copy(job.Allowlist[0..256], b"*") }
 
     job.BudgetMicros = j_i64(raw, b"budget_micros", 0i64)
+    let top_gpu = j_i64(raw, b"gpu", 0i64)
+    if top_gpu > 0i64 && top_gpu <= 8i64 { job.GpuCount = top_gpu as i32 }
     job.Async = c_eq(j_str(raw, b"async"), b"true")
     job.HasP9Mount = false
     job.P9MountAddrLen = 0
@@ -197,6 +216,48 @@ func ParseJobSpecJSON(raw: []u8, job: &mut JobSpec) -> bool {
         if nf > 0 { job.Limits.Nofile = nf as u64 }
         let fs_mb = j_i64(lobj, b"fsize_mb", 0i64)
         if fs_mb > 0 { job.Limits.FsizeMb = fs_mb as u64 }
+        let lgpu = j_i64(lobj, b"gpu", 0i64)
+        if lgpu > 0i64 && lgpu <= 8i64 { job.GpuCount = lgpu as i32 }
+    }
+    let volf = json.Field(raw, b"volumes")
+    if volf.err == 0 && volf.val.start < raw.len && raw[volf.val.start] == 91u8 {
+        var vp = json.SkipWs(raw, volf.val.start + 1)
+        while vp < volf.val.end && raw[vp] != 93u8 && job.VolumeCount < 4 {
+            if raw[vp] == 44u8 { vp = json.SkipWs(raw, vp + 1); continue }
+            let vv = json.ReadValue(raw, vp)
+            if vv.err != 0 { break }
+            let vobj = raw[vv.val.start..vv.val.end]
+            let vnm = j_str(vobj, b"name")
+            if vnm.len > 0 {
+                let vi = job.VolumeCount
+                job.Volumes[vi].NameLen = json_unescape_copy(vnm, job.Volumes[vi].Name[0..64])
+                let vmt = j_str(vobj, b"mount")
+                if vmt.len > 0 {
+                    job.Volumes[vi].MountLen = json_unescape_copy(vmt, job.Volumes[vi].Mount[0..64])
+                } else {
+                    job.Volumes[vi].MountLen = c_copy(job.Volumes[vi].Mount[0..64], vnm)
+                }
+                job.Volumes[vi].ReadOnly = c_eq(j_str(vobj, b"read_only"), b"true")
+                job.VolumeCount = vi + 1
+            }
+            vp = json.SkipWs(raw, vv.val.end)
+        }
+    }
+    let svbf = json.Field(raw, b"service_binds")
+    if svbf.err == 0 && svbf.val.start < raw.len && raw[svbf.val.start] == 91u8 {
+        var sbp = json.SkipWs(raw, svbf.val.start + 1)
+        while sbp < svbf.val.end && raw[sbp] != 93u8 && job.ServiceBindCount < 4 {
+            if raw[sbp] == 44u8 { sbp = json.SkipWs(raw, sbp + 1); continue }
+            let sbv = json.ReadValue(raw, sbp)
+            if sbv.err != 0 { break }
+            let sbitem = strip_quotes(raw[sbv.val.start..sbv.val.end])
+            if sbitem.len > 0 {
+                let sbi = job.ServiceBindCount
+                job.ServiceBindLens[sbi] = json_unescape_copy(sbitem, job.ServiceBinds[sbi][0..64])
+                job.ServiceBindCount = sbi + 1
+            }
+            sbp = json.SkipWs(raw, sbv.val.end)
+        }
     }
     let oa = j_str(raw, b"origin_artifact")
     if oa.len > 0 {

@@ -9,7 +9,7 @@ import (
 )
 
 const (
-    MAX_ASYNC_JOBS: usize = 8
+    MAX_ASYNC_JOBS: usize = 32
     AJ_PENDING: u8 = 0
     AJ_RUNNING: u8 = 1
     AJ_GATED: u8 = 2
@@ -31,6 +31,9 @@ struct AsyncJobSlot {
     Failed: bool,
     Cancelled: bool,
     MountPulled: bool,
+    GpuLeased: bool,
+    GpuDevs: [64]u8,
+    GpuDevsLen: usize,
     WinnerIdx: i32,
     StepState: [64]u8,
     StepApproved: [64]bool,
@@ -47,7 +50,7 @@ struct AsyncJobSlot {
     StepIsRem: [64]bool,
 }
 
-var g_async_jobs: [8]AsyncJobSlot
+var g_async_jobs: [32]AsyncJobSlot
 var g_aj_out: [16384]u8
 var g_aj_ckpt: [64]u8
 var g_aj_prev_rev: u64 = 0
@@ -334,10 +337,17 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
 
     var args: [16]str
     let ac = StepArgvStrs(&g_async_jobs[slot_idx].Job.Steps[si], args[0..16])
-    var sec_envs: [12]str
+    var sec_envs: [13]str
     var sec_vals: [8]str
     var sec_n = ResolveJobSecrets(t, &g_async_jobs[slot_idx].Job, sec_envs[0..8], sec_vals[0..8])
-    AppendJobLimitsEnv(&g_async_jobs[slot_idx].Job.Limits, sec_envs[0..12], &mut sec_n)
+    AppendJobLimitsEnv(&g_async_jobs[slot_idx].Job.Limits, sec_envs[0..13], &mut sec_n)
+    var gpu_env_b: [96]u8
+    if g_async_jobs[slot_idx].GpuLeased && g_async_jobs[slot_idx].GpuDevsLen > 0 && sec_n < 13 {
+        var gp = c_copy(gpu_env_b[0..96], b"CUDA_VISIBLE_DEVICES=")
+        gp = gp + c_copy(gpu_env_b[gp..96], g_async_jobs[slot_idx].GpuDevs[0..g_async_jobs[slot_idx].GpuDevsLen])
+        sec_envs[sec_n] = str.from_bytes(gpu_env_b[0..gp])
+        sec_n = sec_n + 1
+    }
     var ok = false
     if ac == 0 {
         ok = true
@@ -410,9 +420,12 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     var cid_copy: [96]u8
     let cid_n = c_copy(cid_copy[0..96], g_async_jobs[si_slot].ClaimID[0..cp])
 
+    var img_b: [256]u8
+    var img_n = c_copy(img_b[0..256], g_async_jobs[si_slot].Job.Image[0..g_async_jobs[si_slot].Job.ImageLen])
+    if img_n == 0 { img_n = c_copy(img_b[0..256], b"local") }
     let _ = UpsertGateway(t, gw_id_b[0..gp], allow_b[0..allow_n], b"", budget, 0)
     let _ = UpsertPool(t, b"pool-default", iso_b[0..iso_n], 1, 16, b"Ready")
-    let _ = UpsertTemplate(t, tmpl_id_b[0..tp], b"local", b"", gw_id_b[0..gp], b"pool-default", 60000, b"", b"local,sh")
+    let _ = UpsertTemplate(t, tmpl_id_b[0..tp], img_b[0..img_n], b"", gw_id_b[0..gp], b"pool-default", 60000, b"", b"local,sh")
     let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"running", 0)
     let _ = CreateClaim(t, cid_copy[0..cid_n], tmpl_id_b[0..tp], b"pool-default", now_ms)
 
@@ -439,8 +452,60 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     g_async_jobs[si_slot].TotalCost = 0
     g_async_jobs[si_slot].Failed = false
     g_async_jobs[si_slot].Cancelled = false
+    g_async_jobs[si_slot].GpuLeased = false
+    g_async_jobs[si_slot].GpuDevsLen = 0
     g_async_jobs[si_slot].MountPulled = !(g_async_jobs[si_slot].Job.HasP9Mount && g_async_jobs[si_slot].Job.P9MountAddrLen > 0)
     g_async_jobs[si_slot].WinnerIdx = -1
+
+    // Optional exclusive GPU lease for async / reactor-parked jobs.
+    if g_async_jobs[si_slot].Job.GpuCount > 0 {
+        var gdevs: [64]u8
+        var gdevs_len = 0usize
+        var gaid_b: [128]u8
+        let gaid_n = c_copy(gaid_b[0..128], g_async_jobs[si_slot].ActorID[0..aid_n])
+        if !GpuLease(gaid_b[0..gaid_n], g_async_jobs[si_slot].Job.GpuCount, 300000i64, now_ms, gdevs[0..64], &mut gdevs_len) {
+            ReleaseJobActor(cluster_dir, t, gaid_b[0..gaid_n], cid_copy[0..cid_n], now_ms)
+            let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
+            let _ = EmitClusterEvent(now_ms, b"job.failed", rid_copy[0..rid_n], b"no free GPU available")
+            let _ = Save(cluster_dir)
+            g_async_jobs[si_slot].Active = false
+            let n = c_copy(out_json, b"{\"error\":\"no free GPU available\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -4
+        }
+        g_async_jobs[si_slot].GpuLeased = true
+        g_async_jobs[si_slot].GpuDevsLen = c_copy(g_async_jobs[si_slot].GpuDevs[0..64], gdevs[0..gdevs_len])
+    }
+
+    // Optional CoW volumes & identity service-mesh namespace binds.
+    for vi in 0usize..g_async_jobs[si_slot].Job.VolumeCount {
+        var vnm_b: [64]u8
+        let vnm_n = c_copy(vnm_b[0..64], g_async_jobs[si_slot].Job.Volumes[vi].Name[0..g_async_jobs[si_slot].Job.Volumes[vi].NameLen])
+        var vmt_b: [64]u8
+        let vmt_n = c_copy(vmt_b[0..64], g_async_jobs[si_slot].Job.Volumes[vi].Mount[0..g_async_jobs[si_slot].Job.Volumes[vi].MountLen])
+        let vro = g_async_jobs[si_slot].Job.Volumes[vi].ReadOnly
+        var vaid_b: [128]u8
+        let vaid_n = c_copy(vaid_b[0..128], g_async_jobs[si_slot].ActorID[0..aid_n])
+        let _ = VolAttachToWorkspace(cluster_dir, vaid_b[0..vaid_n], vnm_b[0..vnm_n], vmt_b[0..vmt_n], vro)
+    }
+    if g_async_jobs[si_slot].Job.ServiceBindCount > 0 {
+        var sbs: [4]str
+        for bi in 0usize..g_async_jobs[si_slot].Job.ServiceBindCount {
+            sbs[bi] = str.from_bytes(g_async_jobs[si_slot].Job.ServiceBinds[bi][0..g_async_jobs[si_slot].Job.ServiceBindLens[bi]])
+        }
+        var vaid_b: [128]u8
+        let vaid_n = c_copy(vaid_b[0..128], g_async_jobs[si_slot].ActorID[0..aid_n])
+        if !SvcMeshMaterializeBinds(cluster_dir, vaid_b[0..vaid_n], b"", true, sbs[0..g_async_jobs[si_slot].Job.ServiceBindCount]) {
+            if g_async_jobs[si_slot].GpuLeased { let _ = GpuRelease(vaid_b[0..vaid_n]) }
+            ReleaseJobActor(cluster_dir, t, vaid_b[0..vaid_n], cid_copy[0..cid_n], now_ms)
+            let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
+            let _ = Save(cluster_dir)
+            g_async_jobs[si_slot].Active = false
+            let n = c_copy(out_json, b"{\"error\":\"service mesh bind denied\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -5
+        }
+    }
     for i in 0usize..64 {
         g_async_jobs[si_slot].StepState[i] = AJ_PENDING
         g_async_jobs[si_slot].StepApproved[i] = false
@@ -523,6 +588,10 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
             g_async_jobs[s].MountPulled = true
             changed = true
             if g_async_jobs[s].Failed {
+                var cid_b: [96]u8
+                let cid_n = c_copy(cid_b[0..96], g_async_jobs[s].ClaimID[0..g_async_jobs[s].ClaimIDLen])
+                if g_async_jobs[s].GpuLeased { let _ = GpuRelease(base_b[0..base_n]) }
+                ReleaseJobActor(cluster_dir, t, base_b[0..base_n], cid_b[0..cid_n], now_ms)
                 let _ = UpsertWorkflowRun(t, rid_b[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", g_async_jobs[s].TotalCost)
                 let _ = EmitClusterEvent(now_ms, b"job.failed", rid_b[0..rid_n], b"p9_mount pull failed")
                 g_async_jobs[s].Active = false
@@ -736,6 +805,25 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
             var final_st = b"ok"
             if g_async_jobs[s].Cancelled { final_st = b"cancelled" }
             else if g_async_jobs[s].Failed { final_st = b"domain_failed" }
+            // Push back writable volumes strictly before releasing actor workspace.
+            if !g_async_jobs[s].Cancelled && !g_async_jobs[s].Failed {
+                for vi in 0usize..g_async_jobs[s].Job.VolumeCount {
+                    if !g_async_jobs[s].Job.Volumes[vi].ReadOnly {
+                        var vnm_b: [64]u8
+                        let vnm_n = c_copy(vnm_b[0..64], g_async_jobs[s].Job.Volumes[vi].Name[0..g_async_jobs[s].Job.Volumes[vi].NameLen])
+                        var vmt_b: [64]u8
+                        let vmt_n = c_copy(vmt_b[0..64], g_async_jobs[s].Job.Volumes[vi].Mount[0..g_async_jobs[s].Job.Volumes[vi].MountLen])
+                        let _ = VolDetachFromWorkspace(cluster_dir, base_b[0..base_n], vnm_b[0..vnm_n], vmt_b[0..vmt_n], false, now_ms)
+                    }
+                }
+            }
+            if g_async_jobs[s].GpuLeased {
+                let _ = GpuRelease(base_b[0..base_n])
+                g_async_jobs[s].GpuLeased = false
+            }
+            var cid_rel: [96]u8
+            let cid_rel_n = c_copy(cid_rel[0..96], g_async_jobs[s].ClaimID[0..g_async_jobs[s].ClaimIDLen])
+            ReleaseJobActor(cluster_dir, t, base_b[0..base_n], cid_rel[0..cid_rel_n], now_ms)
             let _ = UpsertWorkflowRun(t, rid_b[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], final_st, g_async_jobs[s].TotalCost)
             if g_async_jobs[s].Cancelled {
                 let _ = EmitClusterEvent(now_ms, b"job.failed", rid_b[0..rid_n], b"cancelled")
@@ -779,6 +867,15 @@ func CancelAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8) -> bool uses
         let pipe_n = c_copy(pipe_b[0..128], g_async_jobs[s].Job.Name[0..g_async_jobs[s].Job.NameLen])
         var phash_b: [64]u8
         let phash_n = c_copy(phash_b[0..64], g_async_jobs[s].Job.PlanHash[0..g_async_jobs[s].Job.PlanHashLen])
+        var base_rel: [128]u8
+        let base_rel_n = c_copy(base_rel[0..128], g_async_jobs[s].ActorID[0..g_async_jobs[s].ActorIDLen])
+        var claim_rel: [96]u8
+        let claim_rel_n = c_copy(claim_rel[0..96], g_async_jobs[s].ClaimID[0..g_async_jobs[s].ClaimIDLen])
+        if g_async_jobs[s].GpuLeased {
+            let _ = GpuRelease(base_rel[0..base_rel_n])
+            g_async_jobs[s].GpuLeased = false
+        }
+        ReleaseJobActor(cluster_dir, t, base_rel[0..base_rel_n], claim_rel[0..claim_rel_n], 0i64)
         let _ = UpsertWorkflowRun(t, run_id, pipe_b[0..pipe_n], phash_b[0..phash_n], b"cancelled", g_async_jobs[s].TotalCost)
         g_async_jobs[s].Active = false
         return true
@@ -872,6 +969,66 @@ func WriteJobLogsJSON(t: &Tables, run_id: []u8, step_id: []u8, mut dst: []mut u8
     }
     json.ArrEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// FormatAsyncJobFinalJSON formats a completed async/reactor job in the exact
+// synchronous SubmitJob JSON response schema.
+func FormatAsyncJobFinalJSON(t: &Tables, run_id: []u8, mut out_json: []mut u8) -> usize {
+    var rrow = FindRowByKey(t.WorkflowRuns, run_id)
+    var st_b: [32]u8
+    var st_n = 0usize
+    var total_cost = 0i64
+    if rrow >= 0 {
+        st_n = storage.TblGetCell(rrow, 3, st_b[0..32])
+        total_cost = GetCellInt(rrow, 4)
+    }
+    if st_n == 0 { st_n = c_copy(st_b[0..32], b"unknown") }
+    var agg_out: [8192]u8
+    var agg_len = 0usize
+    var rows: [64]u32
+    let cnt = storage.TblSelectEq(t.JobSteps, 1, run_id, rows[0..64])
+    var claim_id_b: [96]u8
+    var clp = c_copy(claim_id_b[0..96], b"claim-")
+    clp = clp + c_copy(claim_id_b[clp..96], run_id)
+    var actor_id_b: [128]u8
+    var actor_id_n = 0usize
+    let crow = FindRowByKey(t.Claims, claim_id_b[0..clp])
+    if crow >= 0 {
+        actor_id_n = storage.TblGetCell(crow, 3, actor_id_b[0..128])
+    }
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"run_id")
+    json.StrVal(&mut w, out_json, run_id)
+    if actor_id_n > 0 {
+        json.Key(&mut w, out_json, b"actor_id")
+        json.StrVal(&mut w, out_json, actor_id_b[0..actor_id_n])
+    }
+    json.Key(&mut w, out_json, b"claim_id")
+    json.StrVal(&mut w, out_json, claim_id_b[0..clp])
+    json.Key(&mut w, out_json, b"status")
+    json.StrVal(&mut w, out_json, st_b[0..st_n])
+    json.Key(&mut w, out_json, b"cost_micros")
+    json.I64Val(&mut w, out_json, total_cost)
+    json.Key(&mut w, out_json, b"node_outputs")
+    json.ObjBegin(&mut w, out_json)
+    for i in 0u32..cnt {
+        let row = rows[i as usize] as i32
+        var sb: [128]u8
+        let sn = storage.TblGetCell(row, 2, sb[0..128])
+        let on = storage.TblGetCell(row, 11, g_aj_out[0..g_aj_out.len])
+        if on > 0 {
+            json.Key(&mut w, out_json, sb[0..sn])
+            json.StrVal(&mut w, out_json, g_aj_out[0..on])
+            agg_len = agg_len + c_copy(agg_out[agg_len..8192], g_aj_out[0..on])
+        }
+    }
+    json.ObjEnd(&mut w, out_json)
+    json.Key(&mut w, out_json, b"stdout")
+    json.StrVal(&mut w, out_json, agg_out[0..agg_len])
+    json.ObjEnd(&mut w, out_json)
     if w.overflow { return 0 }
     return w.pos
 }

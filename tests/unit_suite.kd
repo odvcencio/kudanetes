@@ -127,7 +127,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.20.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.21.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -296,7 +296,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.20.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.21.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -1064,7 +1064,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if !cluster.MtlsPolicyGate(true, true, 9usize) { return 1315 }
     // WriteCaStatusJSON includes pq_group and peer_cn when set.
     var ca_js: [512]u8
-    let ca_jn = cluster.WriteCaStatusJSON(true, b"k8d-admin", ca_js[0..512])
+    let ca_jn = cluster.WriteCaStatusJSON(true, b"k8d-admin", b"X25519MLKEM768", ca_js[0..512])
     if ca_jn == 0 || !cluster.BytesHasSub(ca_js[0..ca_jn], b"X25519MLKEM768") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"mtls_only\":true") || !cluster.BytesHasSub(ca_js[0..ca_jn], b"\"peer_cn\":\"k8d-admin\"") { return 1316 }
 
     // v0.19.0: CrlDecisionGate, DeltaDB CRL (16th table), join tokens, live rotation,
@@ -1227,6 +1227,86 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     // Reset default identity for cleanliness.
     cluster.FedResetPeers()
     cluster.SetClusterIdentity("local", "local", "cpu", 0i64)
+
+    // v0.21.0: Reactor, Cloud Functions, CoW Volumes, Identity Service Mesh, GPU Leasing, K8s YAML import.
+    if !cluster.ReactorSlotGate(0u64, 32u64) { return 1400 }
+    if cluster.ReactorSlotGate(32u64, 32u64) { return 1401 }
+
+    // Function traffic split & scale-to-zero gates.
+    var w_ok: [2]i32 = [80i32, 20i32]
+    var w_bad: [2]i32 = [70i32, 20i32]
+    var w_neg: [2]i32 = [-10i32, 110i32]
+    if !cluster.FnTrafficSplitGate(w_ok[0..2], 2) { return 1402 }
+    if cluster.FnTrafficSplitGate(w_bad[0..2], 2) { return 1403 }
+    if cluster.FnTrafficSplitGate(w_neg[0..2], 2) { return 1404 }
+    if cluster.FnScaleGate(0i32, 4i32, 0i32, 30000i64, 30000i64) != 0i32 { return 1405 }
+    if cluster.FnScaleGate(1i32, 4i32, 0i32, 90000i64, 30000i64) != 1i32 { return 1406 }
+    if cluster.FnScaleGate(0i32, 2i32, 5i32, 0i64, 30000i64) != 2i32 { return 1407 }
+
+    // Deterministic 80/20 revision selector over 100 calls.
+    cluster.FnResetAll()
+    var t_v21: cluster.Tables
+    if !cluster.Init(&mut t_v21) { return 1408 }
+    let v21_dir = "/tmp/k8d_ut_v21"
+    let _ = fs.mkdir_all(v21_dir)
+    var fn_out: [4096]u8
+    if cluster.FnDeploy(v21_dir, &mut t_v21, b"{\"name\":\"ut-fn\",\"argv\":[\"/bin/echo\",\"r1\"]}", 1000i64, fn_out[0..4096]) != 0 { return 1409 }
+    if cluster.FnDeploy(v21_dir, &mut t_v21, b"{\"name\":\"ut-fn\",\"canary_weight\":20,\"argv\":[\"/bin/echo\",\"r2\"]}", 2000i64, fn_out[0..4096]) != 0 { return 1410 }
+    let fidx = cluster.FnFind(b"ut-fn") as usize
+    var c0 = 0usize
+    var c1 = 0usize
+    for _k in 0usize..100 {
+        let sel = cluster.FnSelectRevision(fidx)
+        if sel == 0 { c0 = c0 + 1 }
+        else if sel == 1 { c1 = c1 + 1 }
+    }
+    if c0 != 80 || c1 != 20 { return 1411 }
+
+    // CoW volume create, put, path-traversal reject, snapshot, clone, ACL gate.
+    cluster.VolResetAll()
+    if !cluster.VolCreate(v21_dir, b"vdata", b"owner-cn", false, 0i64, 1000i64) { return 1412 }
+    if cluster.VolPutFile(v21_dir, b"vdata", b"../escape.txt", b"no", 1001i64) { return 1413 }
+    if !cluster.VolPutFile(v21_dir, b"vdata", b"hello.txt", b"cow-volume-ok", 1002i64) { return 1414 }
+    var vdig: [64]u8
+    if !cluster.VolSnapshot(v21_dir, b"vdata", b"s1", 1003i64, vdig[0..64]) { return 1415 }
+    if !cluster.VolClone(v21_dir, b"vdata", b"s1", b"vclone", b"owner-cn", 1004i64) { return 1416 }
+    var vgot: [128]u8
+    let vgn = cluster.VolGetFile(v21_dir, b"vclone", b"hello.txt", vgot[0..128])
+    if vgn != 13 || !cluster.BytesHasSub(vgot[0..vgn as usize], b"cow-volume-ok") { return 1417 }
+    let vidx = cluster.VolFind(b"vdata") as usize
+    if !cluster.VolAclGate(&cluster.g_volumes[vidx], b"owner-cn", true, false) { return 1418 }
+    if cluster.VolAclGate(&cluster.g_volumes[vidx], b"stranger-cn", false, false) { return 1419 }
+    if !cluster.VolAclGate(&cluster.g_volumes[vidx], b"stranger-cn", false, true) { return 1420 }
+
+    // Identity-routed service mesh ACL gate.
+    cluster.SvcMeshResetAll()
+    if !cluster.SvcMeshRegisterJSON(v21_dir, b"{\"name\":\"pay\",\"kind\":\"http\",\"target\":\"http://127.0.0.1:19999\",\"require_mtls\":true,\"allowed_callers\":[\"worker-a\"]}") { return 1421 }
+    let midx = cluster.SvcMeshFind(b"pay") as usize
+    if !cluster.SvcMeshAclGate(&cluster.g_mesh_svcs[midx], b"worker-a", true, false) { return 1422 }
+    if cluster.SvcMeshAclGate(&cluster.g_mesh_svcs[midx], b"worker-b", true, false) { return 1423 }
+    if cluster.SvcMeshAclGate(&cluster.g_mesh_svcs[midx], b"worker-a", false, false) { return 1424 }
+
+    // Exclusive GPU leasing & rollback.
+    cluster.GpuResetForTest()
+    if cluster.GpuRegisterSimulated(2usize, 16384i64, 500i64) != 2 { return 1425 }
+    var gdevs: [64]u8
+    var gdl = 0usize
+    if !cluster.GpuLease(b"act-1", 1i32, 60000i64, 1000i64, gdevs[0..64], &mut gdl) { return 1426 }
+    if cluster.GpuLease(b"act-2", 2i32, 60000i64, 1001i64, gdevs[0..64], &mut gdl) { return 1427 }
+    if cluster.GpuFreeCount() != 1 { return 1428 }
+    if cluster.GpuRelease(b"act-1") != 1 { return 1429 }
+    if cluster.GpuFreeCount() != 2 { return 1430 }
+
+    // Pure Kubernetes YAML import (Deployment + Job + CronJob + Secret).
+    let k8s_yaml = b"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  replicas: 3\n  template:\n    spec:\n      containers:\n      - name: web\n        image: alpine:3.20\n        command: [\"/bin/echo\", \"hi\"]\n---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: train\nspec:\n  template:\n    spec:\n      containers:\n      - name: t\n        image: cuda:12\n        resources:\n          limits:\n            nvidia.com/gpu: 2\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: db-creds\nstringData:\n  PASSWORD: secret\n"
+    var k8s_out: [8192]u8
+    let kn = cluster.K8sImportYAML(k8s_yaml, k8s_out[0..8192])
+    if kn == 0 || !cluster.BytesHasSub(k8s_out[0..kn], b"\"count\":3") || !cluster.BytesHasSub(k8s_out[0..kn], b"\"kind\":\"function\"") || !cluster.BytesHasSub(k8s_out[0..kn], b"\"gpu\":2") || !cluster.BytesHasSub(k8s_out[0..kn], b"\"redacted\":true") { return 1431 }
+
+    // JobSpec v0.21 fields: volumes, service_binds, gpu.
+    var v21_job: cluster.JobSpec
+    if !cluster.ParseJobSpecJSON(b"{\"name\":\"vj\",\"gpu\":1,\"volumes\":[{\"name\":\"vdata\",\"mount\":\"data\",\"read_only\":false}],\"service_binds\":[\"pay\"],\"steps\":[{\"id\":\"s\",\"argv\":[\"/bin/true\"]}]}", &mut v21_job) { return 1432 }
+    if v21_job.GpuCount != 1 || v21_job.VolumeCount != 1 || v21_job.ServiceBindCount != 1 { return 1433 }
     return 0
 }
 

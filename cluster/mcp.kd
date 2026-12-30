@@ -96,6 +96,14 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"list_cron_jobs", b"List scheduled CronJobs and their intervals, images, and last run status.", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_fed_peers", b"List registered federated peer clusters, regions, tiers, cost rates, health, and CA CNs.", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_fed_dispatch", b"Dispatch a federated kudanetes.io/v1alpha1 Job across peered clusters over Hybrid PQ mTLS.", b"{\"type\":\"object\",\"properties\":{\"job\":{\"type\":\"object\"}},\"required\":[\"job\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_fn_deploy", b"Deploy a Knative-style Cloud Function or append an immutable revision with optional canary split.", b"{\"type\":\"object\",\"properties\":{\"spec\":{\"type\":\"object\"}},\"required\":[\"spec\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_fn_invoke", b"Invoke a deployed Cloud Function with warm-actor reuse, scale-from-zero wake, or federated spillover.", b"{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"body\":{\"type\":\"string\"}},\"required\":[\"name\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_fn_traffic", b"Update deterministic modulo-100 traffic split weights across function revisions.", b"{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"split\":{\"type\":\"object\"}},\"required\":[\"name\",\"split\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_vol_list", b"List CoW snapshot volumes, ACLs, and SHA-256 snapshot digests.", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_vol_snapshot", b"Create a content-addressed EUSB1 snapshot of a CoW volume.", b"{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"}},\"required\":[\"name\",\"id\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_svc_mesh_list", b"List identity-routed PQ service mesh definitions and ACL counters.", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_gpu_list", b"List discovered local/simulated GPU devices and active exclusive actor leases.", b"{\"type\":\"object\",\"properties\":{}}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_import_k8s", b"Purely translate multi-document Kubernetes YAML into native Kudanetes JSON specs.", b"{\"type\":\"object\",\"properties\":{\"yaml\":{\"type\":\"string\"}},\"required\":[\"yaml\"]}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -153,7 +161,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.20.0")
+        json.StrVal(&mut w, resp_out, b"0.21.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -525,6 +533,68 @@ func HandleMCPRequest(
             json.StrVal(&mut iw, g_mcp_inner[0..g_mcp_inner.len], b"")
             json.ObjEnd(&mut iw, g_mcp_inner[0..g_mcp_inner.len])
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..iw.pos], rc != 0)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_fn_deploy") {
+            let sf = json.Field(args, b"spec")
+            var spec = args
+            if sf.err == 0 { spec = args[sf.val.start..sf.val.end] }
+            g_mcp_inner[0] = 0u8
+            let frc = FnDeploy(cluster_dir, t, spec, now_ms, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..cstr_len(g_mcp_inner[0..g_mcp_inner.len])], frc != 0)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_fn_invoke") {
+            let fnm = j_str(args, b"name")
+            let fbody = j_str(args, b"body")
+            var rev_b: [48]u8
+            var rev_n = 0usize
+            var cold = false
+            var dur = 0i64
+            var olen = 0usize
+            let rc = FnInvoke(cluster_dir, t, fnm, b"POST", b"/", b"", b"", b"", fbody, now_ms, rev_b[0..48], &mut rev_n, &mut cold, &mut dur, g_mcp_exec[0..g_mcp_exec.len], &mut olen)
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_exec[0..olen], rc != 0)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_fn_traffic") {
+            let fnm = j_str(args, b"name")
+            let sf = json.Field(args, b"split")
+            var sp_raw = args
+            if sf.err == 0 { sp_raw = args[sf.val.start..sf.val.end] }
+            g_mcp_inner[0] = 0u8
+            let frc = FnSetTraffic(cluster_dir, fnm, sp_raw, now_ms, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..cstr_len(g_mcp_inner[0..g_mcp_inner.len])], frc != 0)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_vol_list") {
+            let vn = VolWriteListJSON(g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..vn], false)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_vol_snapshot") {
+            let vn = j_str(args, b"name")
+            let sid = j_str(args, b"id")
+            var dig: [64]u8
+            let ok = VolSnapshot(cluster_dir, vn, sid, now_ms, dig[0..64])
+            if ok { mcp_write_tool_result(&mut w, resp_out, id_raw, dig[0..64], false) }
+            else { mcp_write_tool_result(&mut w, resp_out, id_raw, b"{\"error\":\"snapshot failed\"}", true) }
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_svc_mesh_list") {
+            let mn = SvcMeshWriteListJSON(g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..mn], false)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_gpu_list") {
+            let gn = WriteGpusJSON(now_ms, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..gn], false)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_import_k8s") {
+            var ybuf: [16384]u8
+            let yn = json_unescape_copy(j_str(args, b"yaml"), ybuf[0..16384])
+            let kn = K8sImportYAML(ybuf[0..yn], g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..kn], kn == 0)
             return w.pos
         }
 

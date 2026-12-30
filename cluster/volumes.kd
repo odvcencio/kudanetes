@@ -1,0 +1,573 @@
+// CoW Snapshot Volumes & Cross-Cluster PQ-Verified Volume Sync (k8d vol).
+// Persisted in <k8d_dir>/volumes.json; volume data lives in <k8d_dir>/volumes/<name>/data/
+// and EUSB1 SHA-256 snapshots in <k8d_dir>/volumes/<name>/snapshots/<snap>.bundle.
+pkg cluster
+
+import (
+    std.fs as stdfs
+    std.json
+)
+
+const MAX_VOLUMES: usize = 32
+const MAX_VOL_SNAPS: usize = 8
+
+struct VolSnapshotEntry {
+    ID: [48]u8,
+    IDLen: usize,
+    Digest: [64]u8,
+    DigestLen: usize,
+    SizeBytes: u64,
+    CreatedMs: i64,
+}
+
+struct VolumeDef {
+    InUse: bool,
+    Name: [64]u8,
+    NameLen: usize,
+    OwnerCN: [128]u8,
+    OwnerCNLen: usize,
+    AllowedCNs: [4][128]u8,
+    AllowedCNLens: [4]usize,
+    AllowedCount: usize,
+    ReadOnlyDefault: bool,
+    SizeLimitMB: i64,
+    CreatedMs: i64,
+    UpdatedMs: i64,
+    Snaps: [8]VolSnapshotEntry,
+    SnapCount: usize,
+}
+
+var g_volumes: [32]VolumeDef
+var g_vol_json_buf: [65536]u8
+var g_vol_path1: [512]u8
+var g_vol_path2: [512]u8
+var g_vol_sync_resp: [2097152]u8
+
+// VolAclGate is fail-closed: admin, owner, or allowlisted CN only; denies writes when read-only.
+func VolAclGate(vol: &VolumeDef, caller_cn: []u8, want_write: bool, is_admin: bool) -> bool {
+    if want_write && vol.ReadOnlyDefault { return false }
+    if is_admin { return true }
+    if caller_cn.len == 0 { return false }
+    if vol.OwnerCNLen > 0 && c_eq(vol.OwnerCN[0..vol.OwnerCNLen], caller_cn) { return true }
+    for i in 0usize..vol.AllowedCount {
+        if vol.AllowedCNLens[i] > 0 && c_eq(vol.AllowedCNs[i][0..vol.AllowedCNLens[i]], caller_cn) {
+            return true
+        }
+    }
+    return false
+}
+
+func vol_valid_name(name: []u8) -> bool {
+    if name.len == 0 || name.len > 63 { return false }
+    for i in 0usize..name.len {
+        let c = name[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+    }
+    if c_eq(name, b".") || c_eq(name, b"..") { return false }
+    return true
+}
+
+func vol_meta_path(cluster_dir: str, mut dst: []mut u8) -> str {
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    return c_join(kdir, "volumes.json", dst)
+}
+
+func vol_data_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    var p = c_copy(dst, kdir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"volumes/")
+    p = p + c_copy(dst[p..dst.len], name)
+    p = p + c_copy(dst[p..dst.len], b"/data")
+    return str.from_bytes(dst[0..p])
+}
+
+func vol_snap_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    var p = c_copy(dst, kdir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"volumes/")
+    p = p + c_copy(dst[p..dst.len], name)
+    p = p + c_copy(dst[p..dst.len], b"/snapshots")
+    return str.from_bytes(dst[0..p])
+}
+
+func vol_snap_path(cluster_dir: str, name: []u8, snap_id: []u8, mut dst: []mut u8) -> str {
+    var sd_b: [512]u8
+    let sd = vol_snap_dir(cluster_dir, name, sd_b[0..512])
+    var p = c_copy(dst, sd.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], snap_id)
+    p = p + c_copy(dst[p..dst.len], b".bundle")
+    return str.from_bytes(dst[0..p])
+}
+
+func VolResetAll() {
+    for i in 0usize..MAX_VOLUMES {
+        g_volumes[i].InUse = false
+        g_volumes[i].NameLen = 0
+        g_volumes[i].SnapCount = 0
+        g_volumes[i].AllowedCount = 0
+    }
+}
+
+func VolCount() -> i32 {
+    var c = 0i32
+    for i in 0usize..MAX_VOLUMES {
+        if g_volumes[i].InUse { c = c + 1 }
+    }
+    return c
+}
+
+func VolFind(name: []u8) -> i32 {
+    if name.len == 0 { return -1 }
+    for i in 0usize..MAX_VOLUMES {
+        if g_volumes[i].InUse && c_eq(g_volumes[i].Name[0..g_volumes[i].NameLen], name) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func VolWriteListJSON(mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"volumes")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..MAX_VOLUMES {
+        if !g_volumes[i].InUse { continue }
+        let v = &g_volumes[i]
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"name")
+        json.StrVal(&mut w, dst, v.Name[0..v.NameLen])
+        json.Key(&mut w, dst, b"owner_cn")
+        json.StrVal(&mut w, dst, v.OwnerCN[0..v.OwnerCNLen])
+        json.Key(&mut w, dst, b"read_only")
+        json.BoolVal(&mut w, dst, v.ReadOnlyDefault)
+        json.Key(&mut w, dst, b"size_limit_mb")
+        json.I64Val(&mut w, dst, v.SizeLimitMB)
+        json.Key(&mut w, dst, b"created_ms")
+        json.I64Val(&mut w, dst, v.CreatedMs)
+        json.Key(&mut w, dst, b"updated_ms")
+        json.I64Val(&mut w, dst, v.UpdatedMs)
+        json.Key(&mut w, dst, b"allowed_cns")
+        json.ArrBegin(&mut w, dst)
+        for j in 0usize..v.AllowedCount {
+            json.StrVal(&mut w, dst, v.AllowedCNs[j][0..v.AllowedCNLens[j]])
+        }
+        json.ArrEnd(&mut w, dst)
+        json.Key(&mut w, dst, b"snapshots")
+        json.ArrBegin(&mut w, dst)
+        for j in 0usize..v.SnapCount {
+            json.ObjBegin(&mut w, dst)
+            json.Key(&mut w, dst, b"id")
+            json.StrVal(&mut w, dst, v.Snaps[j].ID[0..v.Snaps[j].IDLen])
+            json.Key(&mut w, dst, b"sha256")
+            json.StrVal(&mut w, dst, v.Snaps[j].Digest[0..v.Snaps[j].DigestLen])
+            json.Key(&mut w, dst, b"size_bytes")
+            json.U64Val(&mut w, dst, v.Snaps[j].SizeBytes)
+            json.Key(&mut w, dst, b"created_ms")
+            json.I64Val(&mut w, dst, v.Snaps[j].CreatedMs)
+            json.ObjEnd(&mut w, dst)
+        }
+        json.ArrEnd(&mut w, dst)
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func SaveVolumes(cluster_dir: str) -> bool uses /fs:rw {
+    if cluster_dir.len == 0 { return false }
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    let _ = stdfs.EnsureDir(kdir)
+    let n = VolWriteListJSON(g_vol_json_buf[0..g_vol_json_buf.len])
+    if n == 0 { return false }
+    let p = vol_meta_path(cluster_dir, g_vol_path1[0..512])
+    return stdfs.WriteFileAtomic(p, g_vol_json_buf[0..n]).err == 0
+}
+
+func LoadVolumes(cluster_dir: str) -> usize uses /fs:ro {
+    VolResetAll()
+    if cluster_dir.len == 0 { return 0 }
+    let p = vol_meta_path(cluster_dir, g_vol_path1[0..512])
+    if !fs.exists(p) { return 0 }
+    let rn = read_file_bytes(p, g_vol_json_buf[0..g_vol_json_buf.len])
+    if rn <= 0 { return 0 }
+    let doc = g_vol_json_buf[0..rn as usize]
+    let vf = json.Field(doc, b"volumes")
+    if vf.err != 0 || vf.val.start >= doc.len || doc[vf.val.start] != 91u8 { return 0 }
+    var pos = json.SkipWs(doc, vf.val.start + 1)
+    var loaded = 0usize
+    while pos < vf.val.end && doc[pos] != 93u8 && loaded < MAX_VOLUMES {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        pos = json.SkipWs(doc, rv.val.end)
+        let nm = j_str(obj, b"name")
+        if !vol_valid_name(nm) { continue }
+        let slot = loaded
+        g_volumes[slot].InUse = true
+        g_volumes[slot].NameLen = c_copy(g_volumes[slot].Name[0..64], nm)
+        g_volumes[slot].OwnerCNLen = json_unescape_copy(j_str(obj, b"owner_cn"), g_volumes[slot].OwnerCN[0..128])
+        g_volumes[slot].ReadOnlyDefault = c_eq(j_str(obj, b"read_only"), b"true")
+        g_volumes[slot].SizeLimitMB = j_i64(obj, b"size_limit_mb", 0i64)
+        g_volumes[slot].CreatedMs = j_i64(obj, b"created_ms", 0i64)
+        g_volumes[slot].UpdatedMs = j_i64(obj, b"updated_ms", 0i64)
+        g_volumes[slot].AllowedCount = 0
+        let af = json.Field(obj, b"allowed_cns")
+        if af.err == 0 && af.val.start < obj.len && obj[af.val.start] == 91u8 {
+            var ap = json.SkipWs(obj, af.val.start + 1)
+            while ap < af.val.end && obj[ap] != 93u8 && g_volumes[slot].AllowedCount < 4 {
+                if obj[ap] == 44u8 { ap = json.SkipWs(obj, ap + 1); continue }
+                let av = json.ReadValue(obj, ap)
+                if av.err != 0 { break }
+                let item = strip_quotes(obj[av.val.start..av.val.end])
+                if item.len > 0 {
+                    let ai = g_volumes[slot].AllowedCount
+                    g_volumes[slot].AllowedCNLens[ai] = json_unescape_copy(item, g_volumes[slot].AllowedCNs[ai][0..128])
+                    g_volumes[slot].AllowedCount = ai + 1
+                }
+                ap = json.SkipWs(obj, av.val.end)
+            }
+        }
+        g_volumes[slot].SnapCount = 0
+        let sf = json.Field(obj, b"snapshots")
+        if sf.err == 0 && sf.val.start < obj.len && obj[sf.val.start] == 91u8 {
+            var sp = json.SkipWs(obj, sf.val.start + 1)
+            while sp < sf.val.end && obj[sp] != 93u8 && g_volumes[slot].SnapCount < MAX_VOL_SNAPS {
+                if obj[sp] == 44u8 { sp = json.SkipWs(obj, sp + 1); continue }
+                let sv = json.ReadValue(obj, sp)
+                if sv.err != 0 { break }
+                let sobj = obj[sv.val.start..sv.val.end]
+                let si = g_volumes[slot].SnapCount
+                g_volumes[slot].Snaps[si].IDLen = json_unescape_copy(j_str(sobj, b"id"), g_volumes[slot].Snaps[si].ID[0..48])
+                g_volumes[slot].Snaps[si].DigestLen = json_unescape_copy(j_str(sobj, b"sha256"), g_volumes[slot].Snaps[si].Digest[0..64])
+                g_volumes[slot].Snaps[si].SizeBytes = j_i64(sobj, b"size_bytes", 0i64) as u64
+                g_volumes[slot].Snaps[si].CreatedMs = j_i64(sobj, b"created_ms", 0i64)
+                if g_volumes[slot].Snaps[si].IDLen > 0 {
+                    g_volumes[slot].SnapCount = si + 1
+                }
+                sp = json.SkipWs(obj, sv.val.end)
+            }
+        }
+        loaded = loaded + 1
+    }
+    return loaded
+}
+
+func VolCreate(
+    cluster_dir: str,
+    name: []u8,
+    owner_cn: []u8,
+    ro_default: bool,
+    size_limit_mb: i64,
+    now_ms: i64,
+) -> bool uses /fs:rw {
+    if !vol_valid_name(name) { return false }
+    if VolFind(name) >= 0 { return false }
+    var slot = -1i32
+    for i in 0usize..MAX_VOLUMES {
+        if !g_volumes[i].InUse { slot = i as i32; break }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_volumes[idx].InUse = true
+    g_volumes[idx].NameLen = c_copy(g_volumes[idx].Name[0..64], name)
+    g_volumes[idx].OwnerCNLen = c_copy(g_volumes[idx].OwnerCN[0..128], owner_cn)
+    g_volumes[idx].AllowedCount = 0
+    g_volumes[idx].ReadOnlyDefault = ro_default
+    g_volumes[idx].SizeLimitMB = size_limit_mb
+    g_volumes[idx].CreatedMs = now_ms
+    g_volumes[idx].UpdatedMs = now_ms
+    g_volumes[idx].SnapCount = 0
+    let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
+    let sdir = vol_snap_dir(cluster_dir, name, g_vol_path2[0..512])
+    if fs.mkdir_all(ddir).err != 0 || fs.mkdir_all(sdir).err != 0 {
+        g_volumes[idx].InUse = false
+        return false
+    }
+    return SaveVolumes(cluster_dir)
+}
+
+func vol_unpack_raw_bundle(bundle: []u8, target_dir: str) -> bool uses /fs:rw {
+    if bundle.len < 8 { return false }
+    if bundle[0] != 69u8 || bundle[1] != 85u8 || bundle[2] != 83u8 ||
+        bundle[3] != 66u8 || bundle[4] != 49u8 || bundle[5] != 0u8 {
+        return false
+    }
+    let fcount = get_u16le(bundle, 6) as usize
+    if fs.mkdir_all(target_dir).err != 0 { return false }
+    var pos = 8usize
+    for _i in 0usize..fcount {
+        if pos + 2 > bundle.len { return false }
+        let nlen = get_u16le(bundle, pos) as usize
+        pos = pos + 2
+        if pos + nlen + 4 > bundle.len { return false }
+        let nm = bundle[pos..pos + nlen]
+        pos = pos + nlen
+        let flen = get_u32le(bundle, pos) as usize
+        pos = pos + 4
+        if pos + flen > bundle.len { return false }
+        if !is_safe_rel_path(nm) { return false }
+        var last_slash = -1i64
+        for si in 0usize..nm.len {
+            if nm[si] == 47u8 { last_slash = si as i64 }
+        }
+        if last_slash > 0 {
+            var pdir_b: [512]u8
+            let pdir = c_join(target_dir, str.from_bytes(nm[0..last_slash as usize]), pdir_b[0..512])
+            let _ = fs.mkdir_all(pdir)
+        }
+        var fp: [512]u8
+        let target_path = c_join(target_dir, str.from_bytes(nm), fp[0..512])
+        let wr = fs.write_file(target_path, bundle[pos..pos + flen]) ?? 0usize
+        if wr != flen { return false }
+        pos = pos + flen
+    }
+    return true
+}
+
+func VolPutFile(cluster_dir: str, name: []u8, rel_path: []u8, data: []u8, now_ms: i64) -> bool uses /fs:rw {
+    let idx_i = VolFind(name)
+    if idx_i < 0 { return false }
+    if !is_safe_rel_path(rel_path) { return false }
+    let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
+    var last_slash = -1i64
+    for i in 0usize..rel_path.len {
+        if rel_path[i] == 47u8 { last_slash = i as i64 }
+    }
+    if last_slash > 0 {
+        var pd_b: [512]u8
+        let pdir = c_join(ddir, str.from_bytes(rel_path[0..last_slash as usize]), pd_b[0..512])
+        if fs.mkdir_all(pdir).err != 0 { return false }
+    }
+    let fpath = c_join(ddir, str.from_bytes(rel_path), g_vol_path2[0..512])
+    if stdfs.WriteFileAtomic(fpath, data).err != 0 { return false }
+    g_volumes[idx_i as usize].UpdatedMs = now_ms
+    let _ = SaveVolumes(cluster_dir)
+    return true
+}
+
+func VolGetFile(cluster_dir: str, name: []u8, rel_path: []u8, mut out: []mut u8) -> i64 uses /fs:ro {
+    if VolFind(name) < 0 || !is_safe_rel_path(rel_path) { return -1 }
+    let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
+    let fpath = c_join(ddir, str.from_bytes(rel_path), g_vol_path2[0..512])
+    return read_file_bytes(fpath, out)
+}
+
+func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut dig_out64: []mut u8) -> bool uses /fs:rw {
+    let idx_i = VolFind(name)
+    if idx_i < 0 || !vol_valid_name(snap_id) { return false }
+    let idx = idx_i as usize
+    if g_volumes[idx].SnapCount >= MAX_VOL_SNAPS { return false }
+    let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
+    let blen = pack_dir_to_bundle(ddir)
+    if blen < 8 { return false }
+    var dig: [64]u8
+    let dn = sha256_hex(g_bundle_buf[0..blen], dig[0..64])
+    if dn != 64 { return false }
+    let sdir = vol_snap_dir(cluster_dir, name, g_vol_path2[0..512])
+    let _ = fs.mkdir_all(sdir)
+    let spath = vol_snap_path(cluster_dir, name, snap_id, g_vol_path1[0..512])
+    if stdfs.WriteFileAtomic(spath, g_bundle_buf[0..blen]).err != 0 { return false }
+    let si = g_volumes[idx].SnapCount
+    g_volumes[idx].Snaps[si].IDLen = c_copy(g_volumes[idx].Snaps[si].ID[0..48], snap_id)
+    g_volumes[idx].Snaps[si].DigestLen = c_copy(g_volumes[idx].Snaps[si].Digest[0..64], dig[0..64])
+    g_volumes[idx].Snaps[si].SizeBytes = blen as u64
+    g_volumes[idx].Snaps[si].CreatedMs = now_ms
+    g_volumes[idx].SnapCount = si + 1
+    g_volumes[idx].UpdatedMs = now_ms
+    if dig_out64.len >= 64 {
+        let _ = c_copy(dig_out64[0..64], dig[0..64])
+    }
+    return SaveVolumes(cluster_dir)
+}
+
+func VolClone(cluster_dir: str, src_name: []u8, snap_id: []u8, dst_name: []u8, owner_cn: []u8, now_ms: i64) -> bool uses /fs:rw {
+    if VolFind(src_name) < 0 || !vol_valid_name(snap_id) || !vol_valid_name(dst_name) { return false }
+    if VolFind(dst_name) >= 0 { return false }
+    let spath = vol_snap_path(cluster_dir, src_name, snap_id, g_vol_path1[0..512])
+    let blen = read_file_bytes(spath, g_bundle_buf[0..g_bundle_buf.len])
+    if blen < 8 { return false }
+    if !VolCreate(cluster_dir, dst_name, owner_cn, false, 0i64, now_ms) { return false }
+    let ddir = vol_data_dir(cluster_dir, dst_name, g_vol_path2[0..512])
+    return vol_unpack_raw_bundle(g_bundle_buf[0..blen as usize], ddir)
+}
+
+func VolReadSnapBlob(cluster_dir: str, name: []u8, snap_id: []u8, mut out: []mut u8, mut sha_out64: []mut u8) -> i64 uses /fs:ro {
+    let idx_i = VolFind(name)
+    if idx_i < 0 || !vol_valid_name(snap_id) { return -1 }
+    let spath = vol_snap_path(cluster_dir, name, snap_id, g_vol_path1[0..512])
+    let n = read_file_bytes(spath, out)
+    if n <= 0 { return n }
+    if sha_out64.len >= 64 {
+        let _ = sha256_hex(out[0..n as usize], sha_out64[0..64])
+    }
+    return n
+}
+
+func VolAttachToWorkspace(cluster_dir: str, actor_id: []u8, vol_name: []u8, mount_rel: []u8, read_only: bool) -> bool uses /fs:rw {
+    if VolFind(vol_name) < 0 { return false }
+    var mrel = ns_strip_leading_slash(mount_rel)
+    if mrel.len == 0 { mrel = vol_name }
+    if !is_safe_rel_path(mrel) { return false }
+    var ws_b: [512]u8
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
+    let dst = c_join(ws, str.from_bytes(mrel), g_vol_path2[0..512])
+    let _ = fs.mkdir_all(dst)
+    let src = vol_data_dir(cluster_dir, vol_name, g_vol_path1[0..512])
+    ns_copy_dir_files(src, dst, read_only)
+    return true
+}
+
+func VolDetachFromWorkspace(cluster_dir: str, actor_id: []u8, vol_name: []u8, mount_rel: []u8, read_only: bool, now_ms: i64) -> bool uses /fs:rw {
+    if read_only { return true }
+    let idx_i = VolFind(vol_name)
+    if idx_i < 0 { return false }
+    var mrel = ns_strip_leading_slash(mount_rel)
+    if mrel.len == 0 { mrel = vol_name }
+    if !is_safe_rel_path(mrel) { return false }
+    var ws_b: [512]u8
+    let ws = actor_workspace_path(cluster_dir, actor_id, ws_b[0..512])
+    let src = c_join(ws, str.from_bytes(mrel), g_vol_path1[0..512])
+    if !fs.exists(src) { return true }
+    let dst = vol_data_dir(cluster_dir, vol_name, g_vol_path2[0..512])
+    let _ = fs.mkdir_all(dst)
+    ns_copy_dir_files(src, dst, false)
+    g_volumes[idx_i as usize].UpdatedMs = now_ms
+    let _ = SaveVolumes(cluster_dir)
+    return true
+}
+
+// VolSyncFromPeer pulls a snapshot bundle from a federated peer over Hybrid PQ mTLS,
+// verifies its SHA-256 digest matches X-K8d-Volume-Sha256, and materializes it locally.
+func VolSyncFromPeer(
+    cluster_dir: str,
+    peer_id: []u8,
+    vol_name: []u8,
+    snap_id: []u8,
+    owner_cn: []u8,
+    now_ms: i64,
+    mut out_json: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro {
+    *out_len = 0
+    if !vol_valid_name(vol_name) || !vol_valid_name(snap_id) {
+        *out_len = c_copy(out_json, b"{\"error\":\"invalid volume or snapshot name\"}")
+        return 400i32
+    }
+    let idx_i = FedFindPeerByID(peer_id)
+    if idx_i < 0 {
+        *out_len = c_copy(out_json, b"{\"error\":\"federated peer not found\"}")
+        return 404i32
+    }
+    if !ClientMtlsReady() {
+        *out_len = c_copy(out_json, b"{\"error\":\"local client mTLS credentials not ready\"}")
+        return 503i32
+    }
+    let idx = idx_i as usize
+    var path_b: [256]u8
+    var pp = c_copy(path_b[0..256], b"/api/v1/volumes/")
+    pp = pp + c_copy(path_b[pp..256], vol_name)
+    pp = pp + c_copy(path_b[pp..256], b"/blob?snap=")
+    pp = pp + c_copy(path_b[pp..256], snap_id)
+    let ep = str.from_bytes(g_fed_peers[idx].Endpoint[0..g_fed_peers[idx].EndpointLen])
+    var st = 0i32
+    let rn = HttpCallMtlsCustom(
+        ep,
+        b"GET",
+        path_b[0..pp],
+        b"",
+        b"",
+        g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen],
+        ClientMtlsCertDer(),
+        ClientMtlsKeyPriv32(),
+        g_vol_sync_resp[0..g_vol_sync_resp.len],
+        &mut st,
+        30000u32,
+    )
+    if st != 200 || rn < 8 {
+        *out_len = c_copy(out_json, b"{\"error\":\"failed to pull volume snapshot from peer\"}")
+        if st >= 400 { return st }
+        return 502i32
+    }
+    var got_sha: [64]u8
+    let _ = sha256_hex(g_vol_sync_resp[0..rn], got_sha[0..64])
+    var want_sha: [128]u8
+    let wn = HttpLastHeader(b"X-K8d-Volume-Sha256", want_sha[0..128])
+    if wn == 64 && !c_eq(got_sha[0..64], want_sha[0..64]) {
+        *out_len = c_copy(out_json, b"{\"error\":\"volume snapshot sha256 mismatch\"}")
+        return 502i32
+    }
+    if VolFind(vol_name) < 0 {
+        if !VolCreate(cluster_dir, vol_name, owner_cn, false, 0i64, now_ms) {
+            *out_len = c_copy(out_json, b"{\"error\":\"failed to create local volume\"}")
+            return 500i32
+        }
+    }
+    let spath = vol_snap_path(cluster_dir, vol_name, snap_id, g_vol_path1[0..512])
+    if stdfs.WriteFileAtomic(spath, g_vol_sync_resp[0..rn]).err != 0 {
+        *out_len = c_copy(out_json, b"{\"error\":\"failed to write local snapshot\"}")
+        return 500i32
+    }
+    let ddir = vol_data_dir(cluster_dir, vol_name, g_vol_path2[0..512])
+    if !vol_unpack_raw_bundle(g_vol_sync_resp[0..rn], ddir) {
+        *out_len = c_copy(out_json, b"{\"error\":\"failed to unpack volume snapshot\"}")
+        return 500i32
+    }
+    let vidx = VolFind(vol_name) as usize
+    if g_volumes[vidx].SnapCount < MAX_VOL_SNAPS {
+        let si = g_volumes[vidx].SnapCount
+        g_volumes[vidx].Snaps[si].IDLen = c_copy(g_volumes[vidx].Snaps[si].ID[0..48], snap_id)
+        g_volumes[vidx].Snaps[si].DigestLen = c_copy(g_volumes[vidx].Snaps[si].Digest[0..64], got_sha[0..64])
+        g_volumes[vidx].Snaps[si].SizeBytes = rn as u64
+        g_volumes[vidx].Snaps[si].CreatedMs = now_ms
+        g_volumes[vidx].SnapCount = si + 1
+    }
+    g_volumes[vidx].UpdatedMs = now_ms
+    let _ = SaveVolumes(cluster_dir)
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"ok")
+    json.BoolVal(&mut w, out_json, true)
+    json.Key(&mut w, out_json, b"volume")
+    json.StrVal(&mut w, out_json, vol_name)
+    json.Key(&mut w, out_json, b"snapshot")
+    json.StrVal(&mut w, out_json, snap_id)
+    json.Key(&mut w, out_json, b"sha256")
+    json.StrVal(&mut w, out_json, got_sha[0..64])
+    json.Key(&mut w, out_json, b"bytes")
+    json.U64Val(&mut w, out_json, rn as u64)
+    json.ObjEnd(&mut w, out_json)
+    *out_len = w.pos
+    return 200i32
+}
+
+func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
+    let idx_i = VolFind(name)
+    if idx_i < 0 { return false }
+    let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
+    unlink_dir_files(ddir)
+    let sdir = vol_snap_dir(cluster_dir, name, g_vol_path2[0..512])
+    unlink_dir_files(sdir)
+    let idx = idx_i as usize
+    g_volumes[idx].InUse = false
+    g_volumes[idx].NameLen = 0
+    g_volumes[idx].SnapCount = 0
+    return SaveVolumes(cluster_dir)
+}

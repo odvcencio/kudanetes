@@ -1,0 +1,1078 @@
+// Knative-Style Cloud Functions for Kudanetes (k8d fn).
+// Supports immutable revisions, deterministic modulo-100 canary traffic splitting,
+// scale-to-zero + wake-on-request via CallService, CloudEvents 1.0 headers,
+// secrets/volumes/service-mesh/GPU bindings, and federated spillover.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.fs as stdfs
+    std.json
+)
+
+const MAX_FUNCTIONS: usize = 32
+const MAX_FN_REVISIONS: usize = 4
+
+struct FunctionRevision {
+    RevID: [48]u8,
+    RevIDLen: usize,
+    Image: [128]u8,
+    ImageLen: usize,
+    Argv: [8][256]u8,
+    ArgvLens: [8]usize,
+    ArgvCount: usize,
+    Isolation: [16]u8,
+    IsolationLen: usize,
+    Weight: i32,
+    CreatedMs: i64,
+    Invocations: u64,
+}
+
+struct FunctionDef {
+    InUse: bool,
+    Name: [64]u8,
+    NameLen: usize,
+    MinScale: i32,
+    MaxScale: i32,
+    IdleTimeoutMs: i64,
+    ConcurrencyLimit: i32,
+    ActiveConcurrency: i32,
+    CostMicros: i64,
+    Secrets: [4][64]u8,
+    SecretLens: [4]usize,
+    SecretCount: usize,
+    VolumeName: [64]u8,
+    VolumeNameLen: usize,
+    VolumeMount: [64]u8,
+    VolumeMountLen: usize,
+    VolumeRO: bool,
+    SvcBinds: [4][64]u8,
+    SvcBindLens: [4]usize,
+    SvcBindCount: usize,
+    GpuCount: i32,
+    FedRegion: [32]u8,
+    FedRegionLen: usize,
+    FedTier: [16]u8,
+    FedTierLen: usize,
+    FedMaxCostMicros: i64,
+    FedSpillover: bool,
+    Revs: [4]FunctionRevision,
+    RevCount: usize,
+    NextRevNum: u32,
+    TrafficCursor: u64,
+    InvocationsTotal: u64,
+    ColdStarts: u64,
+    ErrorsTotal: u64,
+    TotalSpentMicros: i64,
+    LastInvokeMs: i64,
+}
+
+var g_funcs: [32]FunctionDef
+var g_fn_json_buf: [131072]u8
+var g_fn_path_b: [512]u8
+var g_fn_fed_job: JobSpec
+var g_fn_fed_json: [16384]u8
+var g_fn_fed_resp: [65536]u8
+
+// FnTrafficSplitGate verifies weights are non-negative and sum strictly to 100.
+func FnTrafficSplitGate(weights: []i32, count: usize) -> bool {
+    if count == 0 || count > MAX_FN_REVISIONS || count > weights.len { return false }
+    var sum = 0i32
+    for i in 0usize..count {
+        if weights[i] < 0 || weights[i] > 100 { return false }
+        sum = sum + weights[i]
+    }
+    return sum == 100
+}
+
+// FnScaleGate computes desired replicas clamped to [min_scale, max_scale], scaling
+// to zero when active == 0 && idle_ms >= idle_timeout_ms && min_scale == 0.
+func FnScaleGate(min_scale: i32, max_scale: i32, active: i32, idle_ms: i64, idle_timeout_ms: i64) -> i32 {
+    var eff_min = min_scale
+    if eff_min < 0 { eff_min = 0 }
+    var eff_max = max_scale
+    if eff_max < eff_min { eff_max = eff_min }
+    if active <= 0 {
+        if eff_min == 0 && idle_timeout_ms > 0i64 && idle_ms >= idle_timeout_ms {
+            return 0
+        }
+        if eff_min > 0 { return eff_min }
+        return 1
+    }
+    var desired = active
+    if desired < eff_min { desired = eff_min }
+    if desired > eff_max { desired = eff_max }
+    return desired
+}
+
+func fn_meta_path(cluster_dir: str, mut dst: []mut u8) -> str {
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    return c_join(kdir, "functions.json", dst)
+}
+
+func fn_svc_name(name: []u8, rev_id: []u8, mut dst: []mut u8) -> usize {
+    var p = c_copy(dst, b"fn-")
+    p = p + c_copy(dst[p..dst.len], name)
+    p = p + c_copy(dst[p..dst.len], b"-")
+    p = p + c_copy(dst[p..dst.len], rev_id)
+    return p
+}
+
+func FnResetAll() {
+    for i in 0usize..MAX_FUNCTIONS {
+        g_funcs[i].InUse = false
+        g_funcs[i].NameLen = 0
+        g_funcs[i].RevCount = 0
+        g_funcs[i].ActiveConcurrency = 0
+        g_funcs[i].TrafficCursor = 0u64
+        g_funcs[i].InvocationsTotal = 0u64
+        g_funcs[i].ColdStarts = 0u64
+        g_funcs[i].ErrorsTotal = 0u64
+        g_funcs[i].TotalSpentMicros = 0i64
+    }
+}
+
+func FnFind(name: []u8) -> i32 {
+    if name.len == 0 { return -1 }
+    for i in 0usize..MAX_FUNCTIONS {
+        if g_funcs[i].InUse && c_eq(g_funcs[i].Name[0..g_funcs[i].NameLen], name) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func FnTotals(mut fn_count: &mut u64, mut inv_total: &mut u64, mut cold_total: &mut u64) {
+    *fn_count = 0u64
+    *inv_total = 0u64
+    *cold_total = 0u64
+    for i in 0usize..MAX_FUNCTIONS {
+        if g_funcs[i].InUse {
+            *fn_count = *fn_count + 1u64
+            *inv_total = *inv_total + g_funcs[i].InvocationsTotal
+            *cold_total = *cold_total + g_funcs[i].ColdStarts
+        }
+    }
+}
+
+func fn_write_one_json(f: &FunctionDef, mut w: &mut json.JsonBuf, mut dst: []mut u8) {
+    json.ObjBegin(w, dst)
+    json.Key(w, dst, b"name")
+    json.StrVal(w, dst, f.Name[0..f.NameLen])
+    json.Key(w, dst, b"min_scale")
+    json.I64Val(w, dst, f.MinScale as i64)
+    json.Key(w, dst, b"max_scale")
+    json.I64Val(w, dst, f.MaxScale as i64)
+    json.Key(w, dst, b"idle_timeout_ms")
+    json.I64Val(w, dst, f.IdleTimeoutMs)
+    json.Key(w, dst, b"concurrency_limit")
+    json.I64Val(w, dst, f.ConcurrencyLimit as i64)
+    json.Key(w, dst, b"active_concurrency")
+    json.I64Val(w, dst, f.ActiveConcurrency as i64)
+    json.Key(w, dst, b"cost_micros")
+    json.I64Val(w, dst, f.CostMicros)
+    json.Key(w, dst, b"gpu")
+    json.I64Val(w, dst, f.GpuCount as i64)
+    json.Key(w, dst, b"next_rev_num")
+    json.U64Val(w, dst, f.NextRevNum as u64)
+    json.Key(w, dst, b"invocations_total")
+    json.U64Val(w, dst, f.InvocationsTotal)
+    json.Key(w, dst, b"cold_starts")
+    json.U64Val(w, dst, f.ColdStarts)
+    json.Key(w, dst, b"errors_total")
+    json.U64Val(w, dst, f.ErrorsTotal)
+    json.Key(w, dst, b"total_spent_micros")
+    json.I64Val(w, dst, f.TotalSpentMicros)
+    json.Key(w, dst, b"last_invoke_ms")
+    json.I64Val(w, dst, f.LastInvokeMs)
+    if f.VolumeNameLen > 0 {
+        json.Key(w, dst, b"volume")
+        json.StrVal(w, dst, f.VolumeName[0..f.VolumeNameLen])
+        json.Key(w, dst, b"volume_mount")
+        json.StrVal(w, dst, f.VolumeMount[0..f.VolumeMountLen])
+        json.Key(w, dst, b"volume_ro")
+        json.BoolVal(w, dst, f.VolumeRO)
+    }
+    if f.FedSpillover {
+        json.Key(w, dst, b"fed_spillover")
+        json.BoolVal(w, dst, true)
+        json.Key(w, dst, b"fed_region")
+        json.StrVal(w, dst, f.FedRegion[0..f.FedRegionLen])
+        json.Key(w, dst, b"fed_tier")
+        json.StrVal(w, dst, f.FedTier[0..f.FedTierLen])
+        json.Key(w, dst, b"fed_max_cost_micros")
+        json.I64Val(w, dst, f.FedMaxCostMicros)
+    }
+    json.Key(w, dst, b"secrets")
+    json.ArrBegin(w, dst)
+    for j in 0usize..f.SecretCount {
+        json.StrVal(w, dst, f.Secrets[j][0..f.SecretLens[j]])
+    }
+    json.ArrEnd(w, dst)
+    json.Key(w, dst, b"service_binds")
+    json.ArrBegin(w, dst)
+    for j in 0usize..f.SvcBindCount {
+        json.StrVal(w, dst, f.SvcBinds[j][0..f.SvcBindLens[j]])
+    }
+    json.ArrEnd(w, dst)
+    json.Key(w, dst, b"revisions")
+    json.ArrBegin(w, dst)
+    for r in 0usize..f.RevCount {
+        let rev = &f.Revs[r]
+        json.ObjBegin(w, dst)
+        json.Key(w, dst, b"id")
+        json.StrVal(w, dst, rev.RevID[0..rev.RevIDLen])
+        json.Key(w, dst, b"image")
+        json.StrVal(w, dst, rev.Image[0..rev.ImageLen])
+        json.Key(w, dst, b"isolation")
+        json.StrVal(w, dst, rev.Isolation[0..rev.IsolationLen])
+        json.Key(w, dst, b"weight")
+        json.I64Val(w, dst, rev.Weight as i64)
+        json.Key(w, dst, b"created_ms")
+        json.I64Val(w, dst, rev.CreatedMs)
+        json.Key(w, dst, b"invocations")
+        json.U64Val(w, dst, rev.Invocations)
+        json.Key(w, dst, b"argv")
+        json.ArrBegin(w, dst)
+        for a in 0usize..rev.ArgvCount {
+            json.StrVal(w, dst, rev.Argv[a][0..rev.ArgvLens[a]])
+        }
+        json.ArrEnd(w, dst)
+        json.ObjEnd(w, dst)
+    }
+    json.ArrEnd(w, dst)
+    json.ObjEnd(w, dst)
+}
+
+func FnWriteListJSON(mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"functions")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..MAX_FUNCTIONS {
+        if !g_funcs[i].InUse { continue }
+        fn_write_one_json(&g_funcs[i], &mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func FnWriteStatsJSON(name: []u8, mut dst: []mut u8) -> usize {
+    let idx = FnFind(name)
+    if idx < 0 { return 0 }
+    var w = json.JsonInit(dst.len)
+    fn_write_one_json(&g_funcs[idx as usize], &mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+func SaveFunctions(cluster_dir: str) -> bool uses /fs:rw {
+    if cluster_dir.len == 0 { return false }
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    let _ = stdfs.EnsureDir(kdir)
+    let n = FnWriteListJSON(g_fn_json_buf[0..g_fn_json_buf.len])
+    if n == 0 { return false }
+    let p = fn_meta_path(cluster_dir, g_fn_path_b[0..512])
+    return stdfs.WriteFileAtomic(p, g_fn_json_buf[0..n]).err == 0
+}
+
+func LoadFunctions(cluster_dir: str) -> usize uses /fs:ro {
+    FnResetAll()
+    if cluster_dir.len == 0 { return 0 }
+    let p = fn_meta_path(cluster_dir, g_fn_path_b[0..512])
+    if !fs.exists(p) { return 0 }
+    let rn = read_file_bytes(p, g_fn_json_buf[0..g_fn_json_buf.len])
+    if rn <= 0 { return 0 }
+    let doc = g_fn_json_buf[0..rn as usize]
+    let ff = json.Field(doc, b"functions")
+    if ff.err != 0 || ff.val.start >= doc.len || doc[ff.val.start] != 91u8 { return 0 }
+    var pos = json.SkipWs(doc, ff.val.start + 1)
+    var loaded = 0usize
+    while pos < ff.val.end && doc[pos] != 93u8 && loaded < MAX_FUNCTIONS {
+        if doc[pos] == 44u8 { pos = json.SkipWs(doc, pos + 1); continue }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        pos = json.SkipWs(doc, rv.val.end)
+        let nm = j_str(obj, b"name")
+        if !vol_valid_name(nm) { continue }
+        let s = loaded
+        g_funcs[s].InUse = true
+        g_funcs[s].NameLen = c_copy(g_funcs[s].Name[0..64], nm)
+        g_funcs[s].MinScale = j_i64(obj, b"min_scale", 0i64) as i32
+        g_funcs[s].MaxScale = j_i64(obj, b"max_scale", 4i64) as i32
+        g_funcs[s].IdleTimeoutMs = j_i64(obj, b"idle_timeout_ms", 30000i64)
+        g_funcs[s].ConcurrencyLimit = j_i64(obj, b"concurrency_limit", 8i64) as i32
+        g_funcs[s].ActiveConcurrency = 0
+        g_funcs[s].CostMicros = j_i64(obj, b"cost_micros", 0i64)
+        g_funcs[s].GpuCount = j_i64(obj, b"gpu", 0i64) as i32
+        g_funcs[s].NextRevNum = j_i64(obj, b"next_rev_num", 1i64) as u32
+        g_funcs[s].InvocationsTotal = j_i64(obj, b"invocations_total", 0i64) as u64
+        g_funcs[s].ColdStarts = j_i64(obj, b"cold_starts", 0i64) as u64
+        g_funcs[s].ErrorsTotal = j_i64(obj, b"errors_total", 0i64) as u64
+        g_funcs[s].TotalSpentMicros = j_i64(obj, b"total_spent_micros", 0i64)
+        g_funcs[s].LastInvokeMs = j_i64(obj, b"last_invoke_ms", 0i64)
+        g_funcs[s].VolumeNameLen = json_unescape_copy(j_str(obj, b"volume"), g_funcs[s].VolumeName[0..64])
+        g_funcs[s].VolumeMountLen = json_unescape_copy(j_str(obj, b"volume_mount"), g_funcs[s].VolumeMount[0..64])
+        g_funcs[s].VolumeRO = c_eq(j_str(obj, b"volume_ro"), b"true")
+        g_funcs[s].FedSpillover = c_eq(j_str(obj, b"fed_spillover"), b"true")
+        g_funcs[s].FedRegionLen = json_unescape_copy(j_str(obj, b"fed_region"), g_funcs[s].FedRegion[0..32])
+        g_funcs[s].FedTierLen = json_unescape_copy(j_str(obj, b"fed_tier"), g_funcs[s].FedTier[0..16])
+        g_funcs[s].FedMaxCostMicros = j_i64(obj, b"fed_max_cost_micros", 0i64)
+        g_funcs[s].SecretCount = 0
+        let secf = json.Field(obj, b"secrets")
+        if secf.err == 0 && secf.val.start < obj.len && obj[secf.val.start] == 91u8 {
+            var sp = json.SkipWs(obj, secf.val.start + 1)
+            while sp < secf.val.end && obj[sp] != 93u8 && g_funcs[s].SecretCount < 4 {
+                if obj[sp] == 44u8 { sp = json.SkipWs(obj, sp + 1); continue }
+                let sv = json.ReadValue(obj, sp)
+                if sv.err != 0 { break }
+                let item = strip_quotes(obj[sv.val.start..sv.val.end])
+                if item.len > 0 {
+                    let si = g_funcs[s].SecretCount
+                    g_funcs[s].SecretLens[si] = json_unescape_copy(item, g_funcs[s].Secrets[si][0..64])
+                    g_funcs[s].SecretCount = si + 1
+                }
+                sp = json.SkipWs(obj, sv.val.end)
+            }
+        }
+        g_funcs[s].SvcBindCount = 0
+        let sbf = json.Field(obj, b"service_binds")
+        if sbf.err == 0 && sbf.val.start < obj.len && obj[sbf.val.start] == 91u8 {
+            var bp = json.SkipWs(obj, sbf.val.start + 1)
+            while bp < sbf.val.end && obj[bp] != 93u8 && g_funcs[s].SvcBindCount < 4 {
+                if obj[bp] == 44u8 { bp = json.SkipWs(obj, bp + 1); continue }
+                let bv = json.ReadValue(obj, bp)
+                if bv.err != 0 { break }
+                let item = strip_quotes(obj[bv.val.start..bv.val.end])
+                if item.len > 0 {
+                    let bi = g_funcs[s].SvcBindCount
+                    g_funcs[s].SvcBindLens[bi] = json_unescape_copy(item, g_funcs[s].SvcBinds[bi][0..64])
+                    g_funcs[s].SvcBindCount = bi + 1
+                }
+                bp = json.SkipWs(obj, bv.val.end)
+            }
+        }
+        g_funcs[s].RevCount = 0
+        let rf = json.Field(obj, b"revisions")
+        if rf.err == 0 && rf.val.start < obj.len && obj[rf.val.start] == 91u8 {
+            var rp = json.SkipWs(obj, rf.val.start + 1)
+            while rp < rf.val.end && obj[rp] != 93u8 && g_funcs[s].RevCount < MAX_FN_REVISIONS {
+                if obj[rp] == 44u8 { rp = json.SkipWs(obj, rp + 1); continue }
+                let rrv = json.ReadValue(obj, rp)
+                if rrv.err != 0 { break }
+                let robj = obj[rrv.val.start..rrv.val.end]
+                let ri = g_funcs[s].RevCount
+                g_funcs[s].Revs[ri].RevIDLen = json_unescape_copy(j_str(robj, b"id"), g_funcs[s].Revs[ri].RevID[0..48])
+                g_funcs[s].Revs[ri].ImageLen = json_unescape_copy(j_str(robj, b"image"), g_funcs[s].Revs[ri].Image[0..128])
+                g_funcs[s].Revs[ri].IsolationLen = json_unescape_copy(j_str(robj, b"isolation"), g_funcs[s].Revs[ri].Isolation[0..16])
+                g_funcs[s].Revs[ri].Weight = j_i64(robj, b"weight", 0i64) as i32
+                g_funcs[s].Revs[ri].CreatedMs = j_i64(robj, b"created_ms", 0i64)
+                g_funcs[s].Revs[ri].Invocations = j_i64(robj, b"invocations", 0i64) as u64
+                g_funcs[s].Revs[ri].ArgvCount = 0
+                let af = json.Field(robj, b"argv")
+                if af.err == 0 && af.val.start < robj.len && robj[af.val.start] == 91u8 {
+                    var ap = json.SkipWs(robj, af.val.start + 1)
+                    while ap < af.val.end && robj[ap] != 93u8 && g_funcs[s].Revs[ri].ArgvCount < 8 {
+                        if robj[ap] == 44u8 { ap = json.SkipWs(robj, ap + 1); continue }
+                        let av = json.ReadValue(robj, ap)
+                        if av.err != 0 { break }
+                        let item = strip_quotes(robj[av.val.start..av.val.end])
+                        let ai = g_funcs[s].Revs[ri].ArgvCount
+                        g_funcs[s].Revs[ri].ArgvLens[ai] = json_unescape_copy(item, g_funcs[s].Revs[ri].Argv[ai][0..256])
+                        g_funcs[s].Revs[ri].ArgvCount = ai + 1
+                        ap = json.SkipWs(robj, av.val.end)
+                    }
+                }
+                g_funcs[s].RevCount = ri + 1
+                rp = json.SkipWs(obj, rrv.val.end)
+            }
+        }
+        loaded = loaded + 1
+    }
+    return loaded
+}
+
+// FnSelectRevision deterministically picks a revision index using a modulo-100 cursor.
+func FnSelectRevision(fn_idx: usize) -> usize {
+    if fn_idx >= MAX_FUNCTIONS || g_funcs[fn_idx].RevCount == 0 { return 0 }
+    let bucket = (g_funcs[fn_idx].TrafficCursor % 100u64) as i32
+    g_funcs[fn_idx].TrafficCursor = g_funcs[fn_idx].TrafficCursor + 1u64
+    var acc = 0i32
+    var last_nz = 0usize
+    for i in 0usize..g_funcs[fn_idx].RevCount {
+        let wt = g_funcs[fn_idx].Revs[i].Weight
+        if wt > 0 {
+            last_nz = i
+            acc = acc + wt
+            if bucket < acc { return i }
+        }
+    }
+    return last_nz
+}
+
+func FnDeploy(
+    cluster_dir: str,
+    t: &mut Tables,
+    spec_json: []u8,
+    now_ms: i64,
+    mut out_json: []mut u8,
+) -> i32 uses /fs:rw {
+    var name_b: [64]u8
+    let name_n = json_unescape_copy(j_str(spec_json, b"name"), name_b[0..64])
+    if name_n == 0 || !vol_valid_name(name_b[0..name_n]) {
+        let n = c_copy(out_json, b"{\"error\":\"valid function name required\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -1
+    }
+    var slot = FnFind(name_b[0..name_n])
+    if slot < 0 {
+        for i in 0usize..MAX_FUNCTIONS {
+            if !g_funcs[i].InUse { slot = i as i32; break }
+        }
+        if slot < 0 {
+            let n = c_copy(out_json, b"{\"error\":\"max functions limit reached\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -2
+        }
+        let s = slot as usize
+        g_funcs[s].InUse = true
+        g_funcs[s].NameLen = c_copy(g_funcs[s].Name[0..64], name_b[0..name_n])
+        g_funcs[s].MinScale = 0
+        g_funcs[s].MaxScale = 4
+        g_funcs[s].IdleTimeoutMs = 30000i64
+        g_funcs[s].ConcurrencyLimit = 8
+        g_funcs[s].ActiveConcurrency = 0
+        g_funcs[s].CostMicros = 0i64
+        g_funcs[s].RevCount = 0
+        g_funcs[s].NextRevNum = 1u32
+        g_funcs[s].TrafficCursor = 0u64
+        g_funcs[s].InvocationsTotal = 0u64
+        g_funcs[s].ColdStarts = 0u64
+        g_funcs[s].ErrorsTotal = 0u64
+        g_funcs[s].TotalSpentMicros = 0i64
+        g_funcs[s].SecretCount = 0
+        g_funcs[s].SvcBindCount = 0
+        g_funcs[s].VolumeNameLen = 0
+        g_funcs[s].VolumeMountLen = 0
+        g_funcs[s].VolumeRO = false
+        g_funcs[s].GpuCount = 0
+        g_funcs[s].FedSpillover = false
+        g_funcs[s].FedRegionLen = 0
+        g_funcs[s].FedTierLen = 0
+        g_funcs[s].FedMaxCostMicros = 0i64
+    }
+    let idx = slot as usize
+
+    let mf = json.Field(spec_json, b"min_scale")
+    if mf.err == 0 {
+        var ms = j_i64(spec_json, b"min_scale", 0i64) as i32
+        if ms < 0 { ms = 0 }
+        g_funcs[idx].MinScale = ms
+    }
+    let xf = json.Field(spec_json, b"max_scale")
+    if xf.err == 0 {
+        var xs = j_i64(spec_json, b"max_scale", 4i64) as i32
+        if xs < g_funcs[idx].MinScale { xs = g_funcs[idx].MinScale }
+        g_funcs[idx].MaxScale = xs
+    }
+    let idf = json.Field(spec_json, b"idle_timeout_ms")
+    if idf.err == 0 {
+        g_funcs[idx].IdleTimeoutMs = j_i64(spec_json, b"idle_timeout_ms", 30000i64)
+    } else {
+        let ids = json.Field(spec_json, b"idle_sec")
+        if ids.err == 0 {
+            let s_val = j_i64(spec_json, b"idle_sec", 30i64)
+            if s_val >= 0i64 { g_funcs[idx].IdleTimeoutMs = s_val * 1000i64 }
+        }
+    }
+    let cf = json.Field(spec_json, b"concurrency")
+    if cf.err == 0 {
+        var cv = j_i64(spec_json, b"concurrency", 8i64) as i32
+        if cv < 1 { cv = 1 }
+        g_funcs[idx].ConcurrencyLimit = cv
+    }
+    let cmf = json.Field(spec_json, b"cost_micros")
+    if cmf.err == 0 { g_funcs[idx].CostMicros = j_i64(spec_json, b"cost_micros", 0i64) }
+    let gf = json.Field(spec_json, b"gpu")
+    if gf.err == 0 {
+        let gv = j_i64(spec_json, b"gpu", 0i64)
+        if gv >= 0i64 && gv <= 8i64 { g_funcs[idx].GpuCount = gv as i32 }
+    }
+    let vol = j_str(spec_json, b"volume")
+    if vol.len > 0 {
+        g_funcs[idx].VolumeNameLen = json_unescape_copy(vol, g_funcs[idx].VolumeName[0..64])
+        let vmt = j_str(spec_json, b"volume_mount")
+        if vmt.len > 0 { g_funcs[idx].VolumeMountLen = json_unescape_copy(vmt, g_funcs[idx].VolumeMount[0..64]) }
+        else { g_funcs[idx].VolumeMountLen = c_copy(g_funcs[idx].VolumeMount[0..64], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen]) }
+        g_funcs[idx].VolumeRO = c_eq(j_str(spec_json, b"volume_ro"), b"true")
+    }
+    if c_eq(j_str(spec_json, b"fed_spillover"), b"true") {
+        g_funcs[idx].FedSpillover = true
+        g_funcs[idx].FedRegionLen = json_unescape_copy(j_str(spec_json, b"fed_region"), g_funcs[idx].FedRegion[0..32])
+        g_funcs[idx].FedTierLen = json_unescape_copy(j_str(spec_json, b"fed_tier"), g_funcs[idx].FedTier[0..16])
+        g_funcs[idx].FedMaxCostMicros = j_i64(spec_json, b"fed_max_cost_micros", 0i64)
+    }
+    let secf = json.Field(spec_json, b"secrets")
+    if secf.err == 0 && secf.val.start < spec_json.len && spec_json[secf.val.start] == 91u8 {
+        g_funcs[idx].SecretCount = 0
+        var sp = json.SkipWs(spec_json, secf.val.start + 1)
+        while sp < secf.val.end && spec_json[sp] != 93u8 && g_funcs[idx].SecretCount < 4 {
+            if spec_json[sp] == 44u8 { sp = json.SkipWs(spec_json, sp + 1); continue }
+            let sv = json.ReadValue(spec_json, sp)
+            if sv.err != 0 { break }
+            let item = strip_quotes(spec_json[sv.val.start..sv.val.end])
+            if item.len > 0 {
+                let si = g_funcs[idx].SecretCount
+                g_funcs[idx].SecretLens[si] = json_unescape_copy(item, g_funcs[idx].Secrets[si][0..64])
+                g_funcs[idx].SecretCount = si + 1
+            }
+            sp = json.SkipWs(spec_json, sv.val.end)
+        }
+    }
+    let sbf = json.Field(spec_json, b"service_binds")
+    if sbf.err == 0 && sbf.val.start < spec_json.len && spec_json[sbf.val.start] == 91u8 {
+        g_funcs[idx].SvcBindCount = 0
+        var bp = json.SkipWs(spec_json, sbf.val.start + 1)
+        while bp < sbf.val.end && spec_json[bp] != 93u8 && g_funcs[idx].SvcBindCount < 4 {
+            if spec_json[bp] == 44u8 { bp = json.SkipWs(spec_json, bp + 1); continue }
+            let bv = json.ReadValue(spec_json, bp)
+            if bv.err != 0 { break }
+            let item = strip_quotes(spec_json[bv.val.start..bv.val.end])
+            if item.len > 0 {
+                let bi = g_funcs[idx].SvcBindCount
+                g_funcs[idx].SvcBindLens[bi] = json_unescape_copy(item, g_funcs[idx].SvcBinds[bi][0..64])
+                g_funcs[idx].SvcBindCount = bi + 1
+            }
+            bp = json.SkipWs(spec_json, bv.val.end)
+        }
+    }
+
+    // Shift oldest revision out if all 4 slots are used.
+    var ridx = g_funcs[idx].RevCount
+    if ridx >= MAX_FN_REVISIONS {
+        for k in 1usize..MAX_FN_REVISIONS {
+            g_funcs[idx].Revs[k - 1] = g_funcs[idx].Revs[k]
+        }
+        ridx = MAX_FN_REVISIONS - 1
+        g_funcs[idx].RevCount = ridx
+    }
+
+    var nb: [32]u8
+    let rev_num = g_funcs[idx].NextRevNum
+    g_funcs[idx].NextRevNum = rev_num + 1u32
+    var rid_p = c_copy(g_funcs[idx].Revs[ridx].RevID[0..48], b"r")
+    rid_p = rid_p + c_copy(g_funcs[idx].Revs[ridx].RevID[rid_p..48], fmt_u64(rev_num as u64, nb[0..32]))
+    g_funcs[idx].Revs[ridx].RevIDLen = rid_p
+
+    let img = j_str(spec_json, b"image")
+    if img.len > 0 { g_funcs[idx].Revs[ridx].ImageLen = json_unescape_copy(img, g_funcs[idx].Revs[ridx].Image[0..128]) }
+    else { g_funcs[idx].Revs[ridx].ImageLen = c_copy(g_funcs[idx].Revs[ridx].Image[0..128], b"local") }
+    let iso = j_str(spec_json, b"isolation")
+    if iso.len > 0 { g_funcs[idx].Revs[ridx].IsolationLen = json_unescape_copy(iso, g_funcs[idx].Revs[ridx].Isolation[0..16]) }
+    else { g_funcs[idx].Revs[ridx].IsolationLen = c_copy(g_funcs[idx].Revs[ridx].Isolation[0..16], b"local") }
+    g_funcs[idx].Revs[ridx].CreatedMs = now_ms
+    g_funcs[idx].Revs[ridx].Invocations = 0u64
+    g_funcs[idx].Revs[ridx].ArgvCount = 0
+
+    let af = json.Field(spec_json, b"argv")
+    if af.err == 0 && af.val.start < spec_json.len && spec_json[af.val.start] == 91u8 {
+        var ap = json.SkipWs(spec_json, af.val.start + 1)
+        while ap < af.val.end && spec_json[ap] != 93u8 && g_funcs[idx].Revs[ridx].ArgvCount < 8 {
+            if spec_json[ap] == 44u8 { ap = json.SkipWs(spec_json, ap + 1); continue }
+            let av = json.ReadValue(spec_json, ap)
+            if av.err != 0 { break }
+            let item = strip_quotes(spec_json[av.val.start..av.val.end])
+            let ai = g_funcs[idx].Revs[ridx].ArgvCount
+            g_funcs[idx].Revs[ridx].ArgvLens[ai] = json_unescape_copy(item, g_funcs[idx].Revs[ridx].Argv[ai][0..256])
+            g_funcs[idx].Revs[ridx].ArgvCount = ai + 1
+            ap = json.SkipWs(spec_json, av.val.end)
+        }
+    } else {
+        let cmd = j_str(spec_json, b"command")
+        if cmd.len > 0 {
+            g_funcs[idx].Revs[ridx].ArgvLens[0] = c_copy(g_funcs[idx].Revs[ridx].Argv[0][0..256], b"/bin/sh")
+            g_funcs[idx].Revs[ridx].ArgvLens[1] = c_copy(g_funcs[idx].Revs[ridx].Argv[1][0..256], b"-c")
+            g_funcs[idx].Revs[ridx].ArgvLens[2] = json_unescape_copy(cmd, g_funcs[idx].Revs[ridx].Argv[2][0..256])
+            g_funcs[idx].Revs[ridx].ArgvCount = 3
+        } else {
+            let n = c_copy(out_json, b"{\"error\":\"function argv or command required\"}")
+            if n < out_json.len { out_json[n] = 0u8 }
+            return -1
+        }
+    }
+
+    let canary = j_i64(spec_json, b"canary_weight", 0i64) as i32
+    if ridx > 0 && canary > 0 && canary < 100 {
+        for k in 0usize..ridx {
+            g_funcs[idx].Revs[k].Weight = 0
+        }
+        g_funcs[idx].Revs[ridx - 1].Weight = 100 - canary
+        g_funcs[idx].Revs[ridx].Weight = canary
+    } else {
+        for k in 0usize..ridx {
+            g_funcs[idx].Revs[k].Weight = 0
+        }
+        g_funcs[idx].Revs[ridx].Weight = 100
+    }
+    g_funcs[idx].RevCount = ridx + 1
+
+    // Register DeltaDB backing ActorTemplate & Service for warm actor reuse + scale-to-zero.
+    var svc_b: [128]u8
+    var rev_cp: [48]u8
+    let rev_cp_n = c_copy(rev_cp[0..48], g_funcs[idx].Revs[ridx].RevID[0..g_funcs[idx].Revs[ridx].RevIDLen])
+    let svc_n = fn_svc_name(name_b[0..name_n], rev_cp[0..rev_cp_n], svc_b[0..128])
+    var img_cp: [128]u8
+    let img_n = c_copy(img_cp[0..128], g_funcs[idx].Revs[ridx].Image[0..g_funcs[idx].Revs[ridx].ImageLen])
+    var iso_cp: [16]u8
+    let iso_n = c_copy(iso_cp[0..16], g_funcs[idx].Revs[ridx].Isolation[0..g_funcs[idx].Revs[ridx].IsolationLen])
+    var gw_b: [144]u8
+    var gwp = c_copy(gw_b[0..144], b"gw-fn-")
+    gwp = gwp + c_copy(gw_b[gwp..144], name_b[0..name_n])
+    let _ = UpsertGateway(t, gw_b[0..gwp], b"*", b"", 0i64, 0i64)
+    let _ = UpsertPool(t, b"pool-default", iso_cp[0..iso_n], 1, 16, b"Ready")
+    let _ = UpsertTemplate(t, svc_b[0..svc_n], img_cp[0..img_n], b"", gw_b[0..gwp], b"pool-default", g_funcs[idx].IdleTimeoutMs, b"", b"local,sh")
+    let _ = UpsertService(t, svc_b[0..svc_n], svc_b[0..svc_n], b"pool-default", g_funcs[idx].MinScale as i64, g_funcs[idx].MaxScale as i64, 0i64, b"http")
+
+    // Auto-wire /fn/<name> into global ingress table.
+    var route_b: [96]u8
+    var rp = c_copy(route_b[0..96], b"/fn/")
+    rp = rp + c_copy(route_b[rp..96], name_b[0..name_n])
+    let _ = IngressRouteSetGlobal(route_b[0..rp], b"http://127.0.0.1:0")
+
+    let _ = EmitClusterEvent(now_ms, b"fn.deployed", name_b[0..name_n], rev_cp[0..rev_cp_n])
+    let _ = SaveFunctions(cluster_dir)
+
+    var w = json.JsonInit(out_json.len)
+    fn_write_one_json(&g_funcs[idx], &mut w, out_json)
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+    return 0
+}
+
+func FnSetTraffic(cluster_dir: str, name: []u8, split_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw {
+    let idx_i = FnFind(name)
+    if idx_i < 0 {
+        let n = c_copy(out_json, b"{\"error\":\"function not found\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -1
+    }
+    let idx = idx_i as usize
+    var weights: [4]i32
+    let rc = g_funcs[idx].RevCount
+    for i in 0usize..rc {
+        var rid_b: [48]u8
+        let rn = c_copy(rid_b[0..48], g_funcs[idx].Revs[i].RevID[0..g_funcs[idx].Revs[i].RevIDLen])
+        weights[i] = j_i64(split_json, rid_b[0..rn], 0i64) as i32
+    }
+    if !FnTrafficSplitGate(weights[0..rc], rc) {
+        let n = c_copy(out_json, b"{\"error\":\"invalid traffic split: weights must be >=0 and sum to 100\"}")
+        if n < out_json.len { out_json[n] = 0u8 }
+        return -2
+    }
+    for i in 0usize..rc {
+        g_funcs[idx].Revs[i].Weight = weights[i]
+    }
+    let _ = EmitClusterEvent(now_ms, b"fn.traffic_updated", name, split_json)
+    let _ = SaveFunctions(cluster_dir)
+    var w = json.JsonInit(out_json.len)
+    fn_write_one_json(&g_funcs[idx], &mut w, out_json)
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+    return 0
+}
+
+func fn_try_fed_spillover(
+    cluster_dir: str,
+    t: &mut Tables,
+    idx: usize,
+    ridx: usize,
+    method: []u8,
+    path: []u8,
+    body: []u8,
+    now_ms: i64,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
+    *out_len = 0
+    if !g_funcs[idx].FedSpillover { return -1 }
+    var jw = json.JsonInit(g_fn_fed_json.len)
+    json.ObjBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"name")
+    json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].Name[0..g_funcs[idx].NameLen])
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"federation")
+    json.ObjBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    if g_funcs[idx].FedRegionLen > 0 {
+        json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"regions")
+        json.ArrBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+        json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].FedRegion[0..g_funcs[idx].FedRegionLen])
+        json.ArrEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    }
+    if g_funcs[idx].FedTierLen > 0 {
+        json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"tier")
+        json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].FedTier[0..g_funcs[idx].FedTierLen])
+    }
+    if g_funcs[idx].FedMaxCostMicros > 0i64 {
+        json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"max_cost_micros")
+        json.I64Val(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].FedMaxCostMicros)
+    }
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"spillover")
+    json.BoolVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], true)
+    json.ObjEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"steps")
+    json.ArrBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    json.ObjBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"id")
+    json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"fn")
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"argv")
+    json.ArrBegin(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    for ai in 0usize..g_funcs[idx].Revs[ridx].ArgvCount {
+        json.StrVal(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].Revs[ridx].Argv[ai][0..g_funcs[idx].Revs[ridx].ArgvLens[ai]])
+    }
+    json.ArrEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    json.Key(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], b"cost_micros")
+    json.I64Val(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len], g_funcs[idx].CostMicros)
+    json.ObjEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    json.ArrEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    let _ = method
+    let _ = path
+    let _ = body
+    json.ObjEnd(&mut jw, g_fn_fed_json[0..g_fn_fed_json.len])
+    if jw.overflow || !ParseJobSpecJSON(g_fn_fed_json[0..jw.pos], &mut g_fn_fed_job) { return -1 }
+    var flen = 0usize
+    let fst = FedDispatchJob(cluster_dir, t, &g_fn_fed_job, g_fn_fed_json[0..jw.pos], now_ms, g_fn_fed_resp[0..g_fn_fed_resp.len], &mut flen)
+    if fst >= 200 && fst < 300 {
+        var out_un: [32768]u8
+        let ulen = json_unescape_copy(j_str(g_fn_fed_resp[0..flen], b"stdout"), out_un[0..32768])
+        *out_len = c_copy(out_buf, out_un[0..ulen])
+        return 0
+    }
+    return -1
+}
+
+// FnInvoke executes a Cloud Function using CallService warm-actor reuse (or scale-from-zero wake),
+// injects HTTP / CloudEvents 1.0 env vars, secrets, volume, service mesh binds, and GPU leases,
+// and spills over to a federated peer when saturated.
+func FnInvoke(
+    cluster_dir: str,
+    t: &mut Tables,
+    name: []u8,
+    method: []u8,
+    path: []u8,
+    ce_type: []u8,
+    ce_source: []u8,
+    ce_id: []u8,
+    req_body: []u8,
+    now_ms: i64,
+    mut rev_out: []mut u8,
+    mut rev_out_len: &mut usize,
+    mut cold_out: &mut bool,
+    mut dur_ms_out: &mut i64,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    *rev_out_len = 0
+    *cold_out = false
+    *dur_ms_out = 0i64
+    *out_len = 0
+    let idx_i = FnFind(name)
+    if idx_i < 0 {
+        *out_len = c_copy(out_buf, b"function not found")
+        return -1
+    }
+    let idx = idx_i as usize
+    if g_funcs[idx].RevCount == 0 {
+        *out_len = c_copy(out_buf, b"function has no revisions")
+        return -2
+    }
+    let ridx = FnSelectRevision(idx)
+    *rev_out_len = c_copy(rev_out, g_funcs[idx].Revs[ridx].RevID[0..g_funcs[idx].Revs[ridx].RevIDLen])
+    let start_ms = (clock.wall_ns() / 1000000u64) as i64
+
+    // Federated spillover when saturated by concurrency limit or GPU unavailability.
+    let gpu_short = g_funcs[idx].GpuCount > 0 && GpuFreeCount() < g_funcs[idx].GpuCount
+    if (g_funcs[idx].ActiveConcurrency >= g_funcs[idx].ConcurrencyLimit || gpu_short) && g_funcs[idx].FedSpillover {
+        let s_rc = fn_try_fed_spillover(cluster_dir, t, idx, ridx, method, path, req_body, now_ms, out_buf, out_len)
+        if s_rc == 0 {
+            let end_s = (clock.wall_ns() / 1000000u64) as i64
+            *dur_ms_out = end_s - start_ms
+            if *dur_ms_out < 1i64 { *dur_ms_out = 1i64 }
+            g_funcs[idx].InvocationsTotal = g_funcs[idx].InvocationsTotal + 1u64
+            g_funcs[idx].Revs[ridx].Invocations = g_funcs[idx].Revs[ridx].Invocations + 1u64
+            g_funcs[idx].LastInvokeMs = now_ms
+            let _ = SaveFunctions(cluster_dir)
+            return 0
+        }
+    }
+
+    var svc_b: [128]u8
+    var rev_cp: [48]u8
+    let rev_cp_n = c_copy(rev_cp[0..48], g_funcs[idx].Revs[ridx].RevID[0..g_funcs[idx].Revs[ridx].RevIDLen])
+    let svc_n = fn_svc_name(name, rev_cp[0..rev_cp_n], svc_b[0..128])
+
+    // Actor selection mirrors CallService:
+    // 1) reuse active actor (warm, was_cold = false)
+    // 2) else reuse suspended actor (cold wake, was_cold = true — InvokeActorWithSecrets restores it)
+    // 3) else claim a new actor via ReconcileOnce (cold spawn, was_cold = true)
+    var was_cold = true
+    var rows: [64]u32
+    let acnt = storage.TblSelectEq(t.Actors, 1, svc_b[0..svc_n], rows[0..64])
+    var active_aid: [128]u8
+    var active_aid_n = 0usize
+    for i in 0u32..acnt {
+        var st_b: [32]u8
+        let st_n = storage.TblGetCell(rows[i as usize] as i32, 3, st_b[0..32])
+        if c_eq(st_b[0..st_n], b"active") {
+            was_cold = false
+            active_aid_n = storage.TblGetCell(rows[i as usize] as i32, 0, active_aid[0..128])
+            break
+        }
+    }
+    if active_aid_n == 0 {
+        for i in 0u32..acnt {
+            var st_b: [32]u8
+            let st_n = storage.TblGetCell(rows[i as usize] as i32, 3, st_b[0..32])
+            if c_eq(st_b[0..st_n], b"suspended") {
+                was_cold = true
+                active_aid_n = storage.TblGetCell(rows[i as usize] as i32, 0, active_aid[0..128])
+                break
+            }
+        }
+    }
+    if active_aid_n == 0 {
+        // Ensure a warm/active actor exists before binding volumes/service mesh.
+        var cid_b: [96]u8
+        var nb: [32]u8
+        var cp = c_copy(cid_b[0..96], b"fnclaim-")
+        cp = cp + c_copy(cid_b[cp..96], fmt_u64(t.Revision + 1u64, nb[0..32]))
+        let _ = CreateClaim(t, cid_b[0..cp], svc_b[0..svc_n], b"pool-default", now_ms)
+        var stats: ReconcileStats
+        let _ = ReconcileOnce(cluster_dir, t, now_ms, g_funcs[idx].IdleTimeoutMs, &mut stats)
+        let crow = FindRowByKey(t.Claims, cid_b[0..cp])
+        if crow >= 0 {
+            active_aid_n = storage.TblGetCell(crow, 3, active_aid[0..128])
+        }
+    }
+    if active_aid_n == 0 {
+        // Last-chance federated spillover if local cluster has zero node capacity.
+        if g_funcs[idx].FedSpillover {
+            let s_rc2 = fn_try_fed_spillover(cluster_dir, t, idx, ridx, method, path, req_body, now_ms, out_buf, out_len)
+            if s_rc2 == 0 {
+                *cold_out = true
+                g_funcs[idx].ColdStarts = g_funcs[idx].ColdStarts + 1u64
+                g_funcs[idx].InvocationsTotal = g_funcs[idx].InvocationsTotal + 1u64
+                g_funcs[idx].Revs[ridx].Invocations = g_funcs[idx].Revs[ridx].Invocations + 1u64
+                g_funcs[idx].LastInvokeMs = now_ms
+                let _ = SaveFunctions(cluster_dir)
+                return 0
+            }
+        }
+        g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64
+        *out_len = c_copy(out_buf, b"no actor capacity for function")
+        return -3
+    }
+
+    // Bind optional volume & service mesh capabilities.
+    if g_funcs[idx].VolumeNameLen > 0 {
+        let _ = VolAttachToWorkspace(cluster_dir, active_aid[0..active_aid_n], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen], g_funcs[idx].VolumeMount[0..g_funcs[idx].VolumeMountLen], g_funcs[idx].VolumeRO)
+    }
+    if g_funcs[idx].SvcBindCount > 0 {
+        var bstrs: [4]str
+        for bi in 0usize..g_funcs[idx].SvcBindCount {
+            bstrs[bi] = str.from_bytes(g_funcs[idx].SvcBinds[bi][0..g_funcs[idx].SvcBindLens[bi]])
+        }
+        var fn_cn: [96]u8
+        var fp = c_copy(fn_cn[0..96], b"fn-")
+        fp = fp + c_copy(fn_cn[fp..96], name)
+        if !SvcMeshMaterializeBinds(cluster_dir, active_aid[0..active_aid_n], fn_cn[0..fp], false, bstrs[0..g_funcs[idx].SvcBindCount]) {
+            g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64
+            *out_len = c_copy(out_buf, b"forbidden: function denied service mesh bind")
+            return -4
+        }
+    }
+
+    var env_bufs: [16][320]u8
+    var env_strs: [16]str
+    var sec_vals: [4]str
+    var env_n = 0usize
+    var sec_vn = 0usize
+
+    // K8D_FN_* + CloudEvents 1.0 env vars.
+    var p = c_copy(env_bufs[env_n][0..320], b"K8D_FN_NAME=")
+    p = p + c_copy(env_bufs[env_n][p..320], name)
+    env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+
+    p = c_copy(env_bufs[env_n][0..320], b"K8D_FN_REVISION=")
+    p = p + c_copy(env_bufs[env_n][p..320], rev_cp[0..rev_cp_n])
+    env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+
+    p = c_copy(env_bufs[env_n][0..320], b"K8D_FN_METHOD=")
+    if method.len > 0 { p = p + c_copy(env_bufs[env_n][p..320], method) }
+    else { p = p + c_copy(env_bufs[env_n][p..320], b"POST") }
+    env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+
+    p = c_copy(env_bufs[env_n][0..320], b"K8D_FN_PATH=")
+    if path.len > 0 { p = p + c_copy(env_bufs[env_n][p..320], path) }
+    else { p = p + c_copy(env_bufs[env_n][p..320], b"/") }
+    env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+
+    if req_body.len > 0 {
+        p = c_copy(env_bufs[env_n][0..320], b"K8D_FN_BODY=")
+        var bcp = req_body.len
+        if bcp > 300 { bcp = 300 }
+        p = p + c_copy(env_bufs[env_n][p..320], req_body[0..bcp])
+        env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+    }
+    if ce_type.len > 0 {
+        p = c_copy(env_bufs[env_n][0..320], b"CE_TYPE=")
+        p = p + c_copy(env_bufs[env_n][p..320], ce_type)
+        env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+    }
+    if ce_source.len > 0 {
+        p = c_copy(env_bufs[env_n][0..320], b"CE_SOURCE=")
+        p = p + c_copy(env_bufs[env_n][p..320], ce_source)
+        env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+    }
+    if ce_id.len > 0 {
+        p = c_copy(env_bufs[env_n][0..320], b"CE_ID=")
+        p = p + c_copy(env_bufs[env_n][p..320], ce_id)
+        env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+    }
+
+    // Secrets resolution & output scrubbing.
+    var sec_raw_b: [4][256]u8
+    for si in 0usize..g_funcs[idx].SecretCount {
+        if env_n >= 15 || sec_vn >= 4 { break }
+        let snm = g_funcs[idx].Secrets[si][0..g_funcs[idx].SecretLens[si]]
+        let vn = GetSecretValue(t, snm, sec_raw_b[sec_vn][0..256])
+        if vn > 0 {
+            p = c_copy(env_bufs[env_n][0..320], snm)
+            if p < 320 { env_bufs[env_n][p] = 61u8; p = p + 1 }
+            p = p + c_copy(env_bufs[env_n][p..320], sec_raw_b[sec_vn][0..vn])
+            env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+            sec_vals[sec_vn] = str.from_bytes(sec_raw_b[sec_vn][0..vn])
+            sec_vn = sec_vn + 1
+        }
+    }
+
+    // Optional exclusive GPU lease.
+    var gpu_devs_b: [64]u8
+    var gpu_devs_len = 0usize
+    var leased_gpu = false
+    if g_funcs[idx].GpuCount > 0 {
+        if !GpuLease(active_aid[0..active_aid_n], g_funcs[idx].GpuCount, 60000i64, now_ms, gpu_devs_b[0..64], &mut gpu_devs_len) {
+            g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64
+            *out_len = c_copy(out_buf, b"no free GPU available for function")
+            return -5
+        }
+        leased_gpu = true
+        if env_n < 16 {
+            p = c_copy(env_bufs[env_n][0..320], b"CUDA_VISIBLE_DEVICES=")
+            p = p + c_copy(env_bufs[env_n][p..320], gpu_devs_b[0..gpu_devs_len])
+            env_strs[env_n] = str.from_bytes(env_bufs[env_n][0..p]); env_n = env_n + 1
+        }
+    }
+
+    var args: [8]str
+    let ac = g_funcs[idx].Revs[ridx].ArgvCount
+    for ai in 0usize..ac {
+        args[ai] = str.from_bytes(g_funcs[idx].Revs[ridx].Argv[ai][0..g_funcs[idx].Revs[ridx].ArgvLens[ai]])
+    }
+
+    g_funcs[idx].ActiveConcurrency = g_funcs[idx].ActiveConcurrency + 1
+    var woke = false
+    let rc = InvokeActorWithSecrets(
+        cluster_dir,
+        t,
+        active_aid[0..active_aid_n],
+        args[0..ac],
+        g_funcs[idx].CostMicros,
+        b"",
+        env_strs[0..env_n],
+        sec_vals[0..sec_vn],
+        now_ms,
+        &mut woke,
+        out_buf,
+        out_len,
+    )
+    if leased_gpu {
+        let _ = GpuRelease(active_aid[0..active_aid_n])
+    }
+    if g_funcs[idx].VolumeNameLen > 0 && !g_funcs[idx].VolumeRO && rc == 0 {
+        let _ = VolDetachFromWorkspace(cluster_dir, active_aid[0..active_aid_n], g_funcs[idx].VolumeName[0..g_funcs[idx].VolumeNameLen], g_funcs[idx].VolumeMount[0..g_funcs[idx].VolumeMountLen], false, now_ms)
+    }
+    g_funcs[idx].ActiveConcurrency = g_funcs[idx].ActiveConcurrency - 1
+    if g_funcs[idx].ActiveConcurrency < 0 { g_funcs[idx].ActiveConcurrency = 0 }
+
+    let end_ms = (clock.wall_ns() / 1000000u64) as i64
+    *dur_ms_out = end_ms - start_ms
+    if *dur_ms_out < 1i64 { *dur_ms_out = 1i64 }
+    let eff_cold = was_cold || woke
+    *cold_out = eff_cold
+    if eff_cold { g_funcs[idx].ColdStarts = g_funcs[idx].ColdStarts + 1u64 }
+    g_funcs[idx].InvocationsTotal = g_funcs[idx].InvocationsTotal + 1u64
+    g_funcs[idx].Revs[ridx].Invocations = g_funcs[idx].Revs[ridx].Invocations + 1u64
+    g_funcs[idx].LastInvokeMs = now_ms
+    if rc != 0 { g_funcs[idx].ErrorsTotal = g_funcs[idx].ErrorsTotal + 1u64 }
+    else { g_funcs[idx].TotalSpentMicros = g_funcs[idx].TotalSpentMicros + g_funcs[idx].CostMicros }
+    let _ = SaveFunctions(cluster_dir)
+    return rc
+}
+
+// TickFunctions suspends idle actors for functions whose scale gate returns 0.
+func TickFunctions(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
+    var dirty = false
+    for i in 0usize..MAX_FUNCTIONS {
+        if !g_funcs[i].InUse { continue }
+        let idle_ms = now_ms - g_funcs[i].LastInvokeMs
+        let desired = FnScaleGate(g_funcs[i].MinScale, g_funcs[i].MaxScale, g_funcs[i].ActiveConcurrency, idle_ms, g_funcs[i].IdleTimeoutMs)
+        if desired != 0 { continue }
+        for r in 0usize..g_funcs[i].RevCount {
+            var svc_b: [128]u8
+            let svc_n = fn_svc_name(g_funcs[i].Name[0..g_funcs[i].NameLen], g_funcs[i].Revs[r].RevID[0..g_funcs[i].Revs[r].RevIDLen], svc_b[0..128])
+            var rows: [16]u32
+            let acnt = storage.TblSelectEq(t.Actors, 1, svc_b[0..svc_n], rows[0..16])
+            for j in 0u32..acnt {
+                let arow = rows[j as usize] as i32
+                var st_b: [32]u8
+                let st_n = storage.TblGetCell(arow, 3, st_b[0..32])
+                if !c_eq(st_b[0..st_n], b"active") { continue }
+                var aid_b: [128]u8
+                let aid_n = storage.TblGetCell(arow, 0, aid_b[0..128])
+                var dig: [64]u8
+                let _ = SuspendActor(cluster_dir, t, aid_b[0..aid_n], now_ms, dig[0..64])
+                dirty = true
+            }
+        }
+    }
+    return dirty
+}
+
+func FnDelete(cluster_dir: str, t: &mut Tables, name: []u8, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
+    let idx_i = FnFind(name)
+    if idx_i < 0 { return false }
+    let idx = idx_i as usize
+    for r in 0usize..g_funcs[idx].RevCount {
+        var svc_b: [128]u8
+        let svc_n = fn_svc_name(name, g_funcs[idx].Revs[r].RevID[0..g_funcs[idx].Revs[r].RevIDLen], svc_b[0..128])
+        var rows: [16]u32
+        let acnt = storage.TblSelectEq(t.Actors, 1, svc_b[0..svc_n], rows[0..16])
+        for j in 0u32..acnt {
+            let arow = rows[j as usize] as i32
+            var aid_b: [128]u8
+            let aid_n = storage.TblGetCell(arow, 0, aid_b[0..128])
+            ReleaseJobActor(cluster_dir, t, aid_b[0..aid_n], b"", now_ms)
+        }
+    }
+    var route_b: [96]u8
+    var rp = c_copy(route_b[0..96], b"/fn/")
+    rp = rp + c_copy(route_b[rp..96], name)
+    let _ = IngressRouteDeleteGlobal(route_b[0..rp])
+    g_funcs[idx].InUse = false
+    g_funcs[idx].NameLen = 0
+    g_funcs[idx].RevCount = 0
+    let _ = EmitClusterEvent(now_ms, b"fn.deleted", name, b"")
+    return SaveFunctions(cluster_dir)
+}

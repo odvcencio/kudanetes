@@ -804,7 +804,10 @@ func FedDispatchJob(
     }
 
     g_fed_dispatches_total = g_fed_dispatches_total + 1u64
-    if st >= 200 && st < 300 {
+    let remote_st = j_str(g_fed_resp_buf[0..rn], b"status")
+    let remote_ok = st >= 200 && st < 300 && (remote_st.len == 0 || c_eq(remote_st, b"ok"))
+    var out_st = st
+    if remote_ok {
         let spent = j_i64(g_fed_resp_buf[0..rn], b"spent_micros", 0i64)
         g_fed_peers[idx].DispatchesOk = g_fed_peers[idx].DispatchesOk + 1u64
         if spent > 0i64 {
@@ -814,6 +817,10 @@ func FedDispatchJob(
         let _ = EmitClusterEvent(now_ms, b"fed.job_settled", g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen], fmt_i64(spent, nb[0..32]))
     } else {
         g_fed_peers[idx].DispatchesErr = g_fed_peers[idx].DispatchesErr + 1u64
+        let _ = EmitClusterEvent(now_ms, b"fed.job_failed", g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen], remote_st)
+        if out_st >= 200 && out_st < 300 {
+            out_st = 422i32
+        }
     }
     if cluster_dir.len > 0 {
         let _ = SaveFedPeers(cluster_dir)
@@ -823,7 +830,7 @@ func FedDispatchJob(
         let cp_n = c_copy(out_json, g_fed_resp_buf[0..rn])
         *out_len = cp_n
         if cp_n < out_json.len { out_json[cp_n] = 0u8 }
-        return st
+        return out_st
     }
     fed_write_err(out_json, out_len, b"", b"federated peer call failed", escrow, 0i64)
     return 502i32

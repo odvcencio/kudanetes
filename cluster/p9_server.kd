@@ -64,6 +64,14 @@ const (
     P9N_FED_PEERS: u8 = 50
     P9N_FED_CAPACITY: u8 = 51
     P9N_FED_CTL: u8 = 52
+    P9N_FN_DIR: u8 = 53
+    P9N_FN_LIST: u8 = 54
+    P9N_VOL_DIR: u8 = 55
+    P9N_VOL_LIST: u8 = 56
+    P9N_MESH_DIR: u8 = 57
+    P9N_MESH_SERVICES: u8 = 58
+    P9N_GPU_DIR: u8 = 59
+    P9N_GPU_STATUS: u8 = 60
 
     P9_JOB_SLOTS: usize = 16
     P9_FACTOTUM_SLOTS: usize = 32
@@ -210,7 +218,11 @@ func p9_is_dir_kind(kind: u8) -> bool {
         kind == P9N_NET_EGRESS_SLOT_DIR ||
         kind == P9N_INGRESS_DIR ||
         kind == P9N_CA_DIR ||
-        kind == P9N_FED_DIR
+        kind == P9N_FED_DIR ||
+        kind == P9N_FN_DIR ||
+        kind == P9N_VOL_DIR ||
+        kind == P9N_MESH_DIR ||
+        kind == P9N_GPU_DIR
 }
 
 func p9_is_writable_kind(kind: u8) -> bool {
@@ -395,6 +407,10 @@ func p9_resolve_one(t: &Tables, s0: []u8) -> u8 {
     if c_eq(s0, b"ingress") { return P9N_INGRESS_DIR }
     if c_eq(s0, b"ca") { return P9N_CA_DIR }
     if c_eq(s0, b"fed") { return P9N_FED_DIR }
+    if c_eq(s0, b"fn") { return P9N_FN_DIR }
+    if c_eq(s0, b"vol") { return P9N_VOL_DIR }
+    if c_eq(s0, b"mesh") { return P9N_MESH_DIR }
+    if c_eq(s0, b"gpu") { return P9N_GPU_DIR }
     return 0u8
 }
 
@@ -445,6 +461,10 @@ func p9_resolve_two(t: &Tables, s0: []u8, s1: []u8) -> u8 {
         if c_eq(s1, b"ctl") { return P9N_FED_CTL }
         return 0u8
     }
+    if c_eq(s0, b"fn") && c_eq(s1, b"list") { return P9N_FN_LIST }
+    if c_eq(s0, b"vol") && c_eq(s1, b"list") { return P9N_VOL_LIST }
+    if c_eq(s0, b"mesh") && c_eq(s1, b"services") { return P9N_MESH_SERVICES }
+    if c_eq(s0, b"gpu") && c_eq(s1, b"status") { return P9N_GPU_STATUS }
     return 0u8
 }
 
@@ -824,6 +844,18 @@ func p9_read_file_content(
     if kind == P9N_NET_EGRESS_CTL && nseg == 4 {
         return c_copy(dst, b"METHOD URL [gw=<name>]\n") as i64
     }
+    if kind == P9N_FN_LIST {
+        return FnWriteListJSON(dst) as i64
+    }
+    if kind == P9N_VOL_LIST {
+        return VolWriteListJSON(dst) as i64
+    }
+    if kind == P9N_MESH_SERVICES {
+        return SvcMeshWriteListJSON(dst) as i64
+    }
+    if kind == P9N_GPU_STATUS {
+        return WriteGpusJSON(0i64, dst) as i64
+    }
     if kind == P9N_ACTOR_WS_FILE && nseg >= 4 {
         let hp = p9_actor_ws_host_path(cluster_dir, g_p9_segs[1][0..g_p9_seg_lens[1]], nseg, g_p9_ws_p2[0..512])
         if hp.len == 0 || !fs.exists(hp) { return -2 }
@@ -872,8 +904,8 @@ func p9_fill_dirents(
     var pos = 0usize
     var idx = 0usize
     if kind == P9N_ROOT {
-        var names: [14]str
-        var kinds: [14]u8
+        var names: [18]str
+        var kinds: [18]u8
         names[0] = "ctl"; kinds[0] = P9N_CTL
         names[1] = "status"; kinds[1] = P9N_STATUS
         names[2] = "events"; kinds[2] = P9N_EVENTS
@@ -888,7 +920,11 @@ func p9_fill_dirents(
         names[11] = "ingress"; kinds[11] = P9N_INGRESS_DIR
         names[12] = "ca"; kinds[12] = P9N_CA_DIR
         names[13] = "fed"; kinds[13] = P9N_FED_DIR
-        for i in 0usize..14 {
+        names[14] = "fn"; kinds[14] = P9N_FN_DIR
+        names[15] = "vol"; kinds[15] = P9N_VOL_DIR
+        names[16] = "mesh"; kinds[16] = P9N_MESH_DIR
+        names[17] = "gpu"; kinds[17] = P9N_GPU_DIR
+        for i in 0usize..18 {
             if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, kinds[i], path, names[i].as_bytes()) {
                 return pos
             }
@@ -1084,6 +1120,22 @@ func p9_fill_dirents(
         if !p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FED_CAPACITY, path, b"capacity") { return pos }
         idx = idx + 1
         let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FED_CTL, path, b"ctl")
+        return pos
+    }
+    if kind == P9N_FN_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_FN_LIST, path, b"list")
+        return pos
+    }
+    if kind == P9N_VOL_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_VOL_LIST, path, b"list")
+        return pos
+    }
+    if kind == P9N_MESH_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_MESH_SERVICES, path, b"services")
+        return pos
+    }
+    if kind == P9N_GPU_DIR {
+        let _ = p9_append_entry(dst, &mut pos, idx, start_off, max_bytes, P9N_GPU_STATUS, path, b"status")
         return pos
     }
     return 0
