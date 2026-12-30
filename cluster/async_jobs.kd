@@ -344,7 +344,10 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
     AppendJobExtraEnv(&g_async_jobs[slot_idx].Job, sec_envs[0..25], &mut sec_n)
     var gpu_env_b: [96]u8
     if g_async_jobs[slot_idx].GpuLeased && g_async_jobs[slot_idx].GpuDevsLen > 0 && sec_n < 25 {
-        let _ = GpuBindStepActor(base_id[0..base_n], child_copy[0..child_n])
+        if !GpuBindStepActor(base_id[0..base_n], child_copy[0..child_n]) {
+            terminate_branch_actor(cluster_dir, t, child_copy[0..child_n], nid_b[0..nid_n], naddr_b[0..naddr_n], is_rem, false)
+            return false
+        }
         var gp = c_copy(gpu_env_b[0..96], b"CUDA_VISIBLE_DEVICES=")
         gp = gp + c_copy(gpu_env_b[gp..96], g_async_jobs[slot_idx].GpuDevs[0..g_async_jobs[slot_idx].GpuDevsLen])
         sec_envs[sec_n] = str.from_bytes(gpu_env_b[0..gp])

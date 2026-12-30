@@ -6,6 +6,7 @@ import (
     kudanetes.cluster
     std.crypto
     std.factotum
+    std.fs as stdfs
     std.http
     std.json
     std.mesh
@@ -1525,6 +1526,138 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     ro_vol.InUse = true
     ro_vol.ReadOnlyDefault = true
     if cluster.VolAclGate(&ro_vol, b"k8d-admin", true, true) { return 1499 }
+
+    // Astra Round-2 FINDING-001: Recursive volume delete removes nested dirs before reuse.
+    let vdel_dir = "/tmp/k8d_unit_vdel"
+    let _ = stdfs.RemoveAll(vdel_dir)
+    let _ = fs.mkdir_all(vdel_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vdel_dir, b"vdel1", b"alice", false, 0i64, 1000i64) { return 1500 }
+    if !cluster.VolPutFile(vdel_dir, b"vdel1", b"sub/deep/secret.txt", b"alice-data", 1001i64) { return 1501 }
+    if !cluster.VolDelete(vdel_dir, b"vdel1") { return 1502 }
+    if !cluster.VolCreate(vdel_dir, b"vdel1", b"bob", false, 0i64, 1002i64) { return 1503 }
+    var vdel_out: [64]u8
+    if cluster.VolGetFile(vdel_dir, b"vdel1", b"sub/deep/secret.txt", vdel_out[0..64]) >= 0 { return 1504 }
+
+    // Astra Round-2 FINDING-003: K8s CronJob translates supported schedules & fails closed on unsupported/empty.
+    var imp_b: [8192]u8
+    let cron_y1 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-5m\nspec:\n  schedule: \"*/5 * * * *\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            command: [\"/bin/echo\", \"tick\"]"
+    let cy1 = cluster.K8sImportYAML(cron_y1, imp_b[0..8192])
+    if cy1 == 0 || !cluster.BytesHasSub(imp_b[0..cy1], b"\"interval_ms\":300000") || !cluster.BytesHasSub(imp_b[0..cy1], b"\"argv\":[\"/bin/echo\",\"tick\"]") { return 1505 }
+    let cron_y2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-hr\nspec:\n  schedule: \"@hourly\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n          - name: c\n            command: [\"/bin/echo\", \"hr\"]"
+    let cy2 = cluster.K8sImportYAML(cron_y2, imp_b[0..8192])
+    if cy2 == 0 || !cluster.BytesHasSub(imp_b[0..cy2], b"\"interval_ms\":3600000") { return 1506 }
+    var ct_imp: cluster.Tables
+    if !cluster.Init(&mut ct_imp) { return 1507 }
+    var cn_b: [128]u8
+    var cn_n = 0usize
+    var c_iv = 0i64
+    let cr_sf = json.Field(imp_b[0..cy1], b"resources")
+    if cr_sf.err != 0 { return 1508 }
+    let cr_r0 = json.ReadValue(imp_b[0..cy1], json.SkipWs(imp_b[0..cy1], cr_sf.val.start + 1))
+    if cr_r0.err != 0 { return 1509 }
+    let cr_obj = imp_b[cr_r0.val.start..cr_r0.val.end]
+    let cr_spec = json.Field(cr_obj, b"spec")
+    if cr_spec.err != 0 { return 1510 }
+    let cr_spec_b = cr_obj[cr_spec.val.start..cr_spec.val.end]
+    if !cluster.CreateCronJobFromJSON(&mut ct_imp, cr_spec_b, cn_b[0..128], &mut cn_n, &mut c_iv) || c_iv != 3600000i64 {
+        return 1511
+    }
+    let cron_bad1 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-bad\nspec:\n  schedule: \"0 9 * * 1-5\"\n"
+    if cluster.K8sImportYAML(cron_bad1, imp_b[0..8192]) != 0 { return 1512 }
+    let cron_bad2 = b"apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: cj-empty\n"
+    if cluster.K8sImportYAML(cron_bad2, imp_b[0..8192]) != 0 { return 1513 }
+
+    // Astra Round-2 FINDING-004: GPU alias reclamation across >16 sequential child actors + fail-closed 65th.
+    cluster.GpuResetForTest()
+    if !cluster.GpuRegisterRealForTest(b"/dev/nvidia0", b"nvidia") { return 1514 }
+    if !cluster.GpuLease(b"gpu-parent", 1i32, 60000i64, 1000i64, gdevs[0..64], &mut gdl) { return 1515 }
+    for seq in 0usize..20usize {
+        var ch_b: [16]u8
+        ch_b[0] = 115u8; ch_b[1] = 45u8
+        ch_b[2] = 48u8 + ((seq / 10usize) as u8)
+        ch_b[3] = 48u8 + ((seq % 10usize) as u8)
+        if !cluster.GpuBindStepActor(b"gpu-parent", ch_b[0..4]) { return 1516 }
+        cluster.GpuUnbindStepActor(ch_b[0..4])
+    }
+    for occ in 0usize..64usize {
+        var ch_b: [16]u8
+        ch_b[0] = 111u8; ch_b[1] = 45u8
+        ch_b[2] = 48u8 + ((occ / 10usize) as u8)
+        ch_b[3] = 48u8 + ((occ % 10usize) as u8)
+        if !cluster.GpuBindStepActor(b"gpu-parent", ch_b[0..4]) { return 1517 }
+    }
+    if cluster.GpuBindStepActor(b"gpu-parent", b"occ-child-64") { return 1518 }
+    let _ = cluster.GpuRelease(b"gpu-parent")
+
+    // Astra Round-2 FINDING-005: VolVerifySyncDigest fail-closed checks.
+    let good_d = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let good_u = b"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    let bad_d = b"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let bad_hx = b"zzzz456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    if cluster.VolVerifySyncDigest(b"", good_d) { return 1519 }
+    if cluster.VolVerifySyncDigest(good_d[0..63], good_d) { return 1520 }
+    if cluster.VolVerifySyncDigest(bad_hx, good_d) { return 1521 }
+    if cluster.VolVerifySyncDigest(bad_d, good_d) { return 1522 }
+    if !cluster.VolVerifySyncDigest(good_d, good_d) { return 1523 }
+    if !cluster.VolVerifySyncDigest(good_u, good_d) { return 1524 }
+
+    // Astra Round-2 FINDING-006: 48-byte, 49-byte, and 63-byte snapshot IDs survive Save/Load/Clone; 64 rejected.
+    let vsnap_dir = "/tmp/k8d_unit_vsnap"
+    let _ = stdfs.RemoveAll(vsnap_dir)
+    let _ = fs.mkdir_all(vsnap_dir)
+    cluster.VolResetAll()
+    if !cluster.VolCreate(vsnap_dir, b"vsnap", b"alice", false, 0i64, 1000i64) { return 1525 }
+    if !cluster.VolPutFile(vsnap_dir, b"vsnap", b"k.txt", b"snap-ok", 1001i64) { return 1526 }
+    let id48 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+    let id49 = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa12"
+    let id63 = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    let id64 = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb34"
+    var sdig: [64]u8
+    if !cluster.VolSnapshot(vsnap_dir, b"vsnap", id48, 1002i64, sdig[0..64]) { return 1527 }
+    if !cluster.VolSnapshot(vsnap_dir, b"vsnap", id49, 1003i64, sdig[0..64]) { return 1528 }
+    if !cluster.VolSnapshot(vsnap_dir, b"vsnap", id63, 1004i64, sdig[0..64]) { return 1529 }
+    if cluster.VolSnapshot(vsnap_dir, b"vsnap", id64, 1005i64, sdig[0..64]) { return 1530 }
+    if cluster.LoadVolumes(vsnap_dir) != 1 { return 1531 }
+    var vl_json: [4096]u8
+    let vln = cluster.VolWriteListJSON(vl_json[0..4096])
+    if !cluster.BytesHasSub(vl_json[0..vln], id49) || !cluster.BytesHasSub(vl_json[0..vln], id63) { return 1532 }
+    if !cluster.VolClone(vsnap_dir, b"vsnap", id49, b"vsnap-c49", b"alice", 1006i64) { return 1533 }
+    if cluster.VolGetFile(vsnap_dir, b"vsnap-c49", b"k.txt", vdel_out[0..64]) != 7 { return 1534 }
+
+    // Astra Round-2 FINDING-007 & FINDING-008: Canary weight omitted/0/25/100 + failed SaveFunctions rollback.
+    let fn_dir = "/tmp/k8d_unit_fn2"
+    let _ = stdfs.RemoveAll(fn_dir)
+    let _ = fs.mkdir_all(fn_dir)
+    var ft: cluster.Tables
+    if !cluster.Init(&mut ft) { return 1535 }
+    cluster.FnResetAll()
+    var fn_resp: [4096]u8
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"argv\":[\"/bin/echo\",\"r1\"]}", 1000i64, fn_resp[0..4096]) != 0 { return 1536 }
+    var flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r1\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1537 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"canary_weight\":0,\"argv\":[\"/bin/echo\",\"r2\"]}", 1001i64, fn_resp[0..4096]) != 0 { return 1538 }
+    flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r1\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") || !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r2\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":0") { return 1539 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"canary_weight\":25,\"argv\":[\"/bin/echo\",\"r3\"]}", 1002i64, fn_resp[0..4096]) != 0 { return 1540 }
+    flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r2\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":75") || !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r3\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":25") { return 1541 }
+    fn_resp[0] = 0u8
+    if cluster.FnDeploy(fn_dir, &mut ft, b"{\"name\":\"can-fn\",\"canary_weight\":100,\"argv\":[\"/bin/echo\",\"r4\"]}", 1003i64, fn_resp[0..4096]) != 0 { return 1542 }
+    flen_r = 0usize; while flen_r < 4096 && fn_resp[flen_r] != 0u8 { flen_r = flen_r + 1 }
+    if !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r3\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":0") || !cluster.BytesHasSub(fn_resp[0..flen_r], b"\"id\":\"r4\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1543 }
+    // FINDING-008: make <fn_dir>/.k8d/functions.json a directory so WriteFileAtomic fails -> rc == -3 and weights unchanged.
+    let bad_fn_dir = "/tmp/k8d_unit_fn_ro"
+    let _ = stdfs.RemoveAll(bad_fn_dir)
+    let _ = fs.mkdir_all("/tmp/k8d_unit_fn_ro/.k8d/functions.json")
+    fn_resp[0] = 0u8
+    if cluster.FnSetTraffic(bad_fn_dir, b"can-fn", b"{\"r1\":100,\"r2\":0,\"r3\":0,\"r4\":0}", 1004i64, fn_resp[0..4096]) != -3 { return 1544 }
+    var fn_chk: [4096]u8
+    let fcn = cluster.FnWriteListJSON(fn_chk[0..4096])
+    if fcn == 0 || !cluster.BytesHasSub(fn_chk[0..fcn], b"\"id\":\"r4\",\"image\":\"local\",\"isolation\":\"local\",\"weight\":100") { return 1545 }
     return 0
 }
 

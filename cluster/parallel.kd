@@ -467,6 +467,7 @@ func terminate_branch_actor(cluster_dir: str, t: &mut Tables, actor_id: []u8, no
     if !remote {
         EvictActorWorkspace(cluster_dir, actor_id)
     }
+    GpuUnbindStepActor(actor_id)
     let _ = TransitionActor(t, actor_id, b"terminated")
     if node_id.len > 0 { node_adjust_used(t, node_id, -1) }
 }

@@ -12,7 +12,7 @@ const MAX_VOLUMES: usize = 32
 const MAX_VOL_SNAPS: usize = 8
 
 struct VolSnapshotEntry {
-    ID: [48]u8,
+    ID: [64]u8,
     IDLen: usize,
     Digest: [64]u8,
     DigestLen: usize,
@@ -75,6 +75,16 @@ func vol_meta_path(cluster_dir: str, mut dst: []mut u8) -> str {
     var kdir_b: [512]u8
     let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
     return c_join(kdir, "volumes.json", dst)
+}
+
+func vol_root_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
+    var kdir_b: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
+    var p = c_copy(dst, kdir.as_bytes())
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b"volumes/")
+    p = p + c_copy(dst[p..dst.len], name)
+    return str.from_bytes(dst[0..p])
 }
 
 func vol_data_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
@@ -255,7 +265,7 @@ func LoadVolumes(cluster_dir: str) -> usize uses /fs:ro {
                 if sv.err != 0 { break }
                 let sobj = obj[sv.val.start..sv.val.end]
                 let si = g_volumes[slot].SnapCount
-                g_volumes[slot].Snaps[si].IDLen = json_unescape_copy(j_str(sobj, b"id"), g_volumes[slot].Snaps[si].ID[0..48])
+                g_volumes[slot].Snaps[si].IDLen = json_unescape_copy(j_str(sobj, b"id"), g_volumes[slot].Snaps[si].ID[0..64])
                 g_volumes[slot].Snaps[si].DigestLen = json_unescape_copy(j_str(sobj, b"sha256"), g_volumes[slot].Snaps[si].Digest[0..64])
                 g_volumes[slot].Snaps[si].SizeBytes = j_i64(sobj, b"size_bytes", 0i64) as u64
                 g_volumes[slot].Snaps[si].CreatedMs = j_i64(sobj, b"created_ms", 0i64)
@@ -297,6 +307,10 @@ func VolCreate(
     g_volumes[idx].SnapCount = 0
     let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
     let sdir = vol_snap_dir(cluster_dir, name, g_vol_path2[0..512])
+    if fs.exists(ddir) && stdfs.RemoveAll(ddir).err != 0 {
+        g_volumes[idx].InUse = false
+        return false
+    }
     if fs.mkdir_all(ddir).err != 0 || fs.mkdir_all(sdir).err != 0 {
         g_volumes[idx].InUse = false
         return false
@@ -387,7 +401,7 @@ func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut d
     let spath = vol_snap_path(cluster_dir, name, snap_id, g_vol_path1[0..512])
     if stdfs.WriteFileAtomic(spath, g_bundle_buf[0..blen]).err != 0 { return false }
     let si = g_volumes[idx].SnapCount
-    g_volumes[idx].Snaps[si].IDLen = c_copy(g_volumes[idx].Snaps[si].ID[0..48], snap_id)
+    g_volumes[idx].Snaps[si].IDLen = c_copy(g_volumes[idx].Snaps[si].ID[0..64], snap_id)
     g_volumes[idx].Snaps[si].DigestLen = c_copy(g_volumes[idx].Snaps[si].Digest[0..64], dig[0..64])
     g_volumes[idx].Snaps[si].SizeBytes = blen as u64
     g_volumes[idx].Snaps[si].CreatedMs = now_ms
@@ -455,6 +469,20 @@ func VolDetachFromWorkspace(cluster_dir: str, actor_id: []u8, vol_name: []u8, mo
 
 // VolSyncFromPeer pulls a snapshot bundle from a federated peer over Hybrid PQ mTLS,
 // verifies its SHA-256 digest matches X-K8d-Volume-Sha256, and materializes it locally.
+func VolVerifySyncDigest(want_sha: []u8, got_sha: []u8) -> bool {
+    if want_sha.len != 64 || got_sha.len != 64 { return false }
+    for i in 0usize..64 {
+        var wc = want_sha[i]
+        if wc >= 65u8 && wc <= 70u8 { wc = wc + 32u8 }
+        let ok_hex = (wc >= 48u8 && wc <= 57u8) || (wc >= 97u8 && wc <= 102u8)
+        if !ok_hex { return false }
+        var gc = got_sha[i]
+        if gc >= 65u8 && gc <= 70u8 { gc = gc + 32u8 }
+        if wc != gc { return false }
+    }
+    return true
+}
+
 func VolSyncFromPeer(
     cluster_dir: str,
     peer_id: []u8,
@@ -509,8 +537,8 @@ func VolSyncFromPeer(
     let _ = sha256_hex(g_vol_sync_resp[0..rn], got_sha[0..64])
     var want_sha: [128]u8
     let wn = HttpLastHeader(b"X-K8d-Volume-Sha256", want_sha[0..128])
-    if wn == 64 && !c_eq(got_sha[0..64], want_sha[0..64]) {
-        *out_len = c_copy(out_json, b"{\"error\":\"volume snapshot sha256 mismatch\"}")
+    if wn != 64 || !VolVerifySyncDigest(want_sha[0..wn], got_sha[0..64]) {
+        *out_len = c_copy(out_json, b"{\"error\":\"missing or invalid volume snapshot sha256\"}")
         return 502i32
     }
     if VolFind(vol_name) < 0 {
@@ -532,7 +560,7 @@ func VolSyncFromPeer(
     let vidx = VolFind(vol_name) as usize
     if g_volumes[vidx].SnapCount < MAX_VOL_SNAPS {
         let si = g_volumes[vidx].SnapCount
-        g_volumes[vidx].Snaps[si].IDLen = c_copy(g_volumes[vidx].Snaps[si].ID[0..48], snap_id)
+        g_volumes[vidx].Snaps[si].IDLen = c_copy(g_volumes[vidx].Snaps[si].ID[0..64], snap_id)
         g_volumes[vidx].Snaps[si].DigestLen = c_copy(g_volumes[vidx].Snaps[si].Digest[0..64], got_sha[0..64])
         g_volumes[vidx].Snaps[si].SizeBytes = rn as u64
         g_volumes[vidx].Snaps[si].CreatedMs = now_ms
@@ -560,13 +588,18 @@ func VolSyncFromPeer(
 func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
     let idx_i = VolFind(name)
     if idx_i < 0 { return false }
-    let ddir = vol_data_dir(cluster_dir, name, g_vol_path1[0..512])
-    unlink_dir_files(ddir)
-    let sdir = vol_snap_dir(cluster_dir, name, g_vol_path2[0..512])
-    unlink_dir_files(sdir)
+    let vroot = vol_root_dir(cluster_dir, name, g_vol_path1[0..512])
+    if fs.exists(vroot) && stdfs.RemoveAll(vroot).err != 0 {
+        return false
+    }
     let idx = idx_i as usize
+    let backup = g_volumes[idx]
     g_volumes[idx].InUse = false
     g_volumes[idx].NameLen = 0
     g_volumes[idx].SnapCount = 0
-    return SaveVolumes(cluster_dir)
+    if !SaveVolumes(cluster_dir) {
+        g_volumes[idx] = backup
+        return false
+    }
+    return true
 }

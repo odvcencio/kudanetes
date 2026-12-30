@@ -66,6 +66,81 @@ func k8s_split_kv(trimmed: []u8, mut key_out: []mut u8, mut key_len: &mut usize,
     return true
 }
 
+func k8s_parse_uint_strict(s: []u8, mut out: &mut i64) -> bool {
+    if s.len == 0 { return false }
+    var acc = 0i64
+    for i in 0usize..s.len {
+        let b = s[i]
+        if b < 48u8 || b > 57u8 { return false }
+        acc = acc * 10i64 + ((b - 48u8) as i64)
+        if acc > 100000000i64 { return false }
+    }
+    *out = acc
+    return true
+}
+
+func k8s_schedule_to_interval_ms(sched: []u8) -> i64 {
+    let s = k8s_trim(sched)
+    if s.len == 0 { return 0i64 }
+    if c_eq(s, b"@hourly") { return 3600000i64 }
+    if c_eq(s, b"@daily") || c_eq(s, b"@midnight") { return 86400000i64 }
+    if c_eq(s, b"@weekly") { return 604800000i64 }
+    if s.len > 7 && c_eq(s[0..7], b"@every ") {
+        let rest = k8s_trim(s[7..s.len])
+        if rest.len < 2 { return 0i64 }
+        let unit = rest[rest.len - 1]
+        var n = 0i64
+        if !k8s_parse_uint_strict(rest[0..rest.len - 1], &mut n) || n <= 0i64 { return 0i64 }
+        if unit == 115u8 { return n * 1000i64 }
+        if unit == 109u8 { return n * 60000i64 }
+        if unit == 104u8 { return n * 3600000i64 }
+        return 0i64
+    }
+    var starts: [6]usize
+    var ends: [6]usize
+    var fcnt = 0usize
+    var i = 0usize
+    while i < s.len {
+        while i < s.len && (s[i] == 32u8 || s[i] == 9u8) { i = i + 1 }
+        if i >= s.len { break }
+        if fcnt >= 6 { return 0i64 }
+        starts[fcnt] = i
+        while i < s.len && s[i] != 32u8 && s[i] != 9u8 { i = i + 1 }
+        ends[fcnt] = i
+        fcnt = fcnt + 1
+    }
+    if fcnt != 5 { return 0i64 }
+    let f0 = s[starts[0]..ends[0]]
+    let f1 = s[starts[1]..ends[1]]
+    let f2 = s[starts[2]..ends[2]]
+    let f3 = s[starts[3]..ends[3]]
+    let f4 = s[starts[4]..ends[4]]
+    if !c_eq(f2, b"*") || !c_eq(f3, b"*") || !c_eq(f4, b"*") { return 0i64 }
+    if c_eq(f0, b"*") && c_eq(f1, b"*") { return 60000i64 }
+    if f0.len > 2 && f0[0] == 42u8 && f0[1] == 47u8 && c_eq(f1, b"*") {
+        var nm = 0i64
+        if k8s_parse_uint_strict(f0[2..f0.len], &mut nm) && nm >= 1i64 && nm <= 59i64 {
+            return nm * 60000i64
+        }
+        return 0i64
+    }
+    var mm = 0i64
+    if !k8s_parse_uint_strict(f0, &mut mm) || mm < 0i64 || mm > 59i64 { return 0i64 }
+    if c_eq(f1, b"*") { return 3600000i64 }
+    if f1.len > 2 && f1[0] == 42u8 && f1[1] == 47u8 {
+        var nh = 0i64
+        if k8s_parse_uint_strict(f1[2..f1.len], &mut nh) && nh >= 1i64 && nh <= 23i64 {
+            return nh * 3600000i64
+        }
+        return 0i64
+    }
+    var hh = 0i64
+    if k8s_parse_uint_strict(f1, &mut hh) && hh >= 0i64 && hh <= 23i64 {
+        return 86400000i64
+    }
+    return 0i64
+}
+
 func k8s_emit_doc_json(doc: &K8sImportDoc, mut w: &mut json.JsonBuf, mut dst: []mut u8) -> bool {
     if doc.KindLen == 0 { return false }
     var out_kind: []u8 = b"job"
@@ -99,11 +174,26 @@ func k8s_emit_doc_json(doc: &K8sImportDoc, mut w: &mut json.JsonBuf, mut dst: []
         }
         json.ArrEnd(w, dst)
     } else if c_eq(out_kind, b"cron") {
+        let iv_ms = k8s_schedule_to_interval_ms(doc.Schedule[0..doc.ScheduleLen])
+        if iv_ms <= 0i64 { return false }
         json.Key(w, dst, b"name")
         json.StrVal(w, dst, name)
         json.Key(w, dst, b"schedule")
-        if doc.ScheduleLen > 0 { json.StrVal(w, dst, doc.Schedule[0..doc.ScheduleLen]) }
-        else { json.StrVal(w, dst, b"0 * * * *") }
+        json.StrVal(w, dst, doc.Schedule[0..doc.ScheduleLen])
+        json.Key(w, dst, b"interval_ms")
+        json.I64Val(w, dst, iv_ms)
+        json.Key(w, dst, b"every_seconds")
+        json.I64Val(w, dst, iv_ms / 1000i64)
+        json.Key(w, dst, b"argv")
+        json.ArrBegin(w, dst)
+        if doc.ArgvCount > 0 {
+            for i in 0usize..doc.ArgvCount {
+                json.StrVal(w, dst, doc.Argv[i][0..doc.ArgvLens[i]])
+            }
+        } else {
+            json.StrVal(w, dst, b"/bin/true")
+        }
+        json.ArrEnd(w, dst)
         json.Key(w, dst, b"job")
         json.ObjBegin(w, dst)
         json.Key(w, dst, b"name")
@@ -319,6 +409,8 @@ func K8sImportYAML(yaml_bytes: []u8, mut out_json: []mut u8) -> usize {
                 k8s_parse_doc(yaml_bytes[doc_start..pos], &mut g_k8s_doc)
                 if k8s_emit_doc_json(&g_k8s_doc, &mut w, out_json) {
                     count = count + 1i64
+                } else if g_k8s_doc.KindLen > 0 && c_eq(g_k8s_doc.Kind[0..g_k8s_doc.KindLen], b"CronJob") {
+                    return 0
                 }
             }
             pos = line_end + 1
@@ -331,6 +423,8 @@ func K8sImportYAML(yaml_bytes: []u8, mut out_json: []mut u8) -> usize {
         k8s_parse_doc(yaml_bytes[doc_start..yaml_bytes.len], &mut g_k8s_doc)
         if k8s_emit_doc_json(&g_k8s_doc, &mut w, out_json) {
             count = count + 1i64
+        } else if g_k8s_doc.KindLen > 0 && c_eq(g_k8s_doc.Kind[0..g_k8s_doc.KindLen], b"CronJob") {
+            return 0
         }
     }
 

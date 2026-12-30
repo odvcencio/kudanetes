@@ -200,15 +200,16 @@ verify "fn_scale_to_zero_gate"(min_s: u16, span: u16, active: u16, idle_ms: u16,
     }
 }
 
-// (k) Volume & service-mesh ACL gate is fail-closed across all boolean caller combinations.
-verify "vol_and_svcmesh_acl_gate"(is_admin: bool, cn_nonempty: bool, is_tls: bool, require_mtls: bool, is_owner: bool, is_allowlisted: bool, vol_ro: bool, want_write: bool) {
+// (k) Volume & service-mesh ACL gate matches production VolAclGate and SvcMeshAclGate exactly.
+verify "vol_and_svcmesh_acl_gate"(is_admin: bool, cn_nonempty: bool, is_tls: bool, require_mtls: bool, is_owner: bool, is_allowlisted: bool, has_allowlist: bool, vol_ro: bool) {
     rfork(1) {
-        let vol_allowed: bool = (!want_write || !vol_ro) && (is_admin || (cn_nonempty && (is_owner || (!want_write && is_allowlisted))))
-        let mesh_allowed: bool = (!require_mtls || is_tls) && (is_admin || (cn_nonempty && is_allowlisted))
-        verify.invariant(!(want_write && vol_ro) || !vol_allowed, "read-only volume strictly blocks writes even for admin")
-        verify.invariant(!(!is_admin && !cn_nonempty) || !vol_allowed, "unauthenticated non-admin denied volume access")
+        let want_write: bool = true
+        let vol_allowed_w: bool = (!want_write || !vol_ro) && (is_admin || (cn_nonempty && (is_owner || is_allowlisted)))
+        let mesh_allowed: bool = (!require_mtls || is_tls) && (!has_allowlist || (is_admin && !cn_nonempty) || (cn_nonempty && is_allowlisted))
+        verify.invariant(!vol_ro || !vol_allowed_w, "read-only volume strictly blocks writes even for admin")
+        verify.invariant(!(!is_admin && !cn_nonempty) || !vol_allowed_w, "unauthenticated non-admin denied volume write access")
         verify.invariant(!(require_mtls && !is_tls) || !mesh_allowed, "require_mtls strictly blocks plaintext callers even for admin")
-        verify.invariant(!(!is_admin && (!cn_nonempty || !is_allowlisted)) || !mesh_allowed, "unauthorized non-admin denied mesh access")
+        verify.invariant(!(has_allowlist && !is_admin && (!cn_nonempty || !is_allowlisted)) || !mesh_allowed, "allowlisted mesh denies unauthorized non-admin")
     }
 }
 

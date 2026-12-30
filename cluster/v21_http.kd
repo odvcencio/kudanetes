@@ -92,6 +92,8 @@ func v21_handle_functions(
                 let _ = gw_send_json(conn, 200, b"", g_http_resp[0..plen])
             } else if rc == -1 {
                 let _ = gw_send_json(conn, 404, b"", g_http_resp[0..plen])
+            } else if rc == -3 {
+                let _ = gw_send_json(conn, 500, b"", g_http_resp[0..plen])
             } else {
                 let _ = gw_send_json(conn, 400, b"", g_http_resp[0..plen])
             }
@@ -197,7 +199,10 @@ func v21_handle_volumes(
             let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden\"}")
             return true
         }
-        let _ = VolDelete(cluster_dir, vname)
+        if !VolDelete(cluster_dir, vname) {
+            let _ = gw_send_json(conn, 500, b"", b"{\"error\":\"failed to delete volume\"}")
+            return true
+        }
         let _ = gw_write_no_content(conn)
         return true
     }
@@ -403,19 +408,25 @@ func v21_handle_mesh_gpu_import(
         var tgt_b: [192]u8
         let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
         let tgt_s = str.from_bytes(tgt_b[0..tgt_n])
-        var host_s = tgt_s
-        var path_s: []u8 = b"/"
-        if str.starts_with(host_s, "https://") { host_s = str.slice(host_s, 8, host_s.len) }
-        else if str.starts_with(host_s, "http://") { host_s = str.slice(host_s, 7, host_s.len) }
-        let hb = host_s.as_bytes()
+        let is_https = str.starts_with(tgt_s, "https://")
+        let is_http = str.starts_with(tgt_s, "http://")
+        var scheme_len = 0usize
+        if is_https { scheme_len = 8 }
+        else if is_http { scheme_len = 7 }
         var sl = -1i64
-        for hi in 0usize..hb.len { if hb[hi] == 47u8 { sl = hi as i64; break } }
-        if sl > 0 {
-            path_s = hb[sl as usize..hb.len]
-            host_s = str.from_bytes(hb[0..sl as usize])
+        for hi in scheme_len..tgt_n { if tgt_b[hi] == 47u8 { sl = hi as i64; break } }
+        var path_s: []u8 = b"/"
+        var auth_end = tgt_n
+        if sl > (scheme_len as i64) {
+            path_s = tgt_b[sl as usize..tgt_n]
+            auth_end = sl as usize
+        }
+        var dial_addr = str.from_bytes(tgt_b[scheme_len..auth_end])
+        if is_https {
+            dial_addr = str.from_bytes(tgt_b[0..auth_end])
         }
         var hst = 0i32
-        let hrn = HttpCallWithHeadersTimeout(host_s, b"POST", path_s, b"", b"application/json", b"", req.body, g_v21_out[0..g_v21_out.len], &mut hst, 15000u32)
+        let hrn = HttpCallWithHeadersTimeout(dial_addr, b"POST", path_s, b"", b"application/json", b"", req.body, g_v21_out[0..g_v21_out.len], &mut hst, 15000u32)
         if hst >= 200 && hst < 300 {
             g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
             let _ = SaveSvcMesh(cluster_dir)

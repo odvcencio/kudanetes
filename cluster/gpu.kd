@@ -24,8 +24,8 @@ struct GpuDevice {
     Simulated: bool,
     LeasedTo: [128]u8,
     LeasedToLen: usize,
-    StepAliases: [16][128]u8,
-    StepAliasLens: [16]usize,
+    StepAliases: [64][128]u8,
+    StepAliasLens: [64]usize,
     StepAliasCount: usize,
     LeaseExpiresMs: i64,
     RateMicrosPerSec: i64,
@@ -278,6 +278,29 @@ func GpuLease(
     return true
 }
 
+// GpuUnbindStepActor removes a terminated child step actor alias from all GPU devices.
+func GpuUnbindStepActor(step_actor_id: []u8) {
+    if step_actor_id.len == 0 { return }
+    for i in 0usize..MAX_GPU_DEVICES {
+        if !g_gpus[i].InUse { continue }
+        var j = 0usize
+        while j < g_gpus[i].StepAliasCount {
+            if c_eq(g_gpus[i].StepAliases[j][0..g_gpus[i].StepAliasLens[j]], step_actor_id) {
+                let last = g_gpus[i].StepAliasCount - 1
+                if j != last {
+                    var tmp_a: [128]u8
+                    let tn = c_copy(tmp_a[0..128], g_gpus[i].StepAliases[last][0..g_gpus[i].StepAliasLens[last]])
+                    g_gpus[i].StepAliasLens[j] = c_copy(g_gpus[i].StepAliases[j][0..128], tmp_a[0..tn])
+                }
+                g_gpus[i].StepAliasLens[last] = 0
+                g_gpus[i].StepAliasCount = last
+            } else {
+                j = j + 1
+            }
+        }
+    }
+}
+
 // GpuBindStepActor authorizes an async child step actor to receive the parent's leased GPU devices.
 func GpuBindStepActor(parent_actor_id: []u8, step_actor_id: []u8) -> bool {
     if parent_actor_id.len == 0 || step_actor_id.len == 0 { return false }
@@ -292,7 +315,11 @@ func GpuBindStepActor(parent_actor_id: []u8, step_actor_id: []u8) -> bool {
                 break
             }
         }
-        if !exists && g_gpus[i].StepAliasCount < 16 {
+        if !exists {
+            if g_gpus[i].StepAliasCount >= 64 {
+                GpuUnbindStepActor(step_actor_id)
+                return false
+            }
             let ai = g_gpus[i].StepAliasCount
             g_gpus[i].StepAliasLens[ai] = c_copy(g_gpus[i].StepAliases[ai][0..128], step_actor_id)
             g_gpus[i].StepAliasCount = ai + 1
