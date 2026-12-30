@@ -820,6 +820,7 @@ func ExecInActorWithSecrets(
             var finished = false
             while attempts < 6000 {
                 let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
+                let _ = LeasePumpAll(t, (clock.wall_ns() / 1000000u64) as i64)
                 if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
                     eff_rc = rc
                     finished = true
@@ -847,6 +848,7 @@ func ExecInActorWithSecrets(
             var finished = false
             while attempts < 6000 {
                 let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
+                let _ = LeasePumpAll(t, (clock.wall_ns() / 1000000u64) as i64)
                 if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
                     eff_rc = rc
                     finished = true

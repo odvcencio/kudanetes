@@ -1,4 +1,4 @@
-// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.15.0.
+// Pure-Kuda end-to-end integration test suite for standalone Kudanetes (k8d) v0.16.0.
 // Zero Python, zero shell scripts, zero /usr/bin/tar, zero /usr/bin/curl.
 pkg main
 
@@ -431,7 +431,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.15.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.16.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -776,7 +776,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.15.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.16.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2476,6 +2476,150 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     p9_cat[2] = "/net/egress/0/resp"
     if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"HTTP 200") || !b_has(g_e2e_out[0..out_n], b"\"ok\":true") {
         kill_all_bg(); eprintln("FAIL: /net/egress/0/resp allow: {}", str.from_bytes(g_e2e_out[0..out_n])); return 353
+    }
+
+    // 29. v0.16.0: Real Vault Mode (init/encrypt-at-rest/seal/503/unseal),
+    //     versioned secret rotate + Transit encrypt/decrypt(old v1)/rewrap(v2),
+    //     and zero-downtime service rollout (`k8d rollout <svc> --image <new_img>`).
+    let v_dir = "/tmp/k8d_e2e_vault"
+    let v_http = "127.0.0.1:19495"
+    let _ = fs.mkdir_all(v_dir)
+    fs.unlink("/tmp/k8d_e2e_vault/.k8d/vault.json")
+    fs.unlink("/tmp/k8d_e2e_vault/.k8d/secret_versions.json")
+    fs.unlink("/tmp/k8d_e2e_vault/.eusocia/cluster/state.tbs1")
+    var v_srv_args: [8]str
+    v_srv_args[0] = k8d; v_srv_args[1] = "server"; v_srv_args[2] = "--dir"; v_srv_args[3] = v_dir
+    v_srv_args[4] = "--listen"; v_srv_args[5] = v_http; v_srv_args[6] = "--token"; v_srv_args[7] = "v-e2e-tok"
+    if !spawn_bg("/tmp/k8d_e2e_vault.pid", v_srv_args[0..8]) || !wait_http(v_http, b"/healthz", 8000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: vault e2e server failed"); return 360
+    }
+    // Store plaintext secret before vault init.
+    if http_post(v_http, b"/api/v1/secrets", b"v-e2e-tok", b"", b"{\"name\":\"ROT_KEY\",\"namespace\":\"default\",\"value\":\"v1-top-secret-key-99\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: vault pre-init secret set"); return 361
+    }
+    // Initialize vault with 3 shares, threshold 2.
+    var vi_cmd: [11]str
+    vi_cmd[0] = "vault"; vi_cmd[1] = "init"; vi_cmd[2] = "--shares"; vi_cmd[3] = "3"
+    vi_cmd[4] = "--threshold"; vi_cmd[5] = "2"; vi_cmd[6] = "--server"; vi_cmd[7] = v_http
+    vi_cmd[8] = "--token"; vi_cmd[9] = "v-e2e-tok"; vi_cmd[10] = "--json"
+    if run_bin(k8d, vi_cmd[0..11], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"unseal_shares") {
+        kill_all_bg(); eprintln("FAIL: k8d vault init: {}", str.from_bytes(g_e2e_out[0..out_n])); return 362
+    }
+    // Parse 3 unseal shares.
+    var vsh: [3][80]u8
+    var vsh_l: [3]usize
+    let vsf = json.Field(g_e2e_out[0..out_n], b"unseal_shares")
+    if vsf.err != 0 { kill_all_bg(); eprintln("FAIL: parse unseal_shares"); return 363 }
+    var vsp = json.SkipWs(g_e2e_out[0..out_n], vsf.val.start + 1)
+    for si in 0usize..3 {
+        if g_e2e_out[vsp] == 44u8 { vsp = json.SkipWs(g_e2e_out[0..out_n], vsp + 1) }
+        let vv = json.ReadValue(g_e2e_out[0..out_n], vsp)
+        if vv.err != 0 { kill_all_bg(); eprintln("FAIL: read share"); return 364 }
+        var sl = 0usize
+        for k in vv.val.start + 1..vv.val.end - 1 {
+            if sl < 80 { vsh[si][sl] = g_e2e_out[k]; sl = sl + 1 }
+        }
+        vsh_l[si] = sl
+        vsp = json.SkipWs(g_e2e_out[0..out_n], vv.val.end)
+    }
+    // Verify state.tbs1 on disk does NOT contain raw secret plaintext!
+    let vsfd = fs.open_ro("/tmp/k8d_e2e_vault/.eusocia/cluster/state.tbs1") ?? -1i32
+    if vsfd < 0 { kill_all_bg(); eprintln("FAIL: open state.tbs1"); return 365 }
+    let vsgot = fs.pread(vsfd, 0u64, g_e2e_body[0..g_e2e_body.len]) ?? 0usize
+    fs.close(vsfd)
+    if vsgot == 0 || b_has(g_e2e_body[0..vsgot], b"v1-top-secret-key-99") {
+        kill_all_bg(); eprintln("FAIL: raw secret plaintext leaked in state.tbs1!"); return 366
+    }
+    // Transit encrypt under v1.
+    var te_cmd: [11]str
+    te_cmd[0] = "secret"; te_cmd[1] = "transit"; te_cmd[2] = "encrypt"; te_cmd[3] = "ROT_KEY"
+    te_cmd[4] = "hello-transit-e2e"; te_cmd[5] = "--aad"; te_cmd[6] = "ctx1"
+    te_cmd[7] = "--server"; te_cmd[8] = v_http; te_cmd[9] = "--token"; te_cmd[10] = "v-e2e-tok"
+    if run_bin(k8d, te_cmd[0..11], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"vault:v1:") {
+        kill_all_bg(); eprintln("FAIL: transit encrypt v1: {}", str.from_bytes(g_e2e_out[0..out_n])); return 367
+    }
+    var tok_v1: [512]u8
+    var tok_v1_n = out_n
+    while tok_v1_n > 0 && (g_e2e_out[tok_v1_n - 1] == 10u8 || g_e2e_out[tok_v1_n - 1] == 13u8) { tok_v1_n = tok_v1_n - 1 }
+    let _ = b_copy(tok_v1[0..512], g_e2e_out[0..tok_v1_n])
+
+    // Rotate ROT_KEY v1 -> v2.
+    var rot_cmd: [9]str
+    rot_cmd[0] = "secret"; rot_cmd[1] = "rotate"; rot_cmd[2] = "ROT_KEY"; rot_cmd[3] = "v2-rotated-secret-88"
+    rot_cmd[4] = "--server"; rot_cmd[5] = v_http; rot_cmd[6] = "--token"; rot_cmd[7] = "v-e2e-tok"; rot_cmd[8] = "--json"
+    if run_bin(k8d, rot_cmd[0..9], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"version\":2") {
+        kill_all_bg(); eprintln("FAIL: secret rotate v2: {}", str.from_bytes(g_e2e_out[0..out_n])); return 368
+    }
+    // Decrypt old v1 token still succeeds!
+    var td_cmd: [11]str
+    td_cmd[0] = "secret"; td_cmd[1] = "transit"; td_cmd[2] = "decrypt"; td_cmd[3] = "ROT_KEY"
+    td_cmd[4] = str.from_bytes(tok_v1[0..tok_v1_n]); td_cmd[5] = "--aad"; td_cmd[6] = "ctx1"
+    td_cmd[7] = "--server"; td_cmd[8] = v_http; td_cmd[9] = "--token"; td_cmd[10] = "v-e2e-tok"
+    if run_bin(k8d, td_cmd[0..11], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"hello-transit-e2e") {
+        kill_all_bg(); eprintln("FAIL: transit decrypt old v1: {}", str.from_bytes(g_e2e_out[0..out_n])); return 369
+    }
+    // Rewrap produces vault:v2:... and decrypts cleanly!
+    td_cmd[2] = "rewrap"
+    if run_bin(k8d, td_cmd[0..11], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"vault:v2:") {
+        kill_all_bg(); eprintln("FAIL: transit rewrap v2: {}", str.from_bytes(g_e2e_out[0..out_n])); return 370
+    }
+    var tok_v2: [512]u8
+    var tok_v2_n = out_n
+    while tok_v2_n > 0 && (g_e2e_out[tok_v2_n - 1] == 10u8 || g_e2e_out[tok_v2_n - 1] == 13u8) { tok_v2_n = tok_v2_n - 1 }
+    let _ = b_copy(tok_v2[0..512], g_e2e_out[0..tok_v2_n])
+    td_cmd[2] = "decrypt"
+    td_cmd[4] = str.from_bytes(tok_v2[0..tok_v2_n])
+    if run_bin(k8d, td_cmd[0..11], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"hello-transit-e2e") {
+        kill_all_bg(); eprintln("FAIL: transit decrypt v2: {}", str.from_bytes(g_e2e_out[0..out_n])); return 371
+    }
+
+    // Seal vault -> secret & factotum HTTP endpoints MUST return 503!
+    var vs_cmd: [6]str
+    vs_cmd[0] = "vault"; vs_cmd[1] = "seal"; vs_cmd[2] = "--server"; vs_cmd[3] = v_http
+    vs_cmd[4] = "--token"; vs_cmd[5] = "v-e2e-tok"
+    if run_bin(k8d, vs_cmd[0..6], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"sealed\":true") {
+        kill_all_bg(); eprintln("FAIL: k8d vault seal"); return 372
+    }
+    if http_post(v_http, b"/api/v1/factotum/sign", b"v-e2e-tok", b"", b"{\"secret\":\"ROT_KEY\",\"payload\":\"hi\"}", &mut out_n) != 503 {
+        kill_all_bg(); eprintln("FAIL: sealed factotum sign must return 503"); return 373
+    }
+    if http_post(v_http, b"/api/v1/secrets", b"v-e2e-tok", b"", b"{\"name\":\"BLK\",\"value\":\"nope\"}", &mut out_n) != 503 {
+        kill_all_bg(); eprintln("FAIL: sealed secret write must return 503"); return 374
+    }
+    // Unseal with 2 of 3 shares (share 0 and share 2).
+    var vu_cmd: [7]str
+    vu_cmd[0] = "vault"; vu_cmd[1] = "unseal"; vu_cmd[2] = str.from_bytes(vsh[0][0..vsh_l[0]])
+    vu_cmd[3] = "--server"; vu_cmd[4] = v_http; vu_cmd[5] = "--token"; vu_cmd[6] = "v-e2e-tok"
+    if run_bin(k8d, vu_cmd[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"sealed\":true") {
+        kill_all_bg(); eprintln("FAIL: k8d vault unseal share 1"); return 375
+    }
+    vu_cmd[2] = str.from_bytes(vsh[2][0..vsh_l[2]])
+    if run_bin(k8d, vu_cmd[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"sealed\":false") {
+        kill_all_bg(); eprintln("FAIL: k8d vault unseal share 2"); return 376
+    }
+    // Factotum sign succeeds again after unseal!
+    if http_post(v_http, b"/api/v1/factotum/sign", b"v-e2e-tok", b"", b"{\"secret\":\"ROT_KEY\",\"payload\":\"hi\"}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"hmac_sha256") {
+        kill_all_bg(); eprintln("FAIL: factotum sign after unseal"); return 377
+    }
+
+    // Zero-downtime Service rollout via `k8d rollout <svc> --image <new_img>`.
+    let svc_manifest = b"{\"templates\":[{\"name\":\"ro-t\",\"image\":\"local://app:v1\",\"command\":\"/bin/true\",\"pool\":\"default\"}],\"services\":[{\"name\":\"ro-svc\",\"template\":\"ro-t\",\"pool\":\"default\",\"min_scale\":1,\"max_scale\":4,\"port\":8080,\"protocol\":\"http\"}]}"
+    if http_post(v_http, b"/api/v1/apply", b"v-e2e-tok", b"", svc_manifest, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: apply rollout service manifest"); return 378
+    }
+    if http_post(v_http, b"/api/v1/reconcile", b"v-e2e-tok", b"", b"{}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: reconcile before rollout"); return 378
+    }
+    var ro_cmd: [9]str
+    ro_cmd[0] = "rollout"; ro_cmd[1] = "ro-svc"; ro_cmd[2] = "--image"; ro_cmd[3] = "local://app:v2"
+    ro_cmd[4] = "--server"; ro_cmd[5] = v_http; ro_cmd[6] = "--token"; ro_cmd[7] = "v-e2e-tok"; ro_cmd[8] = "--json"
+    if run_bin(k8d, ro_cmd[0..9], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"local://app:v2") || !b_has(g_e2e_out[0..out_n], b"\"replaced\":1") {
+        kill_all_bg(); eprintln("FAIL: k8d rollout: {}", str.from_bytes(g_e2e_out[0..out_n])); return 379
+    }
+    var ro_ev_st = 0i32
+    out_n = cluster.HttpCall(v_http, b"GET", b"/api/v1/events?limit=50", b"v-e2e-tok", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut ro_ev_st)
+    if ro_ev_st != 200 || !b_has(g_e2e_body[0..out_n], b"service.rolled_out") {
+        kill_all_bg(); eprintln("FAIL: service.rolled_out event missing"); return 380
     }
 
     kill_all_bg()

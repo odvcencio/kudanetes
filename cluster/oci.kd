@@ -255,6 +255,48 @@ func PrepareCrunBundle(
         let _ = fs.mkdir_all(sp)
     }
 
+    // Locate optional scoped/cluster factotum.sock and cluster k8d.9p.sock.
+    var fact_src_b: [512]u8
+    var fact_src_n = 0usize
+    var actor_base_b: [512]u8
+    let abase = actor_base_dir(cluster_dir, actor_id, actor_base_b[0..512])
+    var actor_fs_b: [512]u8
+    let actor_fs = c_join(abase, "factotum.sock", actor_fs_b[0..512])
+    if fs.exists(actor_fs) {
+        fact_src_n = c_copy(fact_src_b[0..512], actor_fs.as_bytes())
+    } else {
+        var kd_b: [512]u8
+        let kdir = DeriveK8dDir(cluster_dir, kd_b[0..512])
+        var cl_fs_b: [512]u8
+        let cl_fs = c_join(kdir, "factotum.sock", cl_fs_b[0..512])
+        if fs.exists(cl_fs) {
+            fact_src_n = c_copy(fact_src_b[0..512], cl_fs.as_bytes())
+        }
+    }
+    let has_fact_sock = fact_src_n > 0
+    if has_fact_sock {
+        let fs_mp = c_join(oci_dir, "rootfs/run/k8d/factotum.sock", g_oci_path2[0..512])
+        if !fs.exists(fs_mp) {
+            let _ = fs.write_file(fs_mp, b"")
+        }
+    }
+    var p9_src_b: [512]u8
+    var p9_src_n = 0usize
+    var kd2_b: [512]u8
+    let kdir2 = DeriveK8dDir(cluster_dir, kd2_b[0..512])
+    var cl_p9_b: [512]u8
+    let cl_p9 = c_join(kdir2, "k8d.9p.sock", cl_p9_b[0..512])
+    if fs.exists(cl_p9) {
+        p9_src_n = c_copy(p9_src_b[0..512], cl_p9.as_bytes())
+    }
+    let has_p9_sock = p9_src_n > 0
+    if has_p9_sock {
+        let p9_mp = c_join(oci_dir, "rootfs/run/k8d/k8d.9p.sock", g_oci_path2[0..512])
+        if !fs.exists(p9_mp) {
+            let _ = fs.write_file(p9_mp, b"")
+        }
+    }
+
     var self_exe_b: [512]u8
     let self_exe = os.self_exe(self_exe_b[0..512])
     let has_self_exe = self_exe.len > 0 && fs.exists(self_exe)
@@ -323,6 +365,12 @@ func PrepareCrunBundle(
     json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_CALL=/run/k8d/egress/call")
     if has_self_exe {
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_EGRESS_BIN=/run/k8d/k8d")
+    }
+    if has_fact_sock {
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_FACTOTUM_SOCK=/run/k8d/factotum.sock")
+    }
+    if has_p9_sock {
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"KUDANETES_P9_SOCK=/run/k8d/k8d.9p.sock")
     }
     for i in 0usize..env_extras.len {
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], env_extras[i].as_bytes())
@@ -428,6 +476,40 @@ func PrepareCrunBundle(
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nosuid")
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"nodev")
         json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
+        json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    }
+    if has_fact_sock {
+        var fs_abs_b: [640]u8
+        let fs_abs = abs_path_for_mount(str.from_bytes(fact_src_b[0..fact_src_n]), fs_abs_b[0..640])
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/run/k8d/factotum.sock")
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"bind")
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], fs_abs)
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+        json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rw")
+        json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+    }
+    if has_p9_sock {
+        var p9_abs_b: [640]u8
+        let p9_abs = abs_path_for_mount(str.from_bytes(p9_src_b[0..p9_src_n]), p9_abs_b[0..640])
+        json.ObjBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"destination")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"/run/k8d/k8d.9p.sock")
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"type")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"bind")
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"source")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], p9_abs)
+        json.Key(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"options")
+        json.ArrBegin(&mut w, g_oci_cfg[0..g_oci_cfg.len])
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rbind")
+        json.StrVal(&mut w, g_oci_cfg[0..g_oci_cfg.len], b"rw")
         json.ArrEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
         json.ObjEnd(&mut w, g_oci_cfg[0..g_oci_cfg.len])
     }

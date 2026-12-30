@@ -1,0 +1,601 @@
+// Real Vault Mode: ChaCha20-Poly1305 MEK-wrapped master key with Shamir M-of-N
+// unseal shares, encrypted-at-rest DeltaDB secrets (`v<ver>:enc:...`), and
+// versioned secret history (up to 4 versions per secret).
+// Active MEK lives ONLY in memory while unsealed and is zeroed on seal.
+pkg cluster
+
+import (
+    deltadb.storage
+    std.factotum
+    std.fs as stdfs
+    std.hex
+    std.json
+)
+
+const (
+    VAULT_MAX_SECRETS: usize = 32
+    VAULT_MAX_VERS: usize = 4
+    VAULT_MAX_VAL_WIRE: usize = 1024
+)
+
+var g_vault_init: bool = false
+var g_vault_unsealed: bool = false
+var g_vault_shares_total: u8 = 0u8
+var g_vault_threshold: u8 = 0u8
+var g_vault_progress: usize = 0
+var g_vault_nonce: [12]u8
+var g_vault_wrapped_mek: [48]u8
+var g_vault_mek: [32]u8
+var g_vault_shares_buf: [16][33]u8
+var g_vault_dir: [512]u8
+var g_vault_dir_len: usize = 0
+
+struct SecVerEntry {
+    InUse: bool,
+    Name: [128]u8,
+    NameLen: usize,
+    Namespace: [128]u8,
+    NsLen: usize,
+    Version: u32,
+    Wire: [1024]u8,
+    WireLen: usize,
+    Sha256: [64]u8,
+}
+
+var g_sec_vers: [128]SecVerEntry
+var g_sec_vers_loaded: bool = false
+var g_v_json: [196608]u8
+var g_v_path: [512]u8
+var g_v_tmp: [4096]u8
+var g_v_wire: [4096]u8
+var g_v_scan: [256]u32
+var g_v_name: [128]u8
+var g_v_ns: [128]u8
+var g_v_nonce: [12]u8
+
+func zero_slice(mut buf: []mut u8) {
+    for i in 0usize..buf.len { buf[i] = 0u8 }
+}
+
+// DeriveK8dDir maps "<dir>/.eusocia/cluster" -> "<dir>/.k8d" and any other
+// cluster_dir -> "<cluster_dir>/.k8d".
+func DeriveK8dDir(cluster_dir: str, mut dst: []mut u8) -> str {
+    let cb = cluster_dir.as_bytes()
+    let suffix = b"/.eusocia/cluster"
+    if cb.len > suffix.len {
+        let start = cb.len - suffix.len
+        if c_eq(cb[start..cb.len], suffix) {
+            var p = c_copy(dst, cb[0..start])
+            p = p + c_copy(dst[p..dst.len], b"/.k8d")
+            return str.from_bytes(dst[0..p])
+        }
+    }
+    var p = c_copy(dst, cb)
+    if p > 0 && dst[p - 1] != 47u8 && p < dst.len { dst[p] = 47u8; p = p + 1 }
+    p = p + c_copy(dst[p..dst.len], b".k8d")
+    return str.from_bytes(dst[0..p])
+}
+
+func vault_file_path(cluster_dir: str, rel: str, mut dst: []mut u8) -> str {
+    var kd: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kd[0..512])
+    return c_join(kdir, rel, dst)
+}
+
+func VaultIsInitialized() -> bool {
+    return g_vault_init
+}
+
+func VaultIsSealed() -> bool {
+    return g_vault_init && !g_vault_unsealed
+}
+
+func VaultIsUnsealed() -> bool {
+    return g_vault_init && g_vault_unsealed
+}
+
+// VaultResetMemory wipes all in-memory Vault & version state (for tests / seal).
+func VaultResetMemory() {
+    zero_slice(g_vault_mek[0..32])
+    zero_slice(g_vault_nonce[0..12])
+    zero_slice(g_vault_wrapped_mek[0..48])
+    for i in 0usize..16 {
+        zero_slice(g_vault_shares_buf[i][0..33])
+    }
+    g_vault_init = false
+    g_vault_unsealed = false
+    g_vault_shares_total = 0u8
+    g_vault_threshold = 0u8
+    g_vault_progress = 0
+    g_vault_dir_len = 0
+    for i in 0usize..128 {
+        g_sec_vers[i].InUse = false
+        g_sec_vers[i].NameLen = 0
+        g_sec_vers[i].NsLen = 0
+        g_sec_vers[i].Version = 0u32
+        g_sec_vers[i].WireLen = 0
+        zero_slice(g_sec_vers[i].Wire[0..1024])
+    }
+    g_sec_vers_loaded = false
+}
+
+func IsEncryptedAtRest(val: []u8) -> bool {
+    if val.len < 8 || val[0] != 118u8 { return false }
+    var p = 1usize
+    while p < val.len && val[p] >= 48u8 && val[p] <= 57u8 { p = p + 1 }
+    if p == 1 || p + 5 > val.len { return false }
+    return c_eq(val[p..p + 5], b":enc:")
+}
+
+func vault_encrypt_val(ns: []u8, name: []u8, ver: u32, plain: []u8, mut out_wire: []mut u8) -> usize uses /rand:ro {
+    if !g_vault_unsealed { return 0 }
+    if os.random(g_v_nonce[0..12]).err != 0 { return 0 }
+    let er = factotum.EncryptSecretAtRest(g_vault_mek[0..32], ns, name, ver, g_v_nonce[0..12], plain, out_wire)
+    zero_slice(g_v_nonce[0..12])
+    if er.err != 0 { return 0 }
+    return er.val
+}
+
+func vault_decrypt_val(ns: []u8, name: []u8, stored: []u8, mut out_plain: []mut u8, mut out_ver: &mut u32) -> usize {
+    *out_ver = 1u32
+    if IsEncryptedAtRest(stored) {
+        if !g_vault_unsealed { return 0 }
+        let dr = factotum.DecryptSecretAtRest(g_vault_mek[0..32], ns, name, stored, out_plain, out_ver)
+        if dr.err != 0 { return 0 }
+        return dr.val
+    }
+    if g_vault_init && !g_vault_unsealed { return 0 }
+    return c_copy(out_plain, stored)
+}
+
+func WriteVaultStatusJSON(mut dst: []mut u8) -> usize {
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"initialized")
+    json.BoolVal(&mut w, dst, g_vault_init)
+    json.Key(&mut w, dst, b"sealed")
+    json.BoolVal(&mut w, dst, g_vault_init && !g_vault_unsealed)
+    json.Key(&mut w, dst, b"threshold")
+    json.U64Val(&mut w, dst, g_vault_threshold as u64)
+    json.Key(&mut w, dst, b"shares")
+    json.U64Val(&mut w, dst, g_vault_shares_total as u64)
+    json.Key(&mut w, dst, b"progress")
+    json.U64Val(&mut w, dst, g_vault_progress as u64)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// LoadVaultConfig loads <k8d_dir>/vault.json into memory as SEALED.
+// Returns true if a vault.json was found and parsed.
+func LoadVaultConfig(cluster_dir: str) -> bool uses /fs:ro {
+    g_vault_dir_len = c_copy(g_vault_dir[0..512], cluster_dir.as_bytes())
+    let vpath = vault_file_path(cluster_dir, "vault.json", g_v_path[0..512])
+    if !fs.exists(vpath) {
+        g_vault_init = false
+        g_vault_unsealed = false
+        g_vault_shares_total = 0u8
+        g_vault_threshold = 0u8
+        g_vault_progress = 0
+        return false
+    }
+    let n = read_file_bytes(vpath, g_v_json[0..4096])
+    if n <= 0 { return false }
+    let raw = g_v_json[0..n as usize]
+    let shares = j_i64(raw, b"shares", 0i64)
+    let threshold = j_i64(raw, b"threshold", 0i64)
+    let nhex = j_str(raw, b"nonce_hex")
+    let whex = j_str(raw, b"wrapped_mek_hex")
+    if shares < 2 || shares > 16 || threshold < 2 || threshold > shares { return false }
+    let nr = hex.Decode(nhex, g_vault_nonce[0..12])
+    let wr = hex.Decode(whex, g_vault_wrapped_mek[0..48])
+    if nr.err != 0 || nr.val != 12 || wr.err != 0 || wr.val != 48 { return false }
+    zero_slice(g_vault_mek[0..32])
+    for i in 0usize..16 { zero_slice(g_vault_shares_buf[i][0..33]) }
+    g_vault_init = true
+    g_vault_unsealed = false
+    g_vault_shares_total = shares as u8
+    g_vault_threshold = threshold as u8
+    g_vault_progress = 0
+    return true
+}
+
+func save_vault_config(cluster_dir: str) -> bool uses /fs:rw {
+    var kd: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kd[0..512])
+    let _ = fs.mkdir_all(kdir)
+    let vpath = c_join(kdir, "vault.json", g_v_path[0..512])
+    var nhex: [24]u8
+    var whex: [96]u8
+    let nh = hex.Encode(g_vault_nonce[0..12], nhex[0..24]) ?? 0usize
+    let wh = hex.Encode(g_vault_wrapped_mek[0..48], whex[0..96]) ?? 0usize
+    if nh != 24 || wh != 96 { return false }
+    var w = json.JsonInit(512)
+    json.ObjBegin(&mut w, g_v_json[0..512])
+    json.Key(&mut w, g_v_json[0..512], b"version")
+    json.U64Val(&mut w, g_v_json[0..512], 1u64)
+    json.Key(&mut w, g_v_json[0..512], b"shares")
+    json.U64Val(&mut w, g_v_json[0..512], g_vault_shares_total as u64)
+    json.Key(&mut w, g_v_json[0..512], b"threshold")
+    json.U64Val(&mut w, g_v_json[0..512], g_vault_threshold as u64)
+    json.Key(&mut w, g_v_json[0..512], b"nonce_hex")
+    json.StrVal(&mut w, g_v_json[0..512], nhex[0..24])
+    json.Key(&mut w, g_v_json[0..512], b"wrapped_mek_hex")
+    json.StrVal(&mut w, g_v_json[0..512], whex[0..96])
+    json.ObjEnd(&mut w, g_v_json[0..512])
+    if w.overflow { return false }
+    let wr = stdfs.WriteFileAtomic(vpath, g_v_json[0..w.pos])
+    return wr.err == 0 && wr.val == w.pos
+}
+
+// --- Secret Version History Persistence (<k8d_dir>/secret_versions.json) ---
+
+func sec_ver_find_slot(name: []u8, ver: u32) -> i32 {
+    for i in 0usize..128 {
+        if g_sec_vers[i].InUse && g_sec_vers[i].Version == ver && c_eq(g_sec_vers[i].Name[0..g_sec_vers[i].NameLen], name) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func SecVerLatest(name: []u8) -> u32 {
+    var best = 0u32
+    for i in 0usize..128 {
+        if g_sec_vers[i].InUse && c_eq(g_sec_vers[i].Name[0..g_sec_vers[i].NameLen], name) {
+            if g_sec_vers[i].Version > best { best = g_sec_vers[i].Version }
+        }
+    }
+    return best
+}
+
+func sec_ver_prune(name: []u8) {
+    while true {
+        var cnt = 0usize
+        var oldest_idx = -1i32
+        var oldest_ver = 0xffffffffu32
+        for i in 0usize..128 {
+            if g_sec_vers[i].InUse && c_eq(g_sec_vers[i].Name[0..g_sec_vers[i].NameLen], name) {
+                cnt = cnt + 1
+                if g_sec_vers[i].Version < oldest_ver {
+                    oldest_ver = g_sec_vers[i].Version
+                    oldest_idx = i as i32
+                }
+            }
+        }
+        if cnt <= VAULT_MAX_VERS || oldest_idx < 0 { break }
+        let idx = oldest_idx as usize
+        g_sec_vers[idx].InUse = false
+        g_sec_vers[idx].WireLen = 0
+        zero_slice(g_sec_vers[idx].Wire[0..1024])
+    }
+}
+
+func sec_ver_put_wire(name: []u8, ns: []u8, ver: u32, wire: []u8, sha: []u8) -> bool {
+    if name.len == 0 || wire.len == 0 || wire.len > VAULT_MAX_VAL_WIRE { return false }
+    var slot = sec_ver_find_slot(name, ver)
+    if slot < 0 {
+        for i in 0usize..128 {
+            if !g_sec_vers[i].InUse { slot = i as i32; break }
+        }
+    }
+    if slot < 0 { return false }
+    let idx = slot as usize
+    g_sec_vers[idx].InUse = true
+    g_sec_vers[idx].NameLen = c_copy(g_sec_vers[idx].Name[0..128], name)
+    var eff_ns = ns
+    if eff_ns.len == 0 { eff_ns = b"default" }
+    g_sec_vers[idx].NsLen = c_copy(g_sec_vers[idx].Namespace[0..128], eff_ns)
+    g_sec_vers[idx].Version = ver
+    g_sec_vers[idx].WireLen = c_copy(g_sec_vers[idx].Wire[0..1024], wire)
+    if sha.len == 64 { let _ = c_copy(g_sec_vers[idx].Sha256[0..64], sha) }
+    sec_ver_prune(name)
+    return true
+}
+
+func SecVerDeleteAll(name: []u8) {
+    for i in 0usize..128 {
+        if g_sec_vers[i].InUse && c_eq(g_sec_vers[i].Name[0..g_sec_vers[i].NameLen], name) {
+            g_sec_vers[i].InUse = false
+            g_sec_vers[i].WireLen = 0
+            zero_slice(g_sec_vers[i].Wire[0..1024])
+        }
+    }
+}
+
+func LoadSecretVersions(cluster_dir: str) -> usize uses /fs:ro {
+    for i in 0usize..128 {
+        g_sec_vers[i].InUse = false
+        g_sec_vers[i].WireLen = 0
+        zero_slice(g_sec_vers[i].Wire[0..1024])
+    }
+    let spath = vault_file_path(cluster_dir, "secret_versions.json", g_v_path[0..512])
+    g_sec_vers_loaded = true
+    if !fs.exists(spath) { return 0 }
+    let n = read_file_bytes(spath, g_v_json[0..g_v_json.len])
+    if n <= 0 { return 0 }
+    let raw = g_v_json[0..n as usize]
+    var pos = json.SkipWs(raw, 0)
+    if pos >= raw.len || raw[pos] != 91u8 { return 0 }
+    pos = json.SkipWs(raw, pos + 1)
+    var loaded = 0usize
+    while pos < raw.len && raw[pos] != 93u8 {
+        if raw[pos] == 44u8 { pos = json.SkipWs(raw, pos + 1); continue }
+        let rv = json.ReadValue(raw, pos)
+        if rv.err != 0 { break }
+        let obj = raw[rv.val.start..rv.val.end]
+        pos = json.SkipWs(raw, rv.val.end)
+        let nm = j_str(obj, b"name")
+        let ns = j_str(obj, b"namespace")
+        let ver = j_i64(obj, b"version", 1i64)
+        let val = j_str(obj, b"value")
+        let sha = j_str(obj, b"sha256")
+        var nm_u: [128]u8
+        var ns_u: [128]u8
+        let nmn = json_unescape_copy(nm, nm_u[0..128])
+        let nsn = json_unescape_copy(ns, ns_u[0..128])
+        let vn = json_unescape_copy(val, g_v_wire[0..1024])
+        if nmn > 0 && ver >= 1 && vn > 0 {
+            if sec_ver_put_wire(nm_u[0..nmn], ns_u[0..nsn], ver as u32, g_v_wire[0..vn], sha) {
+                loaded = loaded + 1
+            }
+        }
+        zero_slice(g_v_wire[0..vn])
+    }
+    return loaded
+}
+
+func SaveSecretVersions(cluster_dir: str) -> bool uses /fs:rw {
+    var kd: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, kd[0..512])
+    let _ = fs.mkdir_all(kdir)
+    let spath = c_join(kdir, "secret_versions.json", g_v_path[0..512])
+    var w = json.JsonInit(g_v_json.len)
+    json.ArrBegin(&mut w, g_v_json[0..g_v_json.len])
+    for i in 0usize..128 {
+        if !g_sec_vers[i].InUse { continue }
+        json.ObjBegin(&mut w, g_v_json[0..g_v_json.len])
+        json.Key(&mut w, g_v_json[0..g_v_json.len], b"name")
+        json.StrVal(&mut w, g_v_json[0..g_v_json.len], g_sec_vers[i].Name[0..g_sec_vers[i].NameLen])
+        json.Key(&mut w, g_v_json[0..g_v_json.len], b"namespace")
+        json.StrVal(&mut w, g_v_json[0..g_v_json.len], g_sec_vers[i].Namespace[0..g_sec_vers[i].NsLen])
+        json.Key(&mut w, g_v_json[0..g_v_json.len], b"version")
+        json.U64Val(&mut w, g_v_json[0..g_v_json.len], g_sec_vers[i].Version as u64)
+        json.Key(&mut w, g_v_json[0..g_v_json.len], b"value")
+        json.StrVal(&mut w, g_v_json[0..g_v_json.len], g_sec_vers[i].Wire[0..g_sec_vers[i].WireLen])
+        json.Key(&mut w, g_v_json[0..g_v_json.len], b"sha256")
+        json.StrVal(&mut w, g_v_json[0..g_v_json.len], g_sec_vers[i].Sha256[0..64])
+        json.ObjEnd(&mut w, g_v_json[0..g_v_json.len])
+    }
+    json.ArrEnd(&mut w, g_v_json[0..g_v_json.len])
+    if w.overflow { return false }
+    let wr = stdfs.WriteFileAtomic(spath, g_v_json[0..w.pos])
+    return wr.err == 0 && wr.val == w.pos
+}
+
+// VaultInit generates random MEK + KEK + nonce, splits KEK via ShamirSplitRand,
+// wraps MEK via WrapKey, writes vault.json, encrypts existing DeltaDB secrets
+// in place as v1:enc:..., saves state.tbs1 + secret_versions.json, and emits
+// the response JSON containing unseal_shares ONCE.
+func VaultInit(
+    cluster_dir: str,
+    t: &mut Tables,
+    shares_in: i64,
+    threshold_in: i64,
+    now_ms: i64,
+    mut resp_out: []mut u8,
+    mut resp_len: &mut usize,
+) -> i32 uses /fs:rw, /rand:ro {
+    *resp_len = 0
+    if g_vault_init {
+        *resp_len = c_copy(resp_out, b"{\"error\":\"vault already initialized\"}")
+        return 409
+    }
+    var shares = shares_in
+    var threshold = threshold_in
+    if shares == 0 { shares = 5 }
+    if threshold == 0 { threshold = 3 }
+    if shares < 2 || shares > 16 || threshold < 2 || threshold > shares {
+        *resp_len = c_copy(resp_out, b"{\"error\":\"invalid shares/threshold (2<=threshold<=shares<=16)\"}")
+        return 400
+    }
+    var mek: [32]u8
+    var kek: [32]u8
+    var nonce: [12]u8
+    if os.random(mek[0..32]).err != 0 || os.random(kek[0..32]).err != 0 || os.random(nonce[0..12]).err != 0 {
+        zero_slice(mek[0..32]); zero_slice(kek[0..32]); zero_slice(nonce[0..12])
+        *resp_len = c_copy(resp_out, b"{\"error\":\"random source failed\"}")
+        return 500
+    }
+    var raw_shares: [528]u8
+    let sr = factotum.ShamirSplitRand(kek[0..32], shares as u8, threshold as u8, raw_shares[0..528])
+    if sr.err != 0 || sr.val != 33 {
+        zero_slice(mek[0..32]); zero_slice(kek[0..32]); zero_slice(nonce[0..12]); zero_slice(raw_shares[0..528])
+        *resp_len = c_copy(resp_out, b"{\"error\":\"shamir split failed\"}")
+        return 500
+    }
+    var wrapped: [48]u8
+    let wr = factotum.WrapKey(kek[0..32], nonce[0..12], mek[0..32], wrapped[0..48])
+    zero_slice(kek[0..32])
+    if wr.err != 0 || wr.val != 48 {
+        zero_slice(mek[0..32]); zero_slice(nonce[0..12]); zero_slice(raw_shares[0..528])
+        *resp_len = c_copy(resp_out, b"{\"error\":\"wrap key failed\"}")
+        return 500
+    }
+
+    g_vault_dir_len = c_copy(g_vault_dir[0..512], cluster_dir.as_bytes())
+    g_vault_shares_total = shares as u8
+    g_vault_threshold = threshold as u8
+    g_vault_progress = 0
+    let _ = c_copy(g_vault_nonce[0..12], nonce[0..12])
+    let _ = c_copy(g_vault_wrapped_mek[0..48], wrapped[0..48])
+    let _ = c_copy(g_vault_mek[0..32], mek[0..32])
+    zero_slice(mek[0..32]); zero_slice(nonce[0..12])
+    g_vault_init = true
+    g_vault_unsealed = true
+
+    if !save_vault_config(cluster_dir) {
+        VaultResetMemory()
+        zero_slice(raw_shares[0..528])
+        *resp_len = c_copy(resp_out, b"{\"error\":\"failed to write vault.json\"}")
+        return 500
+    }
+
+    // Re-encrypt existing DeltaDB secrets in place as v1:enc:...
+    if t.Ready {
+        let cnt = storage.TblScan(t.Secrets, g_v_scan[0..256])
+        for i in 0usize..cnt {
+            let row = g_v_scan[i] as i32
+            let nn = storage.TblGetCell(row, 0, g_v_name[0..128])
+            if nn == 0 { continue }
+            var nsn = storage.TblGetCell(row, 1, g_v_ns[0..128])
+            if nsn == 0 { nsn = c_copy(g_v_ns[0..128], b"default") }
+            let vn = storage.TblGetCell(row, 2, g_v_tmp[0..4096])
+            if vn == 0 || IsEncryptedAtRest(g_v_tmp[0..vn]) { continue }
+            var dig: [64]u8
+            let _ = sha256_hex(g_v_tmp[0..vn], dig[0..64])
+            let wn = vault_encrypt_val(g_v_ns[0..nsn], g_v_name[0..nn], 1u32, g_v_tmp[0..vn], g_v_wire[0..4096])
+            zero_slice(g_v_tmp[0..vn])
+            if wn > 0 {
+                let _ = storage.TblSetCell(row, 2, g_v_wire[0..wn])
+                let _ = sec_ver_put_wire(g_v_name[0..nn], g_v_ns[0..nsn], 1u32, g_v_wire[0..wn], dig[0..64])
+                zero_slice(g_v_wire[0..wn])
+            }
+        }
+        // Re-encrypt any existing unencrypted version entries too.
+        for i in 0usize..128 {
+            if !g_sec_vers[i].InUse { continue }
+            let cur_w = g_sec_vers[i].Wire[0..g_sec_vers[i].WireLen]
+            if IsEncryptedAtRest(cur_w) { continue }
+            let wn = vault_encrypt_val(
+                g_sec_vers[i].Namespace[0..g_sec_vers[i].NsLen],
+                g_sec_vers[i].Name[0..g_sec_vers[i].NameLen],
+                g_sec_vers[i].Version,
+                cur_w,
+                g_v_wire[0..4096],
+            )
+            if wn > 0 && wn <= VAULT_MAX_VAL_WIRE {
+                g_sec_vers[i].WireLen = c_copy(g_sec_vers[i].Wire[0..1024], g_v_wire[0..wn])
+                zero_slice(g_v_wire[0..wn])
+            }
+        }
+        let _ = Save(cluster_dir)
+        let _ = SaveSecretVersions(cluster_dir)
+    }
+
+    // Build response JSON with unseal_shares returned ONCE.
+    var w = json.JsonInit(resp_out.len)
+    json.ObjBegin(&mut w, resp_out)
+    json.Key(&mut w, resp_out, b"initialized")
+    json.BoolVal(&mut w, resp_out, true)
+    json.Key(&mut w, resp_out, b"sealed")
+    json.BoolVal(&mut w, resp_out, false)
+    json.Key(&mut w, resp_out, b"shares")
+    json.U64Val(&mut w, resp_out, shares as u64)
+    json.Key(&mut w, resp_out, b"threshold")
+    json.U64Val(&mut w, resp_out, threshold as u64)
+    json.Key(&mut w, resp_out, b"unseal_shares")
+    json.ArrBegin(&mut w, resp_out)
+    var sh_hex: [66]u8
+    for s in 0usize..(shares as usize) {
+        let base = s * 33
+        let hr = factotum.ShareToHex(raw_shares[base..base + 33], sh_hex[0..66])
+        if hr.err == 0 {
+            json.StrVal(&mut w, resp_out, sh_hex[0..hr.val])
+        }
+    }
+    json.ArrEnd(&mut w, resp_out)
+    json.ObjEnd(&mut w, resp_out)
+    zero_slice(raw_shares[0..528])
+    zero_slice(sh_hex[0..66])
+    let _ = EmitClusterEvent(now_ms, b"vault.initialized", b"vault", b"unsealed")
+    *resp_len = w.pos
+    return 200
+}
+
+func vault_clear_pending_shares() {
+    for i in 0usize..16 { zero_slice(g_vault_shares_buf[i][0..33]) }
+    g_vault_progress = 0
+}
+
+// VaultUnseal accepts one hex Shamir share, combining once threshold shares are collected.
+func VaultUnseal(
+    cluster_dir: str,
+    share_hex: []u8,
+    now_ms: i64,
+    mut resp_out: []mut u8,
+    mut resp_len: &mut usize,
+) -> i32 uses /fs:ro {
+    *resp_len = 0
+    if !g_vault_init {
+        *resp_len = c_copy(resp_out, b"{\"error\":\"vault not initialized\"}")
+        return 400
+    }
+    if g_vault_unsealed {
+        *resp_len = WriteVaultStatusJSON(resp_out)
+        return 200
+    }
+    var decoded: [33]u8
+    let dr = factotum.ShareFromHex(share_hex, decoded[0..33])
+    if dr.err != 0 || dr.val != 33 {
+        zero_slice(decoded[0..33])
+        *resp_len = c_copy(resp_out, b"{\"error\":\"invalid share hex\"}")
+        return 400
+    }
+    // Deduplicate by share index byte.
+    let idx_b = decoded[0]
+    var dup = false
+    for i in 0usize..g_vault_progress {
+        if g_vault_shares_buf[i][0] == idx_b { dup = true; break }
+    }
+    if !dup && g_vault_progress < 16 {
+        let _ = c_copy(g_vault_shares_buf[g_vault_progress][0..33], decoded[0..33])
+        g_vault_progress = g_vault_progress + 1
+    }
+    zero_slice(decoded[0..33])
+
+    if g_vault_progress >= (g_vault_threshold as usize) {
+        var flat: [528]u8
+        let cnt = g_vault_progress
+        for i in 0usize..cnt {
+            let _ = c_copy(flat[i * 33..i * 33 + 33], g_vault_shares_buf[i][0..33])
+        }
+        vault_clear_pending_shares()
+        var kek: [32]u8
+        let cr = factotum.ShamirCombine(flat[0..cnt * 33], 33, cnt, kek[0..32])
+        zero_slice(flat[0..528])
+        if cr.err != 0 || cr.val != 32 {
+            zero_slice(kek[0..32])
+            let _ = EmitClusterEvent(now_ms, b"vault.unseal_failed", b"vault", b"combine")
+            *resp_len = c_copy(resp_out, b"{\"error\":\"unseal failed: invalid shares\"}")
+            return 400
+        }
+        var mek: [32]u8
+        let ur = factotum.UnwrapKey(kek[0..32], g_vault_nonce[0..12], g_vault_wrapped_mek[0..48], mek[0..32])
+        zero_slice(kek[0..32])
+        if ur.err != 0 || ur.val != 32 {
+            zero_slice(mek[0..32])
+            let _ = EmitClusterEvent(now_ms, b"vault.unseal_failed", b"vault", b"unwrap")
+            *resp_len = c_copy(resp_out, b"{\"error\":\"unseal failed: invalid shares\"}")
+            return 400
+        }
+        let _ = c_copy(g_vault_mek[0..32], mek[0..32])
+        zero_slice(mek[0..32])
+        g_vault_unsealed = true
+        let _ = LoadSecretVersions(cluster_dir)
+        let _ = EmitClusterEvent(now_ms, b"vault.unsealed", b"vault", b"unsealed")
+    }
+    *resp_len = WriteVaultStatusJSON(resp_out)
+    return 200
+}
+
+// VaultSeal zeroes active MEK & pending shares and marks Vault sealed.
+func VaultSeal(now_ms: i64) {
+    zero_slice(g_vault_mek[0..32])
+    vault_clear_pending_shares()
+    if g_vault_init {
+        g_vault_unsealed = false
+    }
+    FactotumClearActiveVault()
+    let _ = EmitClusterEvent(now_ms, b"vault.sealed", b"vault", b"sealed")
+}

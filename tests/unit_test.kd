@@ -2,13 +2,16 @@
 pkg main
 
 import (
+    deltadb.storage
     kudanetes.cluster
     std.crypto
+    std.factotum
     std.http
+    std.json
     std.plan9 as p9
 )
 
-func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
     var out: [512]u8
     let crc = cluster.SelfCheck(out[0..512])
     if crc != 0 { return 100 + crc }
@@ -118,7 +121,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.15.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.16.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -283,11 +286,11 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (20 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") { return 977 }
 
-    // v0.7.0/v0.15.0: 20-tool MCP schema + run_oneshot_job + version 0.15.0.
+    // v0.7.0/v0.16.0: 20-tool MCP schema + run_oneshot_job + version 0.16.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.15.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.16.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -729,6 +732,188 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     rl = p9.EncodeTwrite(req_b[0..4096], 34u16, 16u32, 0u64, b"nope") ?? 0usize
     rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
     if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RLERROR { return 1136 }
+
+    // v0.16.0: Real Vault Mode (init/encrypt-at-rest/seal/unseal + wrong share fail),
+    // versioned rotation + Transit encrypt/decrypt(old)/rewrap.
+    let vdir = "/tmp/k8d_ut_vault"
+    let _ = fs.mkdir_all(vdir)
+    fs.unlink("/tmp/k8d_ut_vault/.k8d/vault.json")
+    fs.unlink("/tmp/k8d_ut_vault/.k8d/secret_versions.json")
+    fs.unlink("/tmp/k8d_ut_vault/state.tbs1")
+    cluster.VaultResetMemory()
+    cluster.ResetClusterEvents()
+    var t_v: cluster.Tables
+    if !cluster.Init(&mut t_v) { return 1200 }
+    if cluster.UpsertSecret(&mut t_v, b"VAULT_KEY", b"default", b"plain-before-init-99", 1000i64) < 0 { return 1201 }
+    var vresp: [4096]u8
+    var vlen = 0usize
+    if cluster.VaultInit(vdir, &mut t_v, 3i64, 2i64, 1000i64, vresp[0..4096], &mut vlen) != 200 { return 1202 }
+    if !cluster.VaultIsInitialized() || !cluster.VaultIsUnsealed() { return 1203 }
+    // Verify state.tbs1 on disk does NOT contain raw secret plaintext!
+    var snap_b: [65536]u8
+    let sfd = fs.open_ro("/tmp/k8d_ut_vault/state.tbs1") ?? -1i32
+    if sfd < 0 { return 1204 }
+    let sgot = fs.pread(sfd, 0u64, snap_b[0..65536]) ?? 0usize
+    fs.close(sfd)
+    if sgot == 0 || cluster.BytesHasSub(snap_b[0..sgot], b"plain-before-init-99") { return 1205 }
+    if !cluster.BytesHasSub(snap_b[0..sgot], b"v1:enc:") { return 1206 }
+    // Extract the 3 Shamir shares from VaultInit response JSON.
+    let sf = json.Field(vresp[0..vlen], b"unseal_shares")
+    if sf.err != 0 { return 1207 }
+    var shares_hex: [3][80]u8
+    var share_lens: [3]usize
+    var sp = json.SkipWs(vresp[0..vlen], sf.val.start + 1)
+    for si in 0usize..3 {
+        if sp >= sf.val.end { return 1208 }
+        if vresp[sp] == 44u8 { sp = json.SkipWs(vresp[0..vlen], sp + 1) }
+        let sv = json.ReadValue(vresp[0..vlen], sp)
+        if sv.err != 0 { return 1209 }
+        var sl = 0usize
+        for k in sv.val.start + 1..sv.val.end - 1 {
+            if sl < 80 { shares_hex[si][sl] = vresp[k]; sl = sl + 1 }
+        }
+        share_lens[si] = sl
+        sp = json.SkipWs(vresp[0..vlen], sv.val.end)
+    }
+    // Verify sealed state blocks reads/writes and emits vault.sealed.
+    cluster.VaultSeal(1001i64)
+    if !cluster.VaultIsSealed() { return 1210 }
+    var plain_chk: [256]u8
+    if cluster.GetSecretValue(&t_v, b"VAULT_KEY", plain_chk[0..256]) != 0 { return 1211 }
+    if cluster.UpsertSecret(&mut t_v, b"BLOCKED", b"default", b"nope", 1002i64) != -2 { return 1212 }
+    // Wrong share pair fails unseal cleanly.
+    var bad_sh: [66]u8
+    for k in 0usize..66 { bad_sh[k] = shares_hex[0][k] }
+    if bad_sh[4] == 97u8 { bad_sh[4] = 98u8 } else { bad_sh[4] = 97u8 }
+    if cluster.VaultUnseal(vdir, bad_sh[0..66], 1003i64, vresp[0..4096], &mut vlen) != 200 { return 1213 }
+    let bad_rc = cluster.VaultUnseal(vdir, shares_hex[1][0..share_lens[1]], 1004i64, vresp[0..4096], &mut vlen)
+    if bad_rc != 400 || !cluster.VaultIsSealed() { return 1214 }
+    // Reload from disk (must come up sealed) and unseal with 2 of 3 valid shares (0 and 2).
+    if !cluster.LoadVaultConfig(vdir) || !cluster.VaultIsSealed() { return 1215 }
+    if cluster.VaultUnseal(vdir, shares_hex[0][0..share_lens[0]], 1005i64, vresp[0..4096], &mut vlen) != 200 { return 1216 }
+    if !cluster.VaultIsSealed() { return 1217 }
+    if cluster.VaultUnseal(vdir, shares_hex[2][0..share_lens[2]], 1006i64, vresp[0..4096], &mut vlen) != 200 { return 1218 }
+    if !cluster.VaultIsUnsealed() { return 1219 }
+    let pn_v = cluster.GetSecretValue(&t_v, b"VAULT_KEY", plain_chk[0..256])
+    if pn_v != 20 || !cluster.BytesHasSub(plain_chk[0..pn_v], b"plain-before-init-99") { return 1220 }
+
+    // Transit encrypt under v1 -> rotate to v2 -> decrypt old v1 token -> rewrap to v2!
+    var tok1: [512]u8
+    var tv1 = 0u32
+    let t1n = cluster.FactotumTransitEncrypt(&t_v, b"VAULT_KEY", b"default", b"112233445566", b"aad1", b"transit-secret-v16", tok1[0..512], &mut tv1)
+    if t1n == 0 || tv1 != 1u32 || !cluster.BytesHasSub(tok1[0..t1n], b"vault:v1:") { return 1221 }
+    let rot_v = cluster.RotateSecret(vdir, &mut t_v, b"VAULT_KEY", b"default", b"rotated-secret-v2-99", 1010i64)
+    if rot_v != 2i64 { return 1222 }
+    var td_plain: [256]u8
+    let td1 = cluster.FactotumTransitDecrypt(&t_v, b"VAULT_KEY", b"default", b"aad1", tok1[0..t1n], td_plain[0..256])
+    if td1 != 18 || !cluster.BytesHasSub(td_plain[0..td1 as usize], b"transit-secret-v16") { return 1223 }
+    var tok2: [512]u8
+    var tv2 = 0u32
+    let t2n = cluster.FactotumTransitRewrap(&t_v, b"VAULT_KEY", b"default", b"aabbccddeeff", b"aad1", tok1[0..t1n], tok2[0..512], &mut tv2)
+    if t2n == 0 || tv2 != 2u32 || !cluster.BytesHasSub(tok2[0..t2n], b"vault:v2:") { return 1224 }
+    let td2 = cluster.FactotumTransitDecrypt(&t_v, b"VAULT_KEY", b"default", b"aad1", tok2[0..t2n], td_plain[0..256])
+    if td2 != 18 || !cluster.BytesHasSub(td_plain[0..td2 as usize], b"transit-secret-v16") { return 1225 }
+    cluster.VaultResetMemory()
+
+    // v0.16.0: Scoped FactotumLease (KEY_A allowed, KEY_B denied P9_EACCES, TTL expired denied, audit emitted).
+    var t_sc: cluster.Tables
+    if !cluster.Init(&mut t_sc) { return 1230 }
+    if cluster.UpsertSecret(&mut t_sc, b"KEY_A", b"default", b"secret-alpha-111", 1000i64) < 0 { return 1231 }
+    if cluster.UpsertSecret(&mut t_sc, b"KEY_B", b"default", b"secret-beta-2222", 1000i64) < 0 { return 1232 }
+    var lnames: [1]str; lnames[0] = "KEY_A"
+    let ldir = "/tmp/k8d_ut_lease"
+    let _ = fs.mkdir_all(ldir)
+    let lsock = cluster.LeaseCreate(ldir, b"actor-sc-1", lnames[0..1], 5000i64, 1000i64)
+    if lsock.len == 0 { return 1233 }
+    var vh: factotum.Vault
+    var va: factotum.Vault
+    let _ = cluster.SyncFactotumVaultKind(&t_sc, &mut vh, factotum.KEY_HMAC)
+    let _ = cluster.SyncFactotumVaultKind(&t_sc, &mut va, factotum.KEY_AEAD)
+    // Tversion + Tattach on lease slot 0.
+    rl = p9.EncodeTversion(req_b[0..4096], 1u16, 16384u32, p9.P9_PROTO_9P2000L.as_bytes()) ?? 0usize
+    rn = cluster.LeaseHandleFrame(0usize, &mut vh, &mut va, 1100i64, req_b[0..rl], resp_b[0..32768])
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RVERSION { return 1234 }
+    rl = p9.EncodeTattach(req_b[0..4096], 2u16, 1u32, p9.P9_NOFID, b"root", b"", 0u32) ?? 0usize
+    rn = cluster.LeaseHandleFrame(0usize, &mut vh, &mut va, 1100i64, req_b[0..rl], resp_b[0..32768])
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RATTACH { return 1235 }
+    // Walk /sign/KEY_A -> OK
+    var wa: [2]str; wa[0] = "sign"; wa[1] = "KEY_A"
+    rl = p9.EncodeTwalk(req_b[0..4096], 3u16, 1u32, 2u32, wa[0..2]) ?? 0usize
+    rn = cluster.LeaseHandleFrame(0usize, &mut vh, &mut va, 1100i64, req_b[0..rl], resp_b[0..32768])
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1236 }
+    // Walk /sign/KEY_B -> DENIED (P9_EACCES)
+    var wb: [2]str; wb[0] = "sign"; wb[1] = "KEY_B"
+    rl = p9.EncodeTwalk(req_b[0..4096], 4u16, 1u32, 3u32, wb[0..2]) ?? 0usize
+    rn = cluster.LeaseHandleFrame(0usize, &mut vh, &mut va, 1100i64, req_b[0..rl], resp_b[0..32768])
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RLERROR { return 1237 }
+    if (p9.DecodeRlerror(resp_b[0..rn]) ?? 0u32) != p9.P9_EACCES { return 1238 }
+    // After TTL expires (now=7000 > 1000+5000) even KEY_A -> DENIED (P9_EACCES)
+    rl = p9.EncodeTwalk(req_b[0..4096], 5u16, 1u32, 4u32, wa[0..2]) ?? 0usize
+    rn = cluster.LeaseHandleFrame(0usize, &mut vh, &mut va, 7000i64, req_b[0..rl], resp_b[0..32768])
+    if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RLERROR { return 1239 }
+    if (p9.DecodeRlerror(resp_b[0..rn]) ?? 0u32) != p9.P9_EACCES { return 1240 }
+    factotum.VaultWipe(&mut vh)
+    factotum.VaultWipe(&mut va)
+    cluster.LeaseRevoke(b"actor-sc-1")
+    // Verify factotum.audit event recorded without leaking raw secrets.
+    var ev_j: [8192]u8
+    var ev_last = 0u64
+    var evn = cluster.WriteClusterEventsJSON(0u64, 128usize, ev_j[0..8192], &mut ev_last)
+    if !cluster.BytesHasSub(ev_j[0..evn], b"factotum.audit") || !cluster.BytesHasSub(ev_j[0..evn], b"denied") || cluster.BytesHasSub(ev_j[0..evn], b"secret-alpha-111") { return 1241 }
+
+    // v0.16.0: OCI config.json includes /run/k8d/factotum.sock and /run/k8d/k8d.9p.sock mounts & env vars.
+    let oci_cdir = "/tmp/k8d_ut_oci"
+    let _ = fs.mkdir_all("/tmp/k8d_ut_oci/.k8d")
+    let _ = fs.mkdir_all("/tmp/k8d_ut_oci/actors/act-oci/workspace")
+    let _ = fs.write_file("/tmp/k8d_ut_oci/actors/act-oci/factotum.sock", b"")
+    let _ = fs.write_file("/tmp/k8d_ut_oci/.k8d/k8d.9p.sock", b"")
+    var od_b: [512]u8
+    var od_n = 0usize
+    var cid_b: [128]u8
+    var cid_n = 0usize
+    var oci_argv: [1]str; oci_argv[0] = "/bin/true"
+    var oci_env: [1]str
+    if !cluster.PrepareCrunBundle(oci_cdir, b"act-oci", "/tmp/k8d_ut_oci/actors/act-oci/workspace", b"", oci_argv[0..1], oci_env[0..0], true, od_b[0..512], &mut od_n, cid_b[0..128], &mut cid_n) { return 1242 }
+    var cfg_b: [16384]u8
+    let cfd = fs.open_ro("/tmp/k8d_ut_oci/actors/act-oci/oci/config.json") ?? -1i32
+    if cfd < 0 { return 1243 }
+    let cgot = fs.pread(cfd, 0u64, cfg_b[0..16384]) ?? 0usize
+    fs.close(cfd)
+    if !cluster.BytesHasSub(cfg_b[0..cgot], b"/run/k8d/factotum.sock") ||
+       !cluster.BytesHasSub(cfg_b[0..cgot], b"KUDANETES_FACTOTUM_SOCK=/run/k8d/factotum.sock") ||
+       !cluster.BytesHasSub(cfg_b[0..cgot], b"/run/k8d/k8d.9p.sock") ||
+       !cluster.BytesHasSub(cfg_b[0..cgot], b"KUDANETES_P9_SOCK=/run/k8d/k8d.9p.sock") { return 1244 }
+
+    // v0.16.0: ServiceRollout updates template image, replaces actors zero-downtime, emits service.rolled_out.
+    let rdir = "/tmp/k8d_ut_rollout"
+    let _ = fs.mkdir_all(rdir)
+    var t_ro: cluster.Tables
+    if !cluster.Init(&mut t_ro) { return 1250 }
+    if cluster.UpsertNode(&mut t_ro, b"local-0", b"127.0.0.1", 8, 0, b"local", 1000i64, b"Ready") < 0 { return 1251 }
+    if cluster.UpsertTemplate(&mut t_ro, b"web-t", b"local://web:v1", b"/bin/true", b"", b"default", 0i64, b"", b"") < 0 { return 1252 }
+    if cluster.UpsertService(&mut t_ro, b"web-svc", b"web-t", b"default", 1i64, 4i64, 8080i64, b"http") < 0 { return 1253 }
+    var ro_stats: cluster.ReconcileStats
+    if !cluster.ReconcileOnce(rdir, &mut t_ro, 1000i64, 60000i64, &mut ro_stats) { return 1254 }
+    let r_rep = cluster.ServiceRollout(rdir, &mut t_ro, b"web-svc", b"local://web:v2", 2000i64)
+    if r_rep != 1 { return 1255 }
+    let trow_chk = cluster.FindRowByKey(t_ro.Templates, b"web-t")
+    var img_chk: [128]u8
+    let icn = storage.TblGetCell(trow_chk, 1, img_chk[0..128])
+    if !cluster.BytesHasSub(img_chk[0..icn], b"local://web:v2") { return 1256 }
+    // Verify 1 warm replacement actor and old actor terminated.
+    var arows_ro: [16]u32
+    let mro = storage.TblSelectEq(t_ro.Actors, 1, b"web-t", arows_ro[0..16])
+    var warm_c = 0i32
+    var term_c = 0i32
+    for j in 0u32..mro {
+        var st_ro: [32]u8
+        let stn = storage.TblGetCell(arows_ro[j as usize] as i32, 3, st_ro[0..32])
+        if cluster.BytesHasSub(st_ro[0..stn], b"warm") { warm_c = warm_c + 1 }
+        if cluster.BytesHasSub(st_ro[0..stn], b"terminated") { term_c = term_c + 1 }
+    }
+    if warm_c != 1 || term_c != 1 { return 1257 }
+    evn = cluster.WriteClusterEventsJSON(0u64, 128usize, ev_j[0..8192], &mut ev_last)
+    if !cluster.BytesHasSub(ev_j[0..evn], b"service.rolled_out") { return 1258 }
     return 0
 }
 

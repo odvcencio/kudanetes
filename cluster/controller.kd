@@ -429,3 +429,175 @@ func DrainNode(cluster_dir: str, t: &mut Tables, node_id: []u8, now_ms: i64) -> 
     RecordWatchEvent(t, b"DRAINED", b"Node", node_id, b"drained")
     return drained
 }
+
+// ServiceRollout performs a zero-downtime rolling update of a Service:
+// updates the bound template's image to new_image, spawns replacement warm
+// actor(s) up to max(1, min_scale) on ready node(s), then terminates old actors.
+// Returns count of replacement actors spawned, -1 if missing, -2 if no ready node.
+func ServiceRollout(
+    cluster_dir: str,
+    t: &mut Tables,
+    svc_name: []u8,
+    new_image: []u8,
+    now_ms: i64,
+) -> i32 uses /fs:rw, /proc:exec {
+    if !t.Ready || svc_name.len == 0 || new_image.len == 0 { return -1 }
+    let srow = FindRowByKey(t.Services, svc_name)
+    if srow < 0 { return -1 }
+    var stmpl_b: [128]u8
+    let stmpl_n = storage.TblGetCell(srow, 1, stmpl_b[0..128])
+    var spool_b: [128]u8
+    let spool_n = storage.TblGetCell(srow, 2, spool_b[0..128])
+    if stmpl_n == 0 { return -1 }
+    let trow = FindRowByKey(t.Templates, stmpl_b[0..stmpl_n])
+    if trow < 0 { return -1 }
+
+    // Ensure there is at least one ready node before mutating template/actors.
+    var probe_nid: [128]u8
+    if find_ready_node_rr(t, probe_nid[0..128]) < 0 { return -2 }
+
+    var min_s = GetCellInt(srow, 3)
+    let max_s = GetCellInt(srow, 4)
+    var target_cnt = min_s
+    if target_cnt <= 0 { target_cnt = 1i64 }
+    if max_s > 0 && target_cnt > max_s { target_cnt = max_s }
+
+    // Snapshot existing active/warm actors belonging to this template.
+    var old_ids: [32][128]u8
+    var old_id_lens: [32]usize
+    var old_cnt = 0usize
+    let matched = storage.TblSelectEq(t.Actors, 1, stmpl_b[0..stmpl_n], g_ctrl_rows2[0..256])
+    for j in 0u32..matched {
+        if old_cnt >= 32 { break }
+        let arow = g_ctrl_rows2[j as usize] as i32
+        var ast_b: [32]u8
+        let ast_n = storage.TblGetCell(arow, 3, ast_b[0..32])
+        if c_eq(ast_b[0..ast_n], b"active") || c_eq(ast_b[0..ast_n], b"warm") {
+            old_id_lens[old_cnt] = storage.TblGetCell(arow, 0, old_ids[old_cnt][0..128])
+            old_cnt = old_cnt + 1
+        }
+    }
+
+    // Update template image to new_image.
+    var nb: [32]u8
+    let _ = storage.TblSetCell(trow, 1, new_image)
+    let trev = next_rev(t)
+    let _ = storage.TblSetCell(trow, 8, fmt_u64(trev, nb[0..32]))
+
+    // Spawn replacement warm actor(s) FIRST (zero-downtime overlap).
+    var golden_b: [64]u8
+    let golden_n = storage.TblGetCell(trow, 6, golden_b[0..64])
+    var spawned = 0i32
+    var k = 0i64
+    while k < target_cnt {
+        var node_id_b: [128]u8
+        let nrow = find_ready_node_rr(t, node_id_b[0..128])
+        if nrow < 0 { break }
+        let node_id_n = storage.TblGetCell(nrow, 0, node_id_b[0..128])
+        var aid_b: [128]u8
+        let aid_n = build_actor_id(b"svc-", stmpl_b[0..stmpl_n], t.Revision + 1u64, aid_b[0..128])
+        let _ = RestoreWorkspaceBundle(cluster_dir, aid_b[0..aid_n], golden_b[0..golden_n])
+        let _ = UpsertActor(t, aid_b[0..aid_n], stmpl_b[0..stmpl_n], spool_b[0..spool_n], b"warm", node_id_b[0..node_id_n], golden_b[0..golden_n], now_ms)
+        node_adjust_used(t, node_id_b[0..node_id_n], 1)
+        spawned = spawned + 1
+        k = k + 1i64
+    }
+    if spawned == 0 {
+        return -2
+    }
+
+    // Now gracefully terminate old actors and release node capacity.
+    for i in 0usize..old_cnt {
+        let oid = old_ids[i][0..old_id_lens[i]]
+        let arow = FindRowByKey(t.Actors, oid)
+        if arow < 0 { continue }
+        var onode_b: [128]u8
+        let onode_n = storage.TblGetCell(arow, 4, onode_b[0..128])
+        let _ = storage.TblSetCell(arow, 3, b"terminated")
+        let _ = storage.TblSetCell(arow, 4, b"")
+        let arev = next_rev(t)
+        let _ = storage.TblSetCell(arow, 7, fmt_u64(arev, nb[0..32]))
+        if onode_n > 0 {
+            node_adjust_used(t, onode_b[0..onode_n], -1)
+        }
+    }
+
+    RecordWatchEvent(t, b"ROLLED_OUT", b"Service", svc_name, new_image)
+    let _ = EmitClusterEvent(now_ms, b"service.rolled_out", svc_name, new_image)
+    return spawned
+}
+
+// ProbeServicesOnce checks supervised services (min_scale > 0): terminates any
+// actor assigned to a NotReady/missing node or whose workspace disappeared,
+// emits service.restarted, and invokes ReconcileOnce to replace it immediately.
+func ProbeServicesOnce(cluster_dir: str, t: &mut Tables, now_ms: i64) -> u32 uses /fs:rw, /proc:exec {
+    if !t.Ready { return 0u32 }
+    var restarted = 0u32
+    var nb: [32]u8
+    var ws_b: [512]u8
+    let scnt = storage.TblScan(t.Services, g_ctrl_rows[0..256])
+    for i in 0usize..scnt {
+        let srow = g_ctrl_rows[i] as i32
+        if GetCellInt(srow, 3) <= 0 { continue }
+        var sname_b: [128]u8
+        let sname_n = storage.TblGetCell(srow, 0, sname_b[0..128])
+        var stmpl_b: [128]u8
+        let stmpl_n = storage.TblGetCell(srow, 1, stmpl_b[0..128])
+        if stmpl_n == 0 { continue }
+        let matched = storage.TblSelectEq(t.Actors, 1, stmpl_b[0..stmpl_n], g_ctrl_rows2[0..256])
+        for j in 0u32..matched {
+            let arow = g_ctrl_rows2[j as usize] as i32
+            var ast_b: [32]u8
+            let ast_n = storage.TblGetCell(arow, 3, ast_b[0..32])
+            if !c_eq(ast_b[0..ast_n], b"active") && !c_eq(ast_b[0..ast_n], b"warm") {
+                continue
+            }
+            var aid_b: [128]u8
+            let aid_n = storage.TblGetCell(arow, 0, aid_b[0..128])
+            var nid_b: [128]u8
+            let nid_n = storage.TblGetCell(arow, 4, nid_b[0..128])
+            var unhealthy = false
+            var reason: []u8 = b"workspace_missing"
+            if nid_n == 0 {
+                unhealthy = true
+                reason = b"unassigned_node"
+            } else {
+                let nrow = FindRowByKey(t.Nodes, nid_b[0..nid_n])
+                if nrow < 0 {
+                    unhealthy = true
+                    reason = b"node_missing"
+                } else {
+                    var nst_b: [32]u8
+                    let nst_n = storage.TblGetCell(nrow, 6, nst_b[0..32])
+                    if !c_eq(nst_b[0..nst_n], b"Ready") {
+                        unhealthy = true
+                        reason = b"node_not_ready"
+                    }
+                }
+            }
+            if !unhealthy {
+                let abase = actor_base_dir(cluster_dir, aid_b[0..aid_n], ws_b[0..512])
+                if !fs.exists(abase) {
+                    unhealthy = true
+                    reason = b"workspace_missing"
+                }
+            }
+            if unhealthy {
+                let _ = storage.TblSetCell(arow, 3, b"terminated")
+                let _ = storage.TblSetCell(arow, 4, b"")
+                let arev = next_rev(t)
+                let _ = storage.TblSetCell(arow, 7, fmt_u64(arev, nb[0..32]))
+                if nid_n > 0 {
+                    node_adjust_used(t, nid_b[0..nid_n], -1)
+                }
+                let _ = EmitClusterEvent(now_ms, b"service.restarted", sname_b[0..sname_n], reason)
+                restarted = restarted + 1u32
+            }
+        }
+    }
+    if restarted > 0u32 {
+        var stats: ReconcileStats
+        let _ = ReconcileOnce(cluster_dir, t, now_ms, 60000i64, &mut stats)
+    }
+    return restarted
+}
