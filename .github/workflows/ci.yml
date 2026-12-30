@@ -19,7 +19,7 @@ jobs:
       - name: Bootstrap Kuda compiler
         run: |
           mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
-          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.21.0/kuda-selfhost-linux-amd64.tar.gz \
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.23.0/kuda-selfhost-linux-amd64.tar.gz \
             | tar -xz -C /tmp/kuda-seed
           SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
           test -n "$SEED"
