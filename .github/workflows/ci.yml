@@ -26,6 +26,13 @@ jobs:
           install -m 0755 "$BIN" "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      - name: Build and install Cells v0.9.0 dataplane
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          git clone --depth 1 --branch v0.9.0 https://github.com/odvcencio/cells.git /tmp/cells-src
+          (cd /tmp/cells-src && KUDA_BIN="$HOME/.local/bin/kuda" "$HOME/.local/bin/kuda" run build.kd -- build)
+          install -m 0755 /tmp/cells-src/dist/cells* "$HOME/.local/bin/"
+
       - name: Fetch Kuda dependencies
         run: |
           kuda get github.com/odvcencio/deltadb@v0.9.0 --git
