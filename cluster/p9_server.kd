@@ -1267,7 +1267,7 @@ func p9_exec_egress_ctl(
     cmd_raw: []u8,
     now_ms: i64,
     mut mutated_out: &mut bool,
-) -> u32 uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> u32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if !g_p9_egress[slot].Used { return p9.P9_ENOENT }
     let cmd = p9_trim_ws(cmd_raw)
     var method_b: [16]u8

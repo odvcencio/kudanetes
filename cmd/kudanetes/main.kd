@@ -13,7 +13,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.24.0"
+const K8D_VERSION: str = "0.25.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -456,7 +456,7 @@ func is_autodiscover_cmd(sub: str) -> bool {
         sub == "fn" || sub == "vol" || sub == "svc-mesh" || sub == "gpu"
 }
 
-func absolutize_path(path: str, mut dst: []mut u8) -> str {
+func absolutize_path(path: str, mut dst: []mut u8) -> str uses /proc:exec {
     if path.len > 0 && path.as_bytes()[0] == 47u8 {
         return path
     }
@@ -474,7 +474,7 @@ func absolutize_path(path: str, mut dst: []mut u8) -> str {
     return join_dir(cwd_s, clean.as_bytes(), dst)
 }
 
-func resolve_self_exe(mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+func resolve_self_exe(mut dst: []mut u8) -> str uses /fs:ro, /env:ro, /proc:exec {
     let se = os.self_exe(dst)
     if se.len > 0 && fs.exists(se) { return se }
     let a0 = os.argv(0)
@@ -516,7 +516,7 @@ func tail_file(path: str, max_bytes: usize, mut dst: []mut u8) -> usize uses /fs
     return got
 }
 
-func write_pid_file(dir: str, pid: i32) uses /fs:rw {
+func write_pid_file(dir: str, pid: i32) uses /fs:rw, /rand:ro {
     var kdir_b: [512]u8
     let kdir = join_dir(dir, b".k8d", kdir_b[0..512])
     let _ = stdfs.EnsureDir(kdir)
@@ -574,7 +574,10 @@ func run_up_detached(
     region_arg: str,
     tier_arg: str,
     cost_micros_arg: i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+    vm_pool_flag: bool,
+    record_tape_arg: str,
+    replay_tape_arg: str,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var abs_dir_b: [512]u8
     let abs_dir = absolutize_path(dir, abs_dir_b[0..512])
     var kdir_b: [512]u8
@@ -607,7 +610,7 @@ func run_up_detached(
     let nn_s = str.from_bytes(text.FormatI64(node_num as i64, nb[0..32]) ?? b"1")
     var cb: [32]u8
     let cm_s = str.from_bytes(text.FormatI64(cost_micros_arg, cb[0..32]) ?? b"0")
-    var cargs: [36]str
+    var cargs: [44]str
     var ac = 0usize
     cargs[ac] = "server"; ac = ac + 1
     cargs[ac] = "--dir"; ac = ac + 1
@@ -618,28 +621,37 @@ func run_up_detached(
     cargs[ac] = nn_s; ac = ac + 1
     if mtls_only { cargs[ac] = "--mtls-only"; ac = ac + 1 }
     if no_mtls { cargs[ac] = "--no-mtls"; ac = ac + 1 }
-    if cluster_id_arg.len > 0 && ac + 2 <= 36 {
+    if vm_pool_flag { cargs[ac] = "--vm-pool"; ac = ac + 1 }
+    if record_tape_arg.len > 0 && ac + 2 <= 44 {
+        cargs[ac] = "--record-tape"; ac = ac + 1
+        cargs[ac] = record_tape_arg; ac = ac + 1
+    }
+    if replay_tape_arg.len > 0 && ac + 2 <= 44 {
+        cargs[ac] = "--replay-tape"; ac = ac + 1
+        cargs[ac] = replay_tape_arg; ac = ac + 1
+    }
+    if cluster_id_arg.len > 0 && ac + 2 <= 44 {
         cargs[ac] = "--cluster-id"; ac = ac + 1
         cargs[ac] = cluster_id_arg; ac = ac + 1
     }
-    if region_arg.len > 0 && ac + 2 <= 36 {
+    if region_arg.len > 0 && ac + 2 <= 44 {
         cargs[ac] = "--region"; ac = ac + 1
         cargs[ac] = region_arg; ac = ac + 1
     }
-    if tier_arg.len > 0 && ac + 2 <= 36 {
+    if tier_arg.len > 0 && ac + 2 <= 44 {
         cargs[ac] = "--tier"; ac = ac + 1
         cargs[ac] = tier_arg; ac = ac + 1
     }
-    if cost_micros_arg > 0i64 && ac + 2 <= 36 {
+    if cost_micros_arg > 0i64 && ac + 2 <= 44 {
         cargs[ac] = "--cost-micros"; ac = ac + 1
         cargs[ac] = cm_s; ac = ac + 1
     }
-    if p9_addr.len > 0 && ac + 2 <= 36 {
+    if p9_addr.len > 0 && ac + 2 <= 44 {
         cargs[ac] = "--p9"; ac = ac + 1
         cargs[ac] = p9_addr; ac = ac + 1
     }
     for pi in 0usize..peers.len {
-        if ac + 2 <= 36 {
+        if ac + 2 <= 44 {
             cargs[ac] = "--peer"; ac = ac + 1
             cargs[ac] = peers[pi]; ac = ac + 1
         }
@@ -673,7 +685,9 @@ func run_up_detached(
 
     var ready = false
     var child_rc = 0i32
-    for _ in 0usize..50 {
+    var max_wait: usize = 50
+    if vm_pool_flag { max_wait = 180 }
+    for _ in 0usize..max_wait {
         if probe_healthz_fast(probe_ep) {
             ready = true
             break
@@ -695,7 +709,7 @@ func run_up_detached(
     if !ready {
         var tb: [4096]u8
         let tn = tail_file(log_path, 4096, tb[0..4096])
-        eprintln("k8d up --detach: server did not become healthy on http://{}/healthz within 5s (pid={})", probe_ep, child_pid)
+        eprintln("k8d up --detach: server did not become healthy on http://{}/healthz (pid={})", probe_ep, child_pid)
         if tn > 0 {
             eprintln("{}", str.from_bytes(tb[0..tn]))
         }
@@ -708,6 +722,10 @@ func run_up_detached(
     println("  Control Center : http://{}/ui", probe_ep)
     println("  OCI Registry   : http://{}/v2/", probe_ep)
     println("  MCP Endpoint   : http://{}/mcp", probe_ep)
+    if vm_pool_flag {
+        println("  VM Pool        : supervised (<dir>/.k8d/vm-pool.sock)")
+    }
+    println("  Egress Proxy   : unix:<dir>/.k8d/egress.sock")
     println("  PID            : {} ({})", child_pid, pid_path)
     println("  Log File       : {}", log_path)
     println("  Cluster Token  : {}", tok_path_disp)
@@ -723,8 +741,14 @@ func run_down_cmd(dir: str, token: str, no_mtls: bool) -> i32 uses /fs:rw, /proc
     let pid_path = join_dir(dir, b".k8d/server.pid", pid_path_b[0..512])
     var ep_path_b: [512]u8
     let ep_path = join_dir(dir, b".k8d/endpoint", ep_path_b[0..512])
+    var vp_sock_b: [512]u8
+    let vp_sock = join_dir(dir, b".k8d/vm-pool.sock", vp_sock_b[0..512])
+    var eg_sock_b: [512]u8
+    let eg_sock = join_dir(dir, b".k8d/egress.sock", eg_sock_b[0..512])
     let pid = read_pid_file(dir)
     if pid <= 0 {
+        let _ = cluster.VmPoolStop(vp_sock)
+        let _ = stdfs.RemoveIfExists(eg_sock)
         let _ = stdfs.RemoveIfExists(pid_path)
         let _ = stdfs.RemoveIfExists(ep_path)
         let ovl_idle = cluster.UnmountClusterOverlays(cdir)
@@ -780,9 +804,11 @@ func run_down_cmd(dir: str, token: str, no_mtls: bool) -> i32 uses /fs:rw, /proc
             }
         }
     }
+    let _ = cluster.VmPoolStop(vp_sock)
     let ovl_unmounted = cluster.UnmountClusterOverlays(cdir)
     let _ = stdfs.RemoveIfExists(pid_path)
     let _ = stdfs.RemoveIfExists(ep_path)
+    let _ = stdfs.RemoveIfExists(eg_sock)
     var p9_sock_b: [512]u8
     let p9_sock = join_dir(dir, b".k8d/k8d.9p.sock", p9_sock_b[0..512])
     let _ = stdfs.RemoveIfExists(p9_sock)
@@ -800,7 +826,7 @@ func run_down_cmd(dir: str, token: str, no_mtls: bool) -> i32 uses /fs:rw, /proc
     return 0
 }
 
-func run_backup_cmd(cdir: str, server_addr: str, token: str, out_path: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func run_backup_cmd(cdir: str, server_addr: str, token: str, out_path: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var n = 0usize
     if server_addr.len > 0 {
         var st = 0i32
@@ -842,7 +868,7 @@ func run_backup_cmd(cdir: str, server_addr: str, token: str, out_path: str) -> i
     return 0
 }
 
-func run_restore_cmd(cdir: str, server_addr: str, token: str, in_path: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func run_restore_cmd(cdir: str, server_addr: str, token: str, in_path: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     let rn = read_all(in_path, g_doc[0..MAX_DOC])
     if rn < 0 {
         eprintln("k8d restore: cannot read {}", in_path)
@@ -966,7 +992,7 @@ func flush_logs_poll(resp: []u8) -> bool uses /io/stdout:wo {
     return step_cnt > 0 && all_term
 }
 
-func run_logs_follow(cdir: str, server_addr: str, token: str, run_id: str, step_arg: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo {
+func run_logs_follow(cdir: str, server_addr: str, token: str, run_id: str, step_arg: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo {
     g_log_step_cnt = 0
     for _ in 0usize..300 {
         var rn = 0usize
@@ -1069,7 +1095,7 @@ func print_ps_section(title: str, json_buf: []u8) uses /io/stdout:wo {
     if count == 0 { println("  (none)") }
 }
 
-func run_ps_cmd(cdir: str, t: &cluster.Tables, server_addr: str, token: str) -> i32 uses /net:rw, /fs:ro, /clock:ro, /io/stdout:wo {
+func run_ps_cmd(cdir: str, t: &cluster.Tables, server_addr: str, token: str) -> i32 uses /net:rw, /fs:ro, /clock:ro, /rand:ro, /io/stdout:wo {
     let _ = cdir
     var st = 0i32
     var rn = 0usize
@@ -1126,7 +1152,7 @@ func count_json_arr_field(doc: []u8, field: []u8, target: []u8, mut total_out: &
     return matched
 }
 
-func run_top_cmd(cdir: str, server_addr: str, token: str, as_json: bool) -> i32 uses /net:rw, /fs:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+func run_top_cmd(cdir: str, server_addr: str, token: str, as_json: bool) -> i32 uses /net:rw, /fs:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var mode = "local"
     var endpoint = cdir
     var rev = 0i64
@@ -1272,7 +1298,7 @@ func run_image_cmd(
     token: str,
     pos_args: []str,
     now_ms: i64,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if pos_args.len == 0 || pos_args[0] == "ls" || pos_args[0] == "list" {
         if server_addr.len > 0 {
             var st = 0i32
@@ -1394,7 +1420,7 @@ func run_quick_job(
     budget_micros: i64,
     cmd_args: []str,
     now_ms: i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     if cmd_args.len == 0 {
         eprintln("usage: k8d run [--image <repo:tag>] [--isolation <tier>] [--allowlist <hosts>] [--budget <micros>] -- <cmd...>")
         return 2
@@ -1672,7 +1698,7 @@ func run_events_cmd(
     limit: usize,
     follow: bool,
     as_json: bool,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var cursor = since_id_init
     if server_addr.len == 0 {
         var t_ev: cluster.Tables
@@ -1729,7 +1755,7 @@ func run_remote_exec_cmd(
     actor_id: str,
     cmd_args: []str,
     as_json: bool,
-) -> i32 uses /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var w = json.JsonInit(g_req_buf.len)
     json.ObjBegin(&mut w, g_req_buf[0..g_req_buf.len])
     json.Key(&mut w, g_req_buf[0..g_req_buf.len], b"actor_id")
@@ -1785,7 +1811,7 @@ func run_remote_exec_cmd(
     return exit_code
 }
 
-func print_cron_table(doc: []u8) {
+func print_cron_table(doc: []u8) uses /io/stdout:wo {
     println("NAME\tEVERY_S\tENABLED\tRUNS\tISOLATION\tLAST_RUN_ID")
     if doc.len < 2 || doc[0] != 91u8 { return }
     var pos = json.SkipWs(doc, 1)
@@ -1836,7 +1862,7 @@ func run_cron_cmd(
     iso_arg: str,
     as_json: bool,
     pos_args: []str,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var action = "list"
     if pos_args.len > 0 { action = pos_args[0] }
     if action == "list" || action == "ls" {
@@ -1981,7 +2007,7 @@ func run_cron_cmd(
     return 2
 }
 
-func print_artifacts_table(doc: []u8) {
+func print_artifacts_table(doc: []u8) uses /io/stdout:wo {
     println("KEY\tRUN_ID\tBYTES\tCONTENT_TYPE\tDIGEST")
     if doc.len < 2 || doc[0] != 91u8 { return }
     var pos = json.SkipWs(doc, 1)
@@ -2066,7 +2092,7 @@ func run_artifacts_cmd(
     as_json: bool,
     pos_args: []str,
     now_ms: i64,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var action = "list"
     if pos_args.len > 0 { action = pos_args[0] }
     if action == "list" || action == "ls" {
@@ -2253,7 +2279,7 @@ func run_artifacts_cmd(
     return 2
 }
 
-func print_secrets_table(doc: []u8) {
+func print_secrets_table(doc: []u8) uses /io/stdout:wo {
     println("NAME\tNAMESPACE\tSHA256\tUPDATED_MS")
     if doc.len < 2 || doc[0] != 91u8 { return }
     var pos = json.SkipWs(doc, 1)
@@ -2314,7 +2340,7 @@ func run_vault_cmd(
     as_json: bool,
     pos_args: []str,
     now_ms: i64,
-) -> i32 uses /fs:rw, /net:rw, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     var action = "status"
     if pos_args.len > 0 { action = pos_args[0] }
     if action == "status" {
@@ -2439,7 +2465,7 @@ func run_rollout_cmd(
     as_json: bool,
     pos_args: []str,
     now_ms: i64,
-) -> i32 uses /fs:rw, /net:rw, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if pos_args.len < 1 || image_arg.len == 0 {
         eprintln("usage: k8d rollout <service> --image <img_ref> [--dir <dir>] [--server <addr>] [--token <tok>] [--json]")
         return 2
@@ -2753,7 +2779,7 @@ func run_secret_cmd(
 var g_p9_cli_dir_buf: [16384]u8
 var g_p9_cli_data: [65536]u8
 
-func p9_cli_discover_addr(dir: str, explicit: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+func p9_cli_discover_addr(dir: str, explicit: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro, /proc:exec {
     if explicit.len > 0 { return explicit }
     let env_p9 = env.GetOr("KUDANETES_P9", "")
     if env_p9.len > 0 {
@@ -2929,7 +2955,7 @@ func run_cpu_cmd(
     rw: bool,
     isolation: str,
     cmd_args: []str,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /proc:exec, /io/stdout:wo, /io/stderr:wo {
     if mount_dir.len == 0 || cmd_args.len == 0 {
         eprintln("usage: k8d cpu --mount <dir> [--rw] [--server <addr>] [--token <tok>] [--dir <dir>] -- <cmd...>")
         return 2
@@ -3083,7 +3109,7 @@ func run_9p_cmd(
     dir: str,
     p9_addr_arg: str,
     pos_args: []str,
-) -> i32 uses /fs:ro, /net:rw, /env:ro, /clock:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:ro, /net:rw, /env:ro, /clock:ro, /proc:exec, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     if pos_args.len == 0 {
         eprintln("usage: k8d 9p <ls|cat|write|submit> [args...] [--p9 <addr|unix:path>] [--dir <dir>]")
         return 2
@@ -3425,6 +3451,10 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     var ca_file_arg = ""
     var fed_peer_arg = ""
     var fed_art_key_arg = ""
+    var snapshot_ref_arg = ""
+    var vm_pool_flag = false
+    var record_tape_arg = ""
+    var replay_tape_arg = ""
     var ttl_sec_arg = 0i64
     var saw_dashdash = false
     var iso_set = false
@@ -3717,6 +3747,32 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         }
         if flags && arg == "--spillover" {
             spillover_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--vm-pool" {
+            vm_pool_flag = true
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--record-tape" {
+            i = i + 1
+            if i >= argc { return 2 }
+            record_tape_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--replay-tape" {
+            i = i + 1
+            if i >= argc { return 2 }
+            replay_tape_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--snapshot" {
+            i = i + 1
+            if i >= argc { return 2 }
+            snapshot_ref_arg = os.argv(i)
             i = i + 1
             continue
         }
@@ -4128,8 +4184,18 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             let _ = cluster.Save(cdir)
         }
         write_endpoint_file(dir, eff_listen)
+        if !vm_pool_flag {
+            let vp_ev = os.env("KUDANETES_VM_POOL") ?? ""
+            if vp_ev == "1" || vp_ev == "true" { vm_pool_flag = true }
+        }
+        if record_tape_arg.len == 0 {
+            record_tape_arg = os.env("KUDANETES_RECORD_TAPE") ?? ""
+        }
+        if replay_tape_arg.len == 0 {
+            replay_tape_arg = os.env("KUDANETES_REPLAY_TAPE") ?? ""
+        }
         if detach_mode {
-            return run_up_detached(dir, eff_listen, eff_iso, eff_tok, tok_path_disp, node_num, peers[0..peer_cnt], mtls_only_flag, no_mtls_flag, cluster_id_arg, region_arg, tier_arg, cost_micros)
+            return run_up_detached(dir, eff_listen, eff_iso, eff_tok, tok_path_disp, node_num, peers[0..peer_cnt], mtls_only_flag, no_mtls_flag, cluster_id_arg, region_arg, tier_arg, cost_micros, vm_pool_flag, record_tape_arg, replay_tape_arg)
         }
         var up_abs_b: [512]u8
         let up_abs = absolutize_path(dir, up_abs_b[0..512])
@@ -4146,6 +4212,22 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         let up_fact_sock = join_dir(up_abs, b".k8d/factotum.sock", up_fact_sock_b[0..512])
         if up_fact_sock.len > 0 && up_fact_sock.len < 104 {
             cluster.SetServerFactotumSock(up_fact_sock)
+        }
+        var up_eg_sock_b: [512]u8
+        let up_eg_sock = join_dir(up_abs, b".k8d/egress.sock", up_eg_sock_b[0..512])
+        if up_eg_sock.len > 0 && up_eg_sock.len < 104 {
+            cluster.SetServerEgressSock(up_eg_sock)
+        }
+        if vm_pool_flag {
+            var up_vp_sock_b: [512]u8
+            let up_vp_sock = join_dir(up_abs, b".k8d/vm-pool.sock", up_vp_sock_b[0..512])
+            cluster.SetServerVmPool(true, up_vp_sock)
+        }
+        if record_tape_arg.len > 0 {
+            cluster.SetServerRecordTapePath(record_tape_arg)
+        }
+        if replay_tape_arg.len > 0 {
+            cluster.SetServerReplayTapePath(replay_tape_arg)
         }
         if eff_p9.len > 0 {
             cluster.SetServerP9Addr(eff_p9)
@@ -4691,7 +4773,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
 
     if sub == "fed" {
         if pos_cnt == 0 {
-            eprintln("usage: k8d fed <peer|peers|remove|status|probe|dispatch|pull-artifact> [options]")
+            eprintln("usage: k8d fed <peer|peers|remove|status|probe|dispatch|pull-artifact|migrate> [options]")
             return 2
         }
         let fop = pos_args[0]
@@ -4911,7 +4993,41 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             if pst >= 200 && pst < 300 { return 0 }
             return 1
         }
-        eprintln("usage: k8d fed <peer|peers|remove|status|probe|dispatch|pull-artifact> [options]")
+        if fop == "migrate" {
+            if pos_cnt < 2 || fed_peer_arg.len == 0 {
+                eprintln("usage: k8d fed migrate <actor-id> --peer <cluster_id> [--snapshot <ref>]")
+                return 2
+            }
+            let mig_actor = pos_args[1]
+            if server_addr.len > 0 {
+                var w = json.JsonInit(2048)
+                json.ObjBegin(&mut w, g_doc[0..2048])
+                json.Key(&mut w, g_doc[0..2048], b"actor_id")
+                json.StrVal(&mut w, g_doc[0..2048], mig_actor.as_bytes())
+                json.Key(&mut w, g_doc[0..2048], b"peer_id")
+                json.StrVal(&mut w, g_doc[0..2048], fed_peer_arg.as_bytes())
+                if snapshot_ref_arg.len > 0 {
+                    json.Key(&mut w, g_doc[0..2048], b"snapshot_ref")
+                    json.StrVal(&mut w, g_doc[0..2048], snapshot_ref_arg.as_bytes())
+                }
+                json.ObjEnd(&mut w, g_doc[0..2048])
+                let rn = cluster.HttpCallFollowRedirect(server_addr, b"POST", b"/api/v1/fed/migrate", token.as_bytes(), b"application/json", g_doc[0..w.pos], g_out[0..g_out.len], &mut st)
+                if rn > 0 { println("{}", str.from_bytes(g_out[0..rn])) }
+                if st >= 200 && st < 300 { return 0 }
+                return 1
+            }
+            var t_mig: cluster.Tables
+            if !cluster.LoadOrInit(cdir, &mut t_mig) { return 1 }
+            let _ = cluster.EnsureClusterPKI(cdir)
+            let _ = cluster.LoadFedPeers(cdir)
+            let now_ms = (clock.wall_ns() / 1000000u64) as i64
+            var mlen = 0usize
+            let mst = cluster.FedMigrateActor(cdir, &mut t_mig, mig_actor.as_bytes(), fed_peer_arg.as_bytes(), snapshot_ref_arg.as_bytes(), now_ms, g_out[0..g_out.len], &mut mlen)
+            if mlen > 0 { println("{}", str.from_bytes(g_out[0..mlen])) }
+            if mst >= 200 && mst < 300 { return 0 }
+            return 1
+        }
+        eprintln("usage: k8d fed <peer|peers|remove|status|probe|dispatch|pull-artifact|migrate> [options]")
         return 2
     }
 
@@ -4937,6 +5053,22 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         let srv_fact_sock = join_dir(srv_abs, b".k8d/factotum.sock", srv_fact_sock_b[0..512])
         if srv_fact_sock.len > 0 && srv_fact_sock.len < 104 {
             cluster.SetServerFactotumSock(srv_fact_sock)
+        }
+        var srv_eg_sock_b: [512]u8
+        let srv_eg_sock = join_dir(srv_abs, b".k8d/egress.sock", srv_eg_sock_b[0..512])
+        if srv_eg_sock.len > 0 && srv_eg_sock.len < 104 {
+            cluster.SetServerEgressSock(srv_eg_sock)
+        }
+        if vm_pool_flag {
+            var srv_vp_sock_b: [512]u8
+            let srv_vp_sock = join_dir(srv_abs, b".k8d/vm-pool.sock", srv_vp_sock_b[0..512])
+            cluster.SetServerVmPool(true, srv_vp_sock)
+        }
+        if record_tape_arg.len > 0 {
+            cluster.SetServerRecordTapePath(record_tape_arg)
+        }
+        if replay_tape_arg.len > 0 {
+            cluster.SetServerReplayTapePath(replay_tape_arg)
         }
         if ss_peers_spec.len > 0 {
             var eff_pod = pod_name

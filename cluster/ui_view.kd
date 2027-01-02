@@ -230,12 +230,25 @@ func RenderClusterShimuPage(
         var z_last = 0u64
         var z_alive = false
         CellsZygoteStats(&mut z_execs, &mut z_last, &mut z_alive)
+        var vp_en = false
+        var vp_run = false
+        var vp_pid = 0u32
+        var vp_tot = 0u32
+        var vp_rdy = 0u32
+        var vp_ex = 0u64
+        var vp_hits = 0u64
+        var vp_cold = 0u64
+        var vp_ev = 0u64
+        VmPoolStats(&mut vp_en, &mut vp_run, &mut vp_pid, &mut vp_tot, &mut vp_rdy, &mut vp_ex, &mut vp_hits, &mut vp_cold, &mut vp_ev)
         var nb1: [32]u8
         var nb2: [32]u8
         var nb3: [32]u8
         var nb4: [32]u8
         var nb5: [32]u8
         var nb6: [32]u8
+        var nb7: [32]u8
+        var nb8: [32]u8
+        var nb9: [32]u8
         n = k8d_put(out, n, b"<div class='k8d-card'><strong>Secrets (metadata only):</strong> ")
         n = web.Escaped(out, n, sec_cnt_s)
         n = k8d_put(out, n, b" &middot; <strong>Cron Schedules:</strong> ")
@@ -250,6 +263,14 @@ func RenderClusterShimuPage(
         if z_alive { n = k8d_put(out, n, b"warm") } else { n = k8d_put(out, n, b"idle") }
         n = k8d_put(out, n, b" execs=")
         n = web.Escaped(out, n, fmt_u64(z_execs, nb4[0..32]))
+        n = k8d_put(out, n, b" &middot; <strong>vm-pool:</strong> ")
+        if vp_run { n = k8d_put(out, n, b"warm") } else { n = k8d_put(out, n, b"idle") }
+        n = k8d_put(out, n, b" ")
+        n = web.Escaped(out, n, fmt_u64(vp_rdy as u64, nb7[0..32]))
+        n = k8d_put(out, n, b"/")
+        n = web.Escaped(out, n, fmt_u64(vp_tot as u64, nb8[0..32]))
+        n = k8d_put(out, n, b" hits=")
+        n = web.Escaped(out, n, fmt_u64(vp_hits, nb9[0..32]))
         n = k8d_put(out, n, b" &middot; <strong>GPUs:</strong> ")
         n = web.Escaped(out, n, fmt_i64(GpuFreeCount() as i64, nb5[0..32]))
         n = k8d_put(out, n, b"/")

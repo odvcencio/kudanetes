@@ -156,7 +156,7 @@ func reg_gen_uuid(mut out: []mut u8) -> usize uses /rand:ro {
     return fr.val as usize
 }
 
-func reg_put_blob_bytes(cluster_dir: str, data: []u8, mut hex_out: []mut u8) -> bool uses /fs:rw {
+func reg_put_blob_bytes(cluster_dir: str, data: []u8, mut hex_out: []mut u8) -> bool uses /fs:rw, /rand:ro {
     if sha256_hex(data, hex_out) != 64 { return false }
     let _ = stdfs.EnsureDir(reg_blobs_dir(cluster_dir, g_reg_p1[0..512]))
     let dst = reg_blob_path(cluster_dir, hex_out[0..64], g_reg_p2[0..512])
@@ -750,7 +750,7 @@ func PushTarToLocalRegistry(
     tar_path: str,
     now_ms: i64,
     mut dig_out: []mut u8,
-) -> bool uses /fs:rw {
+) -> bool uses /fs:rw, /rand:ro {
     if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
     var layer_hex: [64]u8
     var layer_sz = 0u64
@@ -1071,7 +1071,7 @@ func GarbageCollectRegistry(cluster_dir: str, t: &Tables, dry_run: bool, mut out
     return w.pos
 }
 
-func DeleteLocalRegistryImage(cluster_dir: str, t: &mut Tables, repo: []u8, tag: []u8) -> bool uses /fs:rw {
+func DeleteLocalRegistryImage(cluster_dir: str, t: &mut Tables, repo: []u8, tag: []u8) -> bool uses /fs:rw, /rand:ro {
     if !IsValidRegistryRepo(repo) || !IsValidRegistryRef(tag) { return false }
     var rk: [260]u8
     let rkn = reg_ref_key(repo, tag, rk[0..260])

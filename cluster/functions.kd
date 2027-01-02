@@ -292,7 +292,7 @@ func FnWriteStatsJSON(name: []u8, mut dst: []mut u8) -> usize {
     return w.pos
 }
 
-func SaveFunctions(cluster_dir: str) -> bool uses /fs:rw {
+func SaveFunctions(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     if cluster_dir.len == 0 { return false }
     var kdir_b: [512]u8
     let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
@@ -445,7 +445,7 @@ func FnDeploy(
     spec_json: []u8,
     now_ms: i64,
     mut out_json: []mut u8,
-) -> i32 uses /fs:rw {
+) -> i32 uses /fs:rw, /rand:ro {
     var name_b: [64]u8
     let name_n = json_unescape_copy(j_str(spec_json, b"name"), name_b[0..64])
     if name_n == 0 || !vol_valid_name(name_b[0..name_n]) {
@@ -782,7 +782,7 @@ func FnDeploy(
     return 0
 }
 
-func FnSetTraffic(cluster_dir: str, name: []u8, split_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw {
+func FnSetTraffic(cluster_dir: str, name: []u8, split_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /rand:ro {
     let idx_i = FnFind(name)
     if idx_i < 0 {
         let n = c_copy(out_json, b"{\"error\":\"function not found\"}")
@@ -1388,7 +1388,7 @@ func FnPollAndFinishAsync(
     mut hdr_len: &mut usize,
     mut body_buf: []mut u8,
     mut body_len: &mut usize,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro {
     *done_out = false
     *status_out = 200usize
     *hdr_len = 0

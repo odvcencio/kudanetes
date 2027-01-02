@@ -296,6 +296,25 @@ verify "vm_cap_bridge_scope_gate"(has_lease: bool, is_actor_scoped: bool, path_l
     }
 }
 
+// (q) Egress tape secret-redaction & offline replay airgap gate matches production EgressTapePolicyGate.
+// mode: 0=off, 1=record, 2=replay.
+verify "egress_tape_redaction_and_replay_gate"(mode: u8, vault_sealed: bool, has_secret_hdr: bool, tape_hit: bool, want_live_dial: bool, want_tape_write: bool) {
+    rfork(1) {
+        let m: u64 = mode as u64
+        let is_record: bool = m == 1
+        let is_replay: bool = m == 2
+        let write_ok: bool = is_record && !vault_sealed && !has_secret_hdr
+        let dial_ok: bool = !is_replay
+        let serve_replay_ok: bool = !is_replay || tape_hit
+        let admitted: bool = (!want_tape_write || write_ok) && (!want_live_dial || dial_ok) && (want_tape_write || want_live_dial || serve_replay_ok)
+        verify.invariant(!(want_tape_write && has_secret_hdr) || !admitted, "secret/auth headers never persisted to egress tape")
+        verify.invariant(!(want_tape_write && vault_sealed) || !admitted, "sealed vault strictly forbids egress tape recording")
+        verify.invariant(!(want_live_dial && is_replay) || !admitted, "offline replay mode strictly forbids any live network dial")
+        verify.invariant(!(is_replay && !tape_hit && !want_tape_write && !want_live_dial) || !admitted, "unmatched request in replay mode rejected fail-closed")
+        verify.invariant(!(want_tape_write && !is_record) || !admitted, "tape write forbidden outside record mode")
+    }
+}
+
 func main() -> i32 {
     return 0
 }

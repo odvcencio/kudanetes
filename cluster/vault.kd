@@ -237,7 +237,7 @@ func LoadVaultConfig(cluster_dir: str) -> bool uses /fs:ro {
     return true
 }
 
-func save_vault_config(cluster_dir: str) -> bool uses /fs:rw {
+func save_vault_config(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     var kd: [512]u8
     let kdir = DeriveK8dDir(cluster_dir, kd[0..512])
     let _ = fs.mkdir_all(kdir)
@@ -394,7 +394,7 @@ func LoadSecretVersions(cluster_dir: str) -> usize uses /fs:ro {
     return loaded
 }
 
-func SaveSecretVersions(cluster_dir: str) -> bool uses /fs:rw {
+func SaveSecretVersions(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     var kd: [512]u8
     let kdir = DeriveK8dDir(cluster_dir, kd[0..512])
     let _ = fs.mkdir_all(kdir)

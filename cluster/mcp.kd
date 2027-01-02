@@ -162,7 +162,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.24.0")
+        json.StrVal(&mut w, resp_out, b"0.25.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)

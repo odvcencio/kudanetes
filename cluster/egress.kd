@@ -12,10 +12,16 @@ import (
 )
 
 var g_egress_https: https.Client
-var g_egress_resp: [131072]u8
-var g_egress_hdrs: [8192]u8
-var g_egress_spool_req: [16384]u8
-var g_egress_spool_resp: [131072]u8
+var g_egress_resp: [262144]u8
+var g_egress_hdrs: [16384]u8
+var g_egress_safe_hdrs: [8192]u8
+var g_egress_safe_hdrs_json: [8192]u8
+var g_egress_req_body: [262144]u8
+var g_egress_spool_req: [524288]u8
+var g_egress_spool_resp: [262144]u8
+var g_egress_inj_vals: [8][512]u8
+var g_egress_inj_lens: [8]usize
+var g_egress_sec_tmp: [4096]u8
 var g_egress_p1: [512]u8
 var g_egress_p2: [512]u8
 var g_egress_p3: [512]u8
@@ -151,6 +157,103 @@ func ascii_eq_fold(a: []u8, b: []u8) -> bool {
     return true
 }
 
+// EgressIsSensitiveHeaderName returns true for auth/credential/hop-by-hop headers
+// that callers cannot spoof and that MUST NEVER be recorded into .k8d.tape files.
+func EgressIsSensitiveHeaderName(name: []u8) -> bool {
+    return ascii_eq_fold(name, b"authorization") ||
+        ascii_eq_fold(name, b"proxy-authorization") ||
+        ascii_eq_fold(name, b"x-api-key") ||
+        ascii_eq_fold(name, b"x-goog-api-key") ||
+        ascii_eq_fold(name, b"api-key") ||
+        ascii_eq_fold(name, b"x-auth-token") ||
+        ascii_eq_fold(name, b"x-kudanetes-token") ||
+        ascii_eq_fold(name, b"x-kudanetes-join-token") ||
+        ascii_eq_fold(name, b"cookie") ||
+        ascii_eq_fold(name, b"set-cookie") ||
+        ascii_eq_fold(name, b"host") ||
+        ascii_eq_fold(name, b"content-length") ||
+        ascii_eq_fold(name, b"transfer-encoding") ||
+        ascii_eq_fold(name, b"connection")
+}
+
+func egress_hdr_has_ctl(s: []u8) -> bool {
+    for i in 0usize..s.len {
+        if s[i] == 0u8 || s[i] == 10u8 || s[i] == 13u8 { return true }
+    }
+    return false
+}
+
+func egress_hdr_name_bad(s: []u8) -> bool {
+    if s.len == 0 { return true }
+    for i in 0usize..s.len {
+        if s[i] <= 32u8 || s[i] == 58u8 || s[i] >= 127u8 { return true }
+    }
+    return false
+}
+
+// ParseSafeCallerHeaders extracts non-sensitive HTTP headers from an optional
+// JSON `"headers": {"K":"V",...}` object, rejecting auth headers and CR/LF bytes.
+// Writes wire-format headers into hdr_wire_out and sanitized JSON into hdr_json_out.
+func ParseSafeCallerHeaders(
+    raw_json: []u8,
+    mut hdr_wire_out: []mut u8,
+    mut hdr_json_out: []mut u8,
+    mut hdr_json_len: &mut usize,
+    mut ct_out: []mut u8,
+    mut ct_len: &mut usize,
+) -> usize {
+    *hdr_json_len = 0
+    *ct_len = 0
+    var jw = json.JsonInit(hdr_json_out.len)
+    json.ObjBegin(&mut jw, hdr_json_out)
+    var wpos = 0usize
+    let hf = json.Field(raw_json, b"headers")
+    if hf.err == 0 && hf.val.start < raw_json.len && raw_json[hf.val.start] == 123u8 {
+        let hobj = raw_json[hf.val.start..hf.val.end]
+        var pos = json.SkipWs(hobj, 1)
+        var parsed = 0usize
+        while pos < hobj.len && hobj[pos] != 125u8 && parsed < 16 {
+            if hobj[pos] == 44u8 {
+                pos = json.SkipWs(hobj, pos + 1)
+                continue
+            }
+            let kr = json.ReadValue(hobj, pos)
+            if kr.err != 0 { break }
+            let k_raw = strip_quotes(hobj[kr.val.start..kr.val.end])
+            pos = json.SkipWs(hobj, kr.val.end)
+            if pos >= hobj.len || hobj[pos] != 58u8 { break }
+            pos = json.SkipWs(hobj, pos + 1)
+            let vr = json.ReadValue(hobj, pos)
+            if vr.err != 0 { break }
+            let v_raw = strip_quotes(hobj[vr.val.start..vr.val.end])
+            pos = json.SkipWs(hobj, vr.val.end)
+
+            var kb: [128]u8
+            let kn = json_unescape_copy(k_raw, kb[0..128])
+            var vb: [512]u8
+            let vn = json_unescape_copy(v_raw, vb[0..512])
+            let ks = kb[0..kn]
+            let vs = vb[0..vn]
+            if kn > 0 && !egress_hdr_name_bad(ks) && !egress_hdr_has_ctl(vs) && !EgressIsSensitiveHeaderName(ks) {
+                if ascii_eq_fold(ks, b"content-type") {
+                    *ct_len = c_copy(ct_out, vs)
+                } else if wpos + kn + vn + 4 <= hdr_wire_out.len {
+                    wpos = wpos + c_copy(hdr_wire_out[wpos..hdr_wire_out.len], ks)
+                    wpos = wpos + c_copy(hdr_wire_out[wpos..hdr_wire_out.len], b": ")
+                    wpos = wpos + c_copy(hdr_wire_out[wpos..hdr_wire_out.len], vs)
+                    wpos = wpos + c_copy(hdr_wire_out[wpos..hdr_wire_out.len], b"\r\n")
+                }
+                json.Key(&mut jw, hdr_json_out, ks)
+                json.StrVal(&mut jw, hdr_json_out, vs)
+                parsed = parsed + 1
+            }
+        }
+    }
+    json.ObjEnd(&mut jw, hdr_json_out)
+    if !jw.overflow { *hdr_json_len = jw.pos }
+    return wpos
+}
+
 // BuildGatewaySecretHeaders resolves HeaderName:ENV_VAR bindings in Gateway.secrets
 // from the host/control-plane environment so raw API keys never enter sandbox env/disk.
 func BuildGatewaySecretHeaders(secrets_csv: []u8, mut hdr_out: []mut u8) -> usize uses /env:ro {
@@ -184,6 +287,77 @@ func BuildGatewaySecretHeaders(secrets_csv: []u8, mut hdr_out: []mut u8) -> usiz
                     }
                     pos = pos + c_copy(hdr_out[pos..hdr_out.len], sb)
                     pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"\r\n")
+                }
+            }
+        }
+        sc = se + 1
+    }
+    return pos
+}
+
+// BuildGatewaySecretHeadersWithVault resolves HeaderName:SECRET_NAME bindings from
+// DeltaDB/Vault secrets FIRST (failing closed with vault_sealed_err when Vault is
+// sealed), falling back to host environment variables. Captures injected values in
+// g_egress_inj_vals for defense-in-depth tape/response scrubbing and zeroes scratch.
+func BuildGatewaySecretHeadersWithVault(
+    t: &Tables,
+    secrets_csv: []u8,
+    mut hdr_out: []mut u8,
+    mut inj_cnt_out: &mut usize,
+    mut vault_sealed_err: &mut bool,
+) -> usize uses /env:ro {
+    *inj_cnt_out = 0
+    *vault_sealed_err = false
+    var pos = 0usize
+    var sc = 0usize
+    while sc < secrets_csv.len && pos < hdr_out.len {
+        while sc < secrets_csv.len && (secrets_csv[sc] == 32u8 || secrets_csv[sc] == 44u8) { sc = sc + 1 }
+        var se = sc
+        while se < secrets_csv.len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
+        if se > sc {
+            let tok = secrets_csv[sc..se]
+            var col = -1i64
+            for k in 0usize..tok.len {
+                if tok[k] == 58u8 { col = k as i64; break }
+            }
+            if col > 0 && (col as usize) + 1 < tok.len {
+                let hname = tok[0..col as usize]
+                let ename = tok[(col as usize) + 1..tok.len]
+                var vn = 0usize
+                if t.Ready && FindRowByKey(t.Secrets, ename) >= 0 {
+                    if VaultIsSealed() {
+                        *vault_sealed_err = true
+                        zero_slice(g_egress_sec_tmp[0..g_egress_sec_tmp.len])
+                        return 0
+                    }
+                    vn = GetSecretValue(t, ename, g_egress_sec_tmp[0..g_egress_sec_tmp.len])
+                }
+                if vn == 0 {
+                    let sval = os.env(str.from_bytes(ename)) ?? ""
+                    if sval.len > 0 {
+                        vn = c_copy(g_egress_sec_tmp[0..g_egress_sec_tmp.len], sval.as_bytes())
+                    }
+                }
+                if vn > 0 {
+                    let sb = g_egress_sec_tmp[0..vn]
+                    if *inj_cnt_out < 8 && vn >= 4 {
+                        let slot = *inj_cnt_out
+                        g_egress_inj_lens[slot] = c_copy(g_egress_inj_vals[slot][0..512], sb)
+                        *inj_cnt_out = slot + 1
+                    }
+                    let is_bearer = ascii_eq_fold(hname, b"Bearer") || (ascii_eq_fold(hname, b"Authorization") && !has_byte(sb, 32u8))
+                    if ascii_eq_fold(hname, b"Bearer") {
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"Authorization: Bearer ")
+                    } else if is_bearer {
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], hname)
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b": Bearer ")
+                    } else {
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], hname)
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b": ")
+                    }
+                    pos = pos + c_copy(hdr_out[pos..hdr_out.len], sb)
+                    pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"\r\n")
+                    zero_slice(g_egress_sec_tmp[0..vn])
                 }
             }
         }
@@ -248,17 +422,29 @@ func ParseLLMUsageMicros(resp_body: []u8, in_per_mtok: i64, out_per_mtok: i64) -
     return (in_tok * in_rate + out_tok * out_rate + 999999i64) / 1000000i64
 }
 
-func EgressForwardHTTPEx(
+func egress_wipe_inj_vals(cnt: usize) {
+    for i in 0usize..cnt {
+        if i < 8 {
+            zero_slice(g_egress_inj_vals[i][0..512])
+            g_egress_inj_lens[i] = 0
+        }
+    }
+}
+
+func EgressForwardHTTPFull(
     t: &mut Tables,
     gw_name: []u8,
     method: []u8,
     target_url: []u8,
     cost_micros: i64,
     req_body: []u8,
+    caller_hdrs_wire: []u8,
+    caller_hdrs_json: []u8,
+    caller_ct: []u8,
     live_https: bool,
     mut resp_out: []mut u8,
     mut http_status_out: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     *http_status_out = 500
     let grow = FindRowByKey(t.Gateways, gw_name)
     if grow < 0 {
@@ -294,14 +480,75 @@ func EgressForwardHTTPEx(
         return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
     }
 
+    var eff_method = method
+    if eff_method.len == 0 { eff_method = b"GET" }
+
+    // Offline deterministic replay mode: strictly forbids ANY live external network dial.
+    if EgressTapeMode() == TAPE_MODE_REPLAY {
+        var req_sha: [64]u8
+        let _ = sha256_hex(req_body, req_sha[0..64])
+        var rep_st = 404i32
+        var rep_len = 0usize
+        var rep_cost = 0i64
+        let hit = EgressTapeLookup(eff_method, target_url, req_sha[0..64], g_egress_resp[0..g_egress_resp.len], &mut rep_len, &mut rep_st, &mut rep_cost)
+        if !EgressTapePolicyGate(TAPE_MODE_REPLAY, false, false, hit, false, false) {
+            RecordWatchEvent(t, b"EGRESS_TAPE_MISS", b"Gateway", gw_name, host)
+            *http_status_out = 404
+            return c_copy(resp_out, b"{\"error\":\"EUS5103: egress tape miss (offline replay mode forbids live network)\"}")
+        }
+        var eff_cost = cost_micros
+        if eff_cost == 0 {
+            eff_cost = ParseLLMUsageMicros(g_egress_resp[0..rep_len], 0i64, 0i64)
+            if eff_cost == 0 && rep_cost > 0 { eff_cost = rep_cost }
+        }
+        if eff_cost > 0 {
+            if budget > 0 && spent + eff_cost > budget {
+                RecordWatchEvent(t, b"BUDGET_EXCEEDED", b"Gateway", gw_name, host)
+                *http_status_out = 402
+                return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
+            }
+            let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, spent + eff_cost)
+        }
+        RecordWatchEvent(t, b"EGRESS_REPLAY", b"Gateway", gw_name, host)
+        *http_status_out = rep_st
+        return c_copy(resp_out, g_egress_resp[0..rep_len])
+    }
+
+    if EgressTapeMode() == TAPE_MODE_RECORD && VaultIsSealed() {
+        *http_status_out = 503
+        return c_copy(resp_out, b"{\"error\":\"vault is sealed; egress tape recording unavailable\"}")
+    }
+
+    var inj_cnt = 0usize
+    var sealed_err = false
+    var extra_n = BuildGatewaySecretHeadersWithVault(t, secrets_buf[0..slen], g_egress_hdrs[0..g_egress_hdrs.len], &mut inj_cnt, &mut sealed_err)
+    if sealed_err {
+        egress_wipe_inj_vals(inj_cnt)
+        *http_status_out = 503
+        return c_copy(resp_out, b"{\"error\":\"vault is sealed; egress secret injection unavailable\"}")
+    }
+    // Append sanitized safe caller headers (auth & CR/LF already stripped).
+    if caller_hdrs_wire.len > 0 && extra_n + caller_hdrs_wire.len <= g_egress_hdrs.len {
+        extra_n = extra_n + c_copy(g_egress_hdrs[extra_n..g_egress_hdrs.len], caller_hdrs_wire)
+    }
+    var eff_ct = caller_ct
+    if eff_ct.len == 0 {
+        if req_body.len > 0 && (req_body[0] == 123u8 || req_body[0] == 91u8) {
+            eff_ct = b"application/json"
+        } else {
+            eff_ct = b"application/octet-stream"
+        }
+    }
+
+    var inj_strs: [8]str
+    for ii in 0usize..inj_cnt {
+        inj_strs[ii] = str.from_bytes(g_egress_inj_vals[ii][0..g_egress_inj_lens[ii]])
+    }
+
     let new_spent = spent + cost_micros
     if cost_micros > 0 {
         let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, new_spent)
     }
-
-    let extra_n = BuildGatewaySecretHeaders(secrets_buf[0..slen], g_egress_hdrs[0..g_egress_hdrs.len])
-    var eff_method = method
-    if eff_method.len == 0 { eff_method = b"GET" }
 
     var dial_b: [256]u8
     var dial_n = c_copy(dial_b[0..256], host)
@@ -311,7 +558,15 @@ func EgressForwardHTTPEx(
         is_direct_ip = true
     }
 
+    let now_ms = (clock.wall_ns() / 1000000u64) as i64
+
     if target_url.len >= 7 && c_eq(target_url[0..7], b"http://") && is_direct_ip {
+        if !EgressTapePolicyGate(EgressTapeMode(), false, false, false, true, false) {
+            zero_slice(g_egress_hdrs[0..extra_n])
+            egress_wipe_inj_vals(inj_cnt)
+            *http_status_out = 403
+            return c_copy(resp_out, b"{\"error\":\"EUS5103: live dial forbidden in replay mode\"}")
+        }
         var addr_b: [64]u8
         var ap = c_copy(addr_b[0..64], dial_b[0..dial_n])
         if ap < 64 { addr_b[ap] = 58u8; ap = ap + 1 }
@@ -324,39 +579,62 @@ func EgressForwardHTTPEx(
             eff_method,
             path_b[0..path_n],
             b"",
-            b"application/octet-stream",
+            eff_ct,
             g_egress_hdrs[0..extra_n],
             req_body,
             g_egress_resp[0..g_egress_resp.len],
             &mut fwd_st,
         )
+        zero_slice(g_egress_hdrs[0..extra_n])
         if fwd_st <= 0 {
+            egress_wipe_inj_vals(inj_cnt)
             *http_status_out = 502
             return c_copy(resp_out, b"{\"error\":\"upstream egress dial failed\"}")
         }
+        var eff_charge = cost_micros
         if cost_micros == 0 {
             let metered = ParseLLMUsageMicros(g_egress_resp[0..rn], 0i64, 0i64)
             if metered > 0 {
                 if budget > 0 && spent + metered > budget {
+                    egress_wipe_inj_vals(inj_cnt)
                     RecordWatchEvent(t, b"BUDGET_EXCEEDED", b"Gateway", gw_name, host)
                     *http_status_out = 402
                     return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
                 }
                 let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, spent + metered)
+                eff_charge = metered
                 RecordWatchEvent(t, b"EGRESS_METERED", b"Gateway", gw_name, host)
-                *http_status_out = fwd_st
-                return c_copy(resp_out, g_egress_resp[0..rn])
+            } else {
+                RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
             }
+        } else {
+            RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
         }
-        RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
+        if EgressTapeMode() == TAPE_MODE_RECORD {
+            let _ = EgressTapeAppend(t, gw_name, eff_method, target_url, caller_hdrs_json, req_body, fwd_st, eff_charge, g_egress_resp[0..rn], inj_strs[0..inj_cnt], now_ms)
+        }
+        egress_wipe_inj_vals(inj_cnt)
         *http_status_out = fwd_st
         return c_copy(resp_out, g_egress_resp[0..rn])
     }
 
     // Pure-Kuda TLS 1.3 HTTPS forwarding via std.https.Do (zero /usr/bin/curl).
     if live_https && target_url.len >= 8 && c_eq(target_url[0..8], b"https://") {
+        if !EgressTapePolicyGate(EgressTapeMode(), false, false, false, true, false) {
+            zero_slice(g_egress_hdrs[0..extra_n])
+            egress_wipe_inj_vals(inj_cnt)
+            *http_status_out = 403
+            return c_copy(resp_out, b"{\"error\":\"EUS5103: live dial forbidden in replay mode\"}")
+        }
+        if eff_ct.len > 0 && extra_n + eff_ct.len + 16 <= g_egress_hdrs.len {
+            extra_n = extra_n + c_copy(g_egress_hdrs[extra_n..g_egress_hdrs.len], b"Content-Type: ")
+            extra_n = extra_n + c_copy(g_egress_hdrs[extra_n..g_egress_hdrs.len], eff_ct)
+            extra_n = extra_n + c_copy(g_egress_hdrs[extra_n..g_egress_hdrs.len], b"\r\n")
+        }
         let dres = https.Do(&mut g_egress_https, eff_method, target_url, g_egress_hdrs[0..extra_n], req_body)
+        zero_slice(g_egress_hdrs[0..extra_n])
         if dres.err != 0 {
+            egress_wipe_inj_vals(inj_cnt)
             *http_status_out = 502
             return c_copy(resp_out, b"{\"error\":\"upstream https egress failed\"}")
         }
@@ -371,28 +649,38 @@ func EgressForwardHTTPEx(
         }
         https.Close(&mut g_egress_https)
         if !read_ok {
+            egress_wipe_inj_vals(inj_cnt)
             *http_status_out = 502
             return c_copy(resp_out, b"{\"error\":\"upstream https read failed\"}")
         }
+        var eff_charge = cost_micros
         if cost_micros == 0 {
             let metered = ParseLLMUsageMicros(g_egress_resp[0..total], 0i64, 0i64)
             if metered > 0 {
                 if budget > 0 && spent + metered > budget {
+                    egress_wipe_inj_vals(inj_cnt)
                     RecordWatchEvent(t, b"BUDGET_EXCEEDED", b"Gateway", gw_name, host)
                     *http_status_out = 402
                     return c_copy(resp_out, b"{\"error\":\"EUS5101: gateway budget exceeded\"}")
                 }
                 let _ = UpsertGateway(t, gw_name, allow_buf[0..alen], secrets_buf[0..slen], budget, spent + metered)
+                eff_charge = metered
                 RecordWatchEvent(t, b"EGRESS_METERED", b"Gateway", gw_name, host)
-                *http_status_out = status_code
-                return c_copy(resp_out, g_egress_resp[0..total])
+            } else {
+                RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
             }
+        } else {
+            RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
         }
-        RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
+        if EgressTapeMode() == TAPE_MODE_RECORD {
+            let _ = EgressTapeAppend(t, gw_name, eff_method, target_url, caller_hdrs_json, req_body, status_code, eff_charge, g_egress_resp[0..total], inj_strs[0..inj_cnt], now_ms)
+        }
+        egress_wipe_inj_vals(inj_cnt)
         *http_status_out = status_code
         return c_copy(resp_out, g_egress_resp[0..total])
     }
 
+    zero_slice(g_egress_hdrs[0..extra_n])
     RecordWatchEvent(t, b"EGRESS_OK", b"Gateway", gw_name, host)
     *http_status_out = 200
     var w = json.JsonInit(resp_out.len)
@@ -406,7 +694,25 @@ func EgressForwardHTTPEx(
     json.Key(&mut w, resp_out, b"spent_micros")
     json.I64Val(&mut w, resp_out, new_spent)
     json.ObjEnd(&mut w, resp_out)
+    if EgressTapeMode() == TAPE_MODE_RECORD {
+        let _ = EgressTapeAppend(t, gw_name, eff_method, target_url, caller_hdrs_json, req_body, 200i32, cost_micros, resp_out[0..w.pos], inj_strs[0..inj_cnt], now_ms)
+    }
+    egress_wipe_inj_vals(inj_cnt)
     return w.pos
+}
+
+func EgressForwardHTTPEx(
+    t: &mut Tables,
+    gw_name: []u8,
+    method: []u8,
+    target_url: []u8,
+    cost_micros: i64,
+    req_body: []u8,
+    live_https: bool,
+    mut resp_out: []mut u8,
+    mut http_status_out: &mut i32,
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
+    return EgressForwardHTTPFull(t, gw_name, method, target_url, cost_micros, req_body, b"", b"{}", b"", live_https, resp_out, http_status_out)
 }
 
 func EgressForwardHTTP(
@@ -418,7 +724,7 @@ func EgressForwardHTTP(
     req_body: []u8,
     mut resp_out: []mut u8,
     mut http_status_out: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     return EgressForwardHTTPEx(t, gw_name, method, target_url, cost_micros, req_body, false, resp_out, http_status_out)
 }
 
@@ -431,7 +737,7 @@ var g_egress_unix_ids: [16][128]u8
 var g_egress_unix_id_lens: [16]usize
 var g_egress_unix_paths: [16][512]u8
 var g_egress_unix_path_lens: [16]usize
-var g_egress_unix_resp: [131072]u8
+var g_egress_unix_resp: [262144]u8
 
 func egress_unix_ensure_init() {
     if !g_egress_unix_init {
@@ -509,45 +815,91 @@ func ActorEgressSockPath(actor_id: []u8) -> str {
     return str.from_bytes(g_egress_unix_paths[idx][0..g_egress_unix_path_lens[idx]])
 }
 
+func egress_dispatch_json_req_ex(
+    t: &mut Tables,
+    actor_id: []u8,
+    raw: []u8,
+    allow_gw_override: bool,
+    mut resp_out: []mut u8,
+    mut out_st: &mut i32,
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
+    var gw_b: [128]u8
+    var gw_n = 0usize
+    if actor_id.len > 0 {
+        let arow = FindRowByKey(t.Actors, actor_id)
+        if arow >= 0 {
+            var tmpl_b: [128]u8
+            let tmpl_n = storage.TblGetCell(arow, 1, tmpl_b[0..128])
+            if tmpl_n > 0 {
+                let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
+                if trow >= 0 {
+                    gw_n = storage.TblGetCell(trow, 3, gw_b[0..128])
+                }
+            }
+        }
+    }
+    if gw_n == 0 && allow_gw_override {
+        let gw_req = j_str(raw, b"gateway")
+        if gw_req.len > 0 {
+            gw_n = json_unescape_copy(gw_req, gw_b[0..128])
+        } else {
+            gw_n = c_copy(gw_b[0..128], b"gw-default")
+        }
+    }
+    var meth_b: [16]u8
+    let meth_n = json_unescape_copy(j_str(raw, b"method"), meth_b[0..16])
+    var url_b: [1024]u8
+    let url_n = json_unescape_copy(j_str(raw, b"url"), url_b[0..1024])
+    let cost = j_i64(raw, b"cost_micros", 0i64)
+    let body_n = json_unescape_copy(j_str(raw, b"body"), g_egress_req_body[0..g_egress_req_body.len])
+    var hdr_json_n = 0usize
+    var ct_b: [128]u8
+    var ct_n = 0usize
+    let hdr_wire_n = ParseSafeCallerHeaders(
+        raw,
+        g_egress_safe_hdrs[0..g_egress_safe_hdrs.len],
+        g_egress_safe_hdrs_json[0..g_egress_safe_hdrs_json.len],
+        &mut hdr_json_n,
+        ct_b[0..128],
+        &mut ct_n,
+    )
+    if gw_n == 0 {
+        *out_st = 403
+        return c_copy(resp_out, b"{\"error\":\"EUS5102: no gateway bound to actor\"}")
+    }
+    return EgressForwardHTTPFull(
+        t,
+        gw_b[0..gw_n],
+        meth_b[0..meth_n],
+        url_b[0..url_n],
+        cost,
+        g_egress_req_body[0..body_n],
+        g_egress_safe_hdrs[0..hdr_wire_n],
+        g_egress_safe_hdrs_json[0..hdr_json_n],
+        ct_b[0..ct_n],
+        true,
+        resp_out,
+        out_st,
+    )
+}
+
 func egress_dispatch_json_req(
     t: &mut Tables,
     actor_id: []u8,
     raw: []u8,
     mut resp_out: []mut u8,
     mut out_st: &mut i32,
-) -> usize uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
-    var gw_b: [128]u8
-    var gw_n = 0usize
-    let arow = FindRowByKey(t.Actors, actor_id)
-    if arow >= 0 {
-        var tmpl_b: [128]u8
-        let tmpl_n = storage.TblGetCell(arow, 1, tmpl_b[0..128])
-        if tmpl_n > 0 {
-            let trow = FindRowByKey(t.Templates, tmpl_b[0..tmpl_n])
-            if trow >= 0 {
-                gw_n = storage.TblGetCell(trow, 3, gw_b[0..128])
-            }
-        }
-    }
-    let method = j_str(raw, b"method")
-    let url = j_str(raw, b"url")
-    let cost = j_i64(raw, b"cost_micros", 0i64)
-    let body = j_str(raw, b"body")
-    if gw_n == 0 {
-        *out_st = 403
-        return c_copy(resp_out, b"{\"error\":\"EUS5102: no gateway bound to actor\"}")
-    }
-    return EgressForwardHTTPEx(t, gw_b[0..gw_n], method, url, cost, body, true, resp_out, out_st)
+) -> usize uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
+    return egress_dispatch_json_req_ex(t, actor_id, raw, false, resp_out, out_st)
 }
 
-func egress_service_unix_slot(t: &mut Tables, actor_id: []u8, slot: usize) -> bool uses /fs:ro, /net:rw, /env:ro, /clock:ro, /rand:ro {
-    let sfd = g_egress_unix_fds[slot]
+func egress_service_unix_fd(t: &mut Tables, actor_id: []u8, sfd: i32, allow_gw_override: bool) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
     if sfd < 0 { return false }
     let cfd = net.accept_timeout(sfd, 0u32) ?? -1i32
     if cfd < 0 { return false }
     var total = 0usize
     while total < g_egress_spool_req.len {
-        let rr = net.read_timeout(cfd, g_egress_spool_req[total..g_egress_spool_req.len], 500u32)
+        let rr = net.read_timeout(cfd, g_egress_spool_req[total..g_egress_spool_req.len], 2000u32)
         if rr.err != 0 || rr.val == 0 { break }
         total = total + rr.val
         var saw_nl = false
@@ -561,15 +913,25 @@ func egress_service_unix_slot(t: &mut Tables, actor_id: []u8, slot: usize) -> bo
         return false
     }
     var out_st = 500i32
-    let rn = egress_dispatch_json_req(t, actor_id, g_egress_spool_req[0..total], g_egress_spool_resp[0..g_egress_spool_resp.len], &mut out_st)
+    let rn = egress_dispatch_json_req_ex(t, actor_id, g_egress_spool_req[0..total], allow_gw_override, g_egress_spool_resp[0..g_egress_spool_resp.len], &mut out_st)
     var nb: [16]u8
     let st_b = fmt_i64(out_st as i64, nb[0..16])
     var wp = c_copy(g_egress_unix_resp[0..g_egress_unix_resp.len], st_b)
     if wp < g_egress_unix_resp.len { g_egress_unix_resp[wp] = 10u8; wp = wp + 1 }
     wp = wp + c_copy(g_egress_unix_resp[wp..g_egress_unix_resp.len], g_egress_spool_resp[0..rn])
-    let _ = net.write_timeout(cfd, g_egress_unix_resp[0..wp], 5000u32)
+    var sent = 0usize
+    while sent < wp {
+        let wr = net.write_timeout(cfd, g_egress_unix_resp[sent..wp], 5000u32)
+        if wr.err != 0 || wr.val == 0 { break }
+        sent = sent + wr.val
+    }
     net.close(cfd)
     return true
+}
+
+func egress_service_unix_slot(t: &mut Tables, actor_id: []u8, slot: usize) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
+    let sfd = g_egress_unix_fds[slot]
+    return egress_service_unix_fd(t, actor_id, sfd, false)
 }
 
 func actor_egress_dir(cluster_dir: str, actor_id: []u8, mut dst: []mut u8) -> str {

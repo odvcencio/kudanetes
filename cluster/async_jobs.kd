@@ -395,7 +395,21 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
     } else if is_rem {
         ok = StartRemoteAsync(cluster_dir, str.from_bytes(naddr_b[0..naddr_n]), child_copy[0..child_n], eff_iso, img_b[0..img_n], airgap, ckpt[0..64], args[0..ac])
     } else {
+        let aj_allow = g_async_jobs[slot_idx].Job.Allowlist[0..g_async_jobs[slot_idx].Job.AllowlistLen]
+        let aj_allow_stateless = aj_allow.len == 0 || c_eq(aj_allow, b"*") || c_eq(aj_allow, b"none")
+        let aj_stateless = g_async_jobs[slot_idx].Job.StepCount == 1 &&
+            g_async_jobs[slot_idx].Job.VolumeCount == 0 &&
+            g_async_jobs[slot_idx].Job.SecretCount == 0 &&
+            aj_allow_stateless &&
+            g_async_jobs[slot_idx].Job.ExtraEnvCount == 0 &&
+            !g_async_jobs[slot_idx].Job.HasP9Mount &&
+            g_async_jobs[slot_idx].Job.Steps[si].NsBindCount == 0 &&
+            !g_async_jobs[slot_idx].Job.Steps[si].NsHasOut &&
+            g_async_jobs[slot_idx].Job.Steps[si].NsFactotumCount == 0 &&
+            sec_n == 0
+        SetVmStatelessPoolEligible(aj_stateless)
         ok = StartLocalAsync(cluster_dir, child_copy[0..child_n], eff_iso, img_b[0..img_n], airgap, args[0..ac], sec_envs[0..sec_n])
+        SetVmStatelessPoolEligible(false)
     }
     if !ok {
         terminate_branch_actor(cluster_dir, t, child_copy[0..child_n], nid_b[0..nid_n], naddr_b[0..naddr_n], is_rem, false)

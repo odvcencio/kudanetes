@@ -405,7 +405,7 @@ func SelectOCIIndexDigest(index_json: []u8, target_arch: []u8, mut digest_out: [
     return 0
 }
 
-func rf_fetch_https_ex(url: []u8, extra_hdr: []u8, mut dst: []mut u8, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> i64 uses /net:rw, /fs:ro, /clock:ro {
+func rf_fetch_https_ex(url: []u8, extra_hdr: []u8, mut dst: []mut u8, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> i64 uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
     *status_out = 0u16
     *www_auth_len = 0
     let dres = https.Do(&mut g_rf_https, b"GET", url, extra_hdr, b"")
@@ -440,7 +440,7 @@ func rf_fetch_https_ex(url: []u8, extra_hdr: []u8, mut dst: []mut u8, mut status
     return total as i64
 }
 
-func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /fs:ro, /clock:ro {
+func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /fs:ro, /clock:ro, /rand:ro {
     let hdr = b"Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json\r\n"
     var st = 0u16
     var wa_n = 0usize
@@ -448,7 +448,7 @@ func rf_fetch_https_to_buf(url: []u8, mut dst: []mut u8) -> i64 uses /net:rw, /f
     return rf_fetch_https_ex(url, hdr, dst, &mut st, wa_b[0..256], &mut wa_n)
 }
 
-func rf_fetch_https_to_file_auth(url: []u8, extra_hdr: []u8, out_path: str, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> bool uses /net:rw, /fs:rw, /clock:ro {
+func rf_fetch_https_to_file_auth(url: []u8, extra_hdr: []u8, out_path: str, mut status_out: &mut u16, mut www_auth_out: []mut u8, mut www_auth_len: &mut usize) -> bool uses /net:rw, /fs:rw, /clock:ro, /rand:ro {
     *status_out = 0u16
     *www_auth_len = 0
     let dres = https.Do(&mut g_rf_https, b"GET", url, extra_hdr, b"")

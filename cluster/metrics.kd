@@ -24,7 +24,7 @@ func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
 
 func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     var p = 0usize
-    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.24.0\",backend=\"deltadb-v0.9.0\"} 1\n")
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.25.0\",backend=\"deltadb-v0.9.0\"} 1\n")
 
     p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
     p = met_u64(dst, p, t.Revision)
@@ -218,6 +218,32 @@ func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     p = met_u64(dst, p, wb)
     p = met_put(dst, p, b"\n# TYPE kudanetes_wal_compactions_total counter\nkudanetes_wal_compactions_total ")
     p = met_u64(dst, p, wcp)
+    var vp_en = false
+    var vp_run = false
+    var vp_pid = 0u32
+    var vp_tot = 0u32
+    var vp_rdy = 0u32
+    var vp_ex = 0u64
+    var vp_hits = 0u64
+    var vp_cold = 0u64
+    var vp_ev = 0u64
+    VmPoolStats(&mut vp_en, &mut vp_run, &mut vp_pid, &mut vp_tot, &mut vp_rdy, &mut vp_ex, &mut vp_hits, &mut vp_cold, &mut vp_ev)
+    var vp_run_i = 0i64
+    if vp_run { vp_run_i = 1i64 }
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_running gauge\nkudanetes_vm_pool_running ")
+    p = met_i64(dst, p, vp_run_i)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_slots_total gauge\nkudanetes_vm_pool_slots_total ")
+    p = met_u64(dst, p, vp_tot as u64)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_slots_ready gauge\nkudanetes_vm_pool_slots_ready ")
+    p = met_u64(dst, p, vp_rdy as u64)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_execs_total counter\nkudanetes_vm_pool_execs_total ")
+    p = met_u64(dst, p, vp_ex)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_warm_hits_total counter\nkudanetes_vm_pool_warm_hits_total ")
+    p = met_u64(dst, p, vp_hits)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_cold_boots_total counter\nkudanetes_vm_pool_cold_boots_total ")
+    p = met_u64(dst, p, vp_cold)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_vm_pool_evictions_total counter\nkudanetes_vm_pool_evictions_total ")
+    p = met_u64(dst, p, vp_ev)
     p = met_put(dst, p, b"\n")
     return p
 }

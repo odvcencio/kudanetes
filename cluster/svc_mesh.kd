@@ -208,7 +208,7 @@ func SvcMeshWriteListJSON(mut dst: []mut u8) -> usize {
     return w.pos
 }
 
-func SaveSvcMesh(cluster_dir: str) -> bool uses /fs:rw {
+func SaveSvcMesh(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     if cluster_dir.len == 0 { return false }
     var kdir_b: [512]u8
     let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
@@ -282,7 +282,7 @@ func LoadSvcMesh(cluster_dir: str) -> usize uses /fs:ro {
     return loaded
 }
 
-func SvcMeshRegisterJSON(cluster_dir: str, raw_json: []u8) -> bool uses /fs:rw {
+func SvcMeshRegisterJSON(cluster_dir: str, raw_json: []u8) -> bool uses /fs:rw, /rand:ro {
     var name_b: [64]u8
     let name_n = json_unescape_copy(j_str(raw_json, b"name"), name_b[0..64])
     if name_n == 0 || !vol_valid_name(name_b[0..name_n]) { return false }
@@ -350,7 +350,7 @@ func SvcMeshRegisterJSON(cluster_dir: str, raw_json: []u8) -> bool uses /fs:rw {
     return SaveSvcMesh(cluster_dir)
 }
 
-func SvcMeshDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
+func SvcMeshDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw, /rand:ro {
     let idx_i = SvcMeshFind(name)
     if idx_i < 0 { return false }
     g_mesh_svcs[idx_i as usize].InUse = false
@@ -368,7 +368,7 @@ func SvcMeshMaterializeBinds(
     caller_cn: []u8,
     is_admin: bool,
     binds: []str,
-) -> bool uses /fs:rw {
+) -> bool uses /fs:rw, /rand:ro {
     if binds.len == 0 { return true }
     var ws_b: [512]u8
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])

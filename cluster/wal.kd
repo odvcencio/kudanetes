@@ -206,7 +206,7 @@ func WalAfterFullCheckpoint(cluster_dir: str, rev: u64) uses /fs:rw {
 }
 
 // SaveCheckpoint atomically writes a full TBS1 checkpoint and compacts state.wal.
-func SaveCheckpoint(cluster_dir: str, t: &Tables) -> bool uses /fs:rw {
+func SaveCheckpoint(cluster_dir: str, t: &Tables) -> bool uses /fs:rw, /rand:ro {
     if !Save(cluster_dir) { return false }
     g_wal_last_rev = t.Revision
     return true
@@ -215,7 +215,7 @@ func SaveCheckpoint(cluster_dir: str, t: &Tables) -> bool uses /fs:rw {
 // SaveIncremental appends only mutated rows/deletes/checkpoints since the last flush
 // to state.wal with fsync durability, compacting to state.tbs1 automatically once the
 // WAL reaches its size/frame threshold.
-func SaveIncremental(cluster_dir: str, t: &Tables) -> bool uses /fs:rw {
+func SaveIncremental(cluster_dir: str, t: &Tables) -> bool uses /fs:rw, /rand:ro {
     if !t.Ready { return false }
     if g_wal_force_compact {
         return SaveCheckpoint(cluster_dir, t)

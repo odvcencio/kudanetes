@@ -54,6 +54,7 @@ var g_fed_path_buf: [512]u8
 var g_fed_dir_buf: [512]u8
 var g_fed_json_buf: [131072]u8
 var g_fed_resp_buf: [2097152]u8
+var g_fed_mig_bundle: [2097152]u8
 var g_fed_svid_pem: [4096]u8
 var g_fed_svid_der: [4096]u8
 var g_fed_der_tmp: [4096]u8
@@ -283,7 +284,7 @@ func FedPeersJSON(mut dst: []mut u8) -> usize {
     return w.pos
 }
 
-func SaveFedPeers(cluster_dir: str) -> bool uses /fs:rw {
+func SaveFedPeers(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     if cluster_dir.len == 0 { return true }
     let kdir = DeriveK8dDir(cluster_dir, g_fed_dir_buf[0..512])
     let _ = stdfs.EnsureDir(kdir)
@@ -321,7 +322,7 @@ func FedAddPeer(
     cost_micros: i64,
     mesh_pub: []u8,
     p9_addr: []u8,
-) -> i32 uses /fs:rw {
+) -> i32 uses /fs:rw, /rand:ro {
     if cluster_id.len == 0 || endpoint.len == 0 || ca_pem.len == 0 || ca_pem.len > 4096 {
         return -1i32
     }
@@ -401,7 +402,7 @@ func FedAddPeer(
     return slot
 }
 
-func FedRemovePeer(cluster_dir: str, cluster_id: []u8) -> bool uses /fs:rw {
+func FedRemovePeer(cluster_dir: str, cluster_id: []u8) -> bool uses /fs:rw, /rand:ro {
     let idx_i = FedFindPeerByID(cluster_id)
     if idx_i < 0 { return false }
     let idx = idx_i as usize
@@ -991,6 +992,379 @@ func FedPullArtifact(
     json.StrVal(&mut w, out_json, dig[0..64])
     json.Key(&mut w, out_json, b"bytes")
     json.U64Val(&mut w, out_json, rn as u64)
+    json.ObjEnd(&mut w, out_json)
+    *out_len = w.pos
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+    return 200i32
+}
+
+func fed_valid_safe_id(s: []u8) -> bool {
+    if s.len == 0 || s.len > 128 { return false }
+    if s[0] == 46u8 || s[0] == 45u8 { return false }
+    for i in 0usize..s.len {
+        let c = s[i]
+        let ok = (c >= 97u8 && c <= 122u8) ||
+            (c >= 65u8 && c <= 90u8) ||
+            (c >= 48u8 && c <= 57u8) ||
+            c == 45u8 || c == 95u8 || c == 46u8
+        if !ok { return false }
+        if c == 46u8 && i + 1 < s.len && s[i + 1] == 46u8 { return false }
+    }
+    return true
+}
+
+func fed_is_hex64(s: []u8) -> bool {
+    if s.len != 64 { return false }
+    for i in 0usize..64 {
+        let c = s[i]
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+    }
+    return true
+}
+
+func fed_validate_eusb1_bytes(bundle: []u8) -> bool {
+    if bundle.len < 8 { return false }
+    if bundle[0] != 69u8 || bundle[1] != 85u8 || bundle[2] != 83u8 ||
+        bundle[3] != 66u8 || bundle[4] != 49u8 || bundle[5] != 0u8 {
+        return false
+    }
+    let fcount = get_u16le(bundle, 6) as usize
+    var pos = 8usize
+    for _i in 0usize..fcount {
+        if pos + 2 > bundle.len { return false }
+        let nlen = get_u16le(bundle, pos) as usize
+        pos = pos + 2
+        if pos + nlen + 4 > bundle.len { return false }
+        let nm = bundle[pos..pos + nlen]
+        pos = pos + nlen
+        let flen = get_u32le(bundle, pos) as usize
+        pos = pos + 4
+        if pos + flen > bundle.len { return false }
+        if !is_safe_rel_path(nm) { return false }
+        pos = pos + flen
+    }
+    return pos == bundle.len
+}
+
+// FedMigrateActor checkpoints an actor's workspace into an EUSB1 bundle, verifies
+// its SHA-256 digest, mints a single-use delegated SPIFFE SVID, transfers the bundle
+// over Hybrid PQ mTLS to the target federated peer, wipes + revokes the SVID, and
+// transitions the local actor to state "migrated".
+func FedMigrateActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    actor_id: []u8,
+    peer_id: []u8,
+    snapshot_ref: []u8,
+    now_ms: i64,
+    mut out_json: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /clock:ro, /rand:ro, /factotum:ctl {
+    *out_len = 0
+    if !fed_valid_safe_id(actor_id) {
+        fed_write_err(out_json, out_len, b"", b"invalid actor_id", 0i64, 0i64)
+        return 400i32
+    }
+    if snapshot_ref.len > 0 && !fed_valid_safe_id(snapshot_ref) {
+        fed_write_err(out_json, out_len, b"", b"invalid snapshot ref", 0i64, 0i64)
+        return 400i32
+    }
+    let idx_i = FedFindPeerByID(peer_id)
+    if idx_i < 0 {
+        fed_write_err(out_json, out_len, b"", b"federated peer not found", 0i64, 0i64)
+        return 404i32
+    }
+    if VaultIsSealed() || !PkiIsInitialized() {
+        fed_write_err(out_json, out_len, b"", b"cluster PKI unavailable or Vault sealed", 0i64, 0i64)
+        return 503i32
+    }
+    let arow = FindRowByKey(t.Actors, actor_id)
+    if arow < 0 {
+        fed_write_err(out_json, out_len, b"", b"actor not found", 0i64, 0i64)
+        return 404i32
+    }
+    var tmpl_b: [128]u8
+    var tmpl_n = storage.TblGetCell(arow, 1, tmpl_b[0..128])
+    if tmpl_n == 0 { tmpl_n = c_copy(tmpl_b[0..128], b"default") }
+    var pool_b: [128]u8
+    var pool_n = storage.TblGetCell(arow, 2, pool_b[0..128])
+    if pool_n == 0 { pool_n = c_copy(pool_b[0..128], b"default") }
+
+    var dig: [64]u8
+    let dn = SuspendActor(cluster_dir, t, actor_id, now_ms, dig[0..64])
+    if dn != 64 {
+        fed_write_err(out_json, out_len, b"", b"failed to checkpoint actor workspace", 0i64, 0i64)
+        return 500i32
+    }
+    var cp_path_b: [512]u8
+    let cp_path = checkpoint_file_path(cluster_dir, dig[0..64], cp_path_b[0..512])
+    let blen_i = read_file_bytes(cp_path, g_fed_mig_bundle[0..g_fed_mig_bundle.len])
+    if blen_i < 8 {
+        fed_write_err(out_json, out_len, b"", b"failed to read actor checkpoint bundle", 0i64, 0i64)
+        return 500i32
+    }
+    let blen = blen_i as usize
+    var verify_sha: [64]u8
+    if sha256_hex(g_fed_mig_bundle[0..blen], verify_sha[0..64]) != 64 || !c_eq(verify_sha[0..64], dig[0..64]) {
+        fed_write_err(out_json, out_len, b"", b"actor checkpoint bundle integrity mismatch", 0i64, 0i64)
+        return 500i32
+    }
+
+    // Mint a short-lived single-use delegated SPIFFE SVID for cross-host PQ mTLS migration.
+    let now_sec = now_ms / 1000i64
+    var svid_cn: [128]u8
+    var cp = c_copy(svid_cn[0..128], b"fed-mig-")
+    let cid = ClusterIdentityID()
+    cp = cp + c_copy(svid_cn[cp..128], cid)
+    var san_b: [256]u8
+    var sp = c_copy(san_b[0..256], b"spiffe://")
+    sp = sp + c_copy(san_b[sp..256], cid)
+    sp = sp + c_copy(san_b[sp..256], b"/mig/")
+    sp = sp + c_copy(san_b[sp..256], actor_id)
+
+    var svid_key: [32]u8
+    var svid_sha: [64]u8
+    let pem_n = PkiIssueLeafCertWithTTL(
+        svid_cn[0..cp],
+        san_b[0..sp],
+        false,
+        true,
+        300i64,
+        now_sec,
+        g_fed_svid_pem[0..4096],
+        svid_key[0..32],
+        svid_sha[0..64],
+    )
+    if pem_n == 0 {
+        zero_slice(svid_key[0..32])
+        fed_write_err(out_json, out_len, b"", b"failed to mint delegated migration SVID", 0i64, 0i64)
+        return 500i32
+    }
+    let der_n = pki_pem_to_der(g_fed_svid_pem[0..pem_n], g_fed_svid_der[0..4096])
+    if der_n == 0 {
+        zero_slice(svid_key[0..32])
+        fed_write_err(out_json, out_len, b"", b"failed to encode delegated migration SVID DER", 0i64, 0i64)
+        return 500i32
+    }
+
+    var path_b: [1024]u8
+    var pp = c_copy(path_b[0..1024], b"/api/v1/fed/migrate/receive?actor_id=")
+    pp = pp + fed_url_encode(actor_id, path_b[pp..1024])
+    pp = pp + c_copy(path_b[pp..1024], b"&template=")
+    pp = pp + fed_url_encode(tmpl_b[0..tmpl_n], path_b[pp..1024])
+    pp = pp + c_copy(path_b[pp..1024], b"&pool=")
+    pp = pp + fed_url_encode(pool_b[0..pool_n], path_b[pp..1024])
+    pp = pp + c_copy(path_b[pp..1024], b"&sha256=")
+    pp = pp + c_copy(path_b[pp..1024], dig[0..64])
+    if snapshot_ref.len > 0 {
+        pp = pp + c_copy(path_b[pp..1024], b"&snapshot_ref=")
+        pp = pp + fed_url_encode(snapshot_ref, path_b[pp..1024])
+    }
+
+    var hp = c_copy(g_fed_hdr_buf[0..1024], b"Content-Type: application/octet-stream\r\nX-Kudanetes-Origin-Cluster: ")
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], cid)
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], b"\r\nX-Kudanetes-Bundle-Sha256: ")
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], dig[0..64])
+    hp = hp + c_copy(g_fed_hdr_buf[hp..1024], b"\r\n")
+
+    let idx = idx_i as usize
+    let ep = str.from_bytes(g_fed_peers[idx].Endpoint[0..g_fed_peers[idx].EndpointLen])
+    var st = 0i32
+    let rn = HttpCallMtlsCustom(
+        ep,
+        b"POST",
+        path_b[0..pp],
+        g_fed_hdr_buf[0..hp],
+        g_fed_mig_bundle[0..blen],
+        g_fed_peers[idx].CaPem[0..g_fed_peers[idx].CaPemLen],
+        g_fed_svid_der[0..der_n],
+        svid_key[0..32],
+        g_fed_resp_buf[0..g_fed_resp_buf.len],
+        &mut st,
+        30000u32,
+    )
+    // Immediately wipe ephemeral SVID private key and revoke single-use SVID in CRL.
+    zero_slice(svid_key[0..32])
+    let _ = RevokeCert(t, svid_sha[0..64], svid_cn[0..cp], b"fed-migrate-single-use", now_ms)
+
+    if st < 200 || st >= 300 {
+        if cluster_dir.len > 0 {
+            let _ = SaveIncremental(cluster_dir, t)
+        }
+        if rn > 0 {
+            *out_len = c_copy(out_json, g_fed_resp_buf[0..rn])
+            return st
+        }
+        fed_write_err(out_json, out_len, b"", b"peer actor migration failed", 0i64, 0i64)
+        return 502i32
+    }
+
+    let _ = UpsertActor(
+        t,
+        actor_id,
+        tmpl_b[0..tmpl_n],
+        pool_b[0..pool_n],
+        b"migrated",
+        g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen],
+        dig[0..64],
+        now_ms,
+    )
+    let _ = EmitClusterEvent(now_ms, b"fed.actor_migrated", actor_id, g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen])
+    if cluster_dir.len > 0 {
+        let _ = SaveIncremental(cluster_dir, t)
+    }
+
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"ok")
+    json.BoolVal(&mut w, out_json, true)
+    json.Key(&mut w, out_json, b"actor_id")
+    json.StrVal(&mut w, out_json, actor_id)
+    json.Key(&mut w, out_json, b"origin")
+    json.StrVal(&mut w, out_json, cid)
+    json.Key(&mut w, out_json, b"peer")
+    json.StrVal(&mut w, out_json, g_fed_peers[idx].ClusterID[0..g_fed_peers[idx].ClusterIDLen])
+    json.Key(&mut w, out_json, b"state")
+    json.StrVal(&mut w, out_json, b"migrated")
+    json.Key(&mut w, out_json, b"checkpoint_sha256")
+    json.StrVal(&mut w, out_json, dig[0..64])
+    json.Key(&mut w, out_json, b"bundle_bytes")
+    json.U64Val(&mut w, out_json, blen as u64)
+    if snapshot_ref.len > 0 {
+        json.Key(&mut w, out_json, b"snapshot_ref")
+        json.StrVal(&mut w, out_json, snapshot_ref)
+    }
+    json.Key(&mut w, out_json, b"svid_revoked")
+    json.BoolVal(&mut w, out_json, true)
+    json.Key(&mut w, out_json, b"svid_sha256")
+    json.StrVal(&mut w, out_json, svid_sha[0..64])
+    json.ObjEnd(&mut w, out_json)
+    *out_len = w.pos
+    if w.pos < out_json.len { out_json[w.pos] = 0u8 }
+    return 200i32
+}
+
+// FedReceiveMigrateActor validates an inbound EUSB1 workspace bundle and exact SHA-256
+// digest over Hybrid PQ mTLS, unpacks it cleanly into the destination actor workspace,
+// and activates the actor in local DeltaDB state.
+func FedReceiveMigrateActor(
+    cluster_dir: str,
+    t: &mut Tables,
+    origin_cluster: []u8,
+    actor_id: []u8,
+    tmpl: []u8,
+    pool: []u8,
+    expected_sha256: []u8,
+    snapshot_ref: []u8,
+    bundle_bytes: []u8,
+    now_ms: i64,
+    mut out_json: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw {
+    *out_len = 0
+    if !fed_valid_safe_id(actor_id) {
+        fed_write_err(out_json, out_len, b"", b"invalid actor_id", 0i64, 0i64)
+        return 400i32
+    }
+    if !fed_is_hex64(expected_sha256) {
+        fed_write_err(out_json, out_len, b"", b"valid 64-hex sha256 required", 0i64, 0i64)
+        return 400i32
+    }
+    if !fed_validate_eusb1_bytes(bundle_bytes) {
+        fed_write_err(out_json, out_len, b"", b"invalid or unsafe EUSB1 bundle", 0i64, 0i64)
+        return 400i32
+    }
+    var actual_sha: [64]u8
+    if sha256_hex(bundle_bytes, actual_sha[0..64]) != 64 || !c_eq(actual_sha[0..64], expected_sha256) {
+        fed_write_err(out_json, out_len, b"", b"EUSB1 bundle SHA-256 verification failed", 0i64, 0i64)
+        return 400i32
+    }
+
+    var ck_dir_b: [512]u8
+    let ck_dir = c_join(cluster_dir, "checkpoints", ck_dir_b[0..512])
+    let _ = fs.mkdir_all(ck_dir)
+    var cp_path_b: [512]u8
+    let cp_path = checkpoint_file_path(cluster_dir, actual_sha[0..64], cp_path_b[0..512])
+    let wrote = fs.write_file(cp_path, bundle_bytes) ?? 0usize
+    if wrote != bundle_bytes.len {
+        fed_write_err(out_json, out_len, b"", b"failed to persist migrated checkpoint bundle", 0i64, 0i64)
+        return 500i32
+    }
+    let _ = RecordCheckpoint(t, actual_sha[0..64], actor_id, b"migrated", bundle_bytes.len as i64, now_ms)
+
+    var ws_b: [512]u8
+    let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
+    if !unpack_bundle_to_dir(cluster_dir, actual_sha[0..64], ws) {
+        fed_write_err(out_json, out_len, b"", b"failed to unpack migrated EUSB1 workspace", 0i64, 0i64)
+        return 400i32
+    }
+
+    var eff_tmpl_b: [128]u8
+    var eff_tmpl_n = 0usize
+    if tmpl.len > 0 && fed_valid_safe_id(tmpl) && FindRowByKey(t.Templates, tmpl) >= 0 {
+        eff_tmpl_n = c_copy(eff_tmpl_b[0..128], tmpl)
+    } else if FindRowByKey(t.Templates, b"default") >= 0 {
+        eff_tmpl_n = c_copy(eff_tmpl_b[0..128], b"default")
+    } else if tmpl.len > 0 && fed_valid_safe_id(tmpl) {
+        eff_tmpl_n = c_copy(eff_tmpl_b[0..128], tmpl)
+    } else {
+        eff_tmpl_n = c_copy(eff_tmpl_b[0..128], b"default")
+    }
+
+    var eff_pool_b: [128]u8
+    var eff_pool_n = 0usize
+    if pool.len > 0 && fed_valid_safe_id(pool) {
+        eff_pool_n = c_copy(eff_pool_b[0..128], pool)
+    } else {
+        eff_pool_n = c_copy(eff_pool_b[0..128], b"default")
+    }
+
+    var node_b: [128]u8
+    var node_n = c_copy(node_b[0..128], b"local-node")
+    let ncnt = storage.TblScan(t.Nodes, g_fed_rows_tmp[0..256])
+    for ni in 0usize..ncnt {
+        let nr = g_fed_rows_tmp[ni] as i32
+        var st_b: [32]u8
+        let st_n = storage.TblGetCell(nr, 6, st_b[0..32])
+        if c_eq(st_b[0..st_n], b"Ready") {
+            let nn = storage.TblGetCell(nr, 0, node_b[0..128])
+            if nn > 0 { node_n = nn; break }
+        }
+    }
+
+    let _ = UpsertActor(
+        t,
+        actor_id,
+        eff_tmpl_b[0..eff_tmpl_n],
+        eff_pool_b[0..eff_pool_n],
+        b"active",
+        node_b[0..node_n],
+        actual_sha[0..64],
+        now_ms,
+    )
+    let _ = EmitClusterEvent(now_ms, b"fed.actor_received", actor_id, origin_cluster)
+
+    var w = json.JsonInit(out_json.len)
+    json.ObjBegin(&mut w, out_json)
+    json.Key(&mut w, out_json, b"ok")
+    json.BoolVal(&mut w, out_json, true)
+    json.Key(&mut w, out_json, b"actor_id")
+    json.StrVal(&mut w, out_json, actor_id)
+    json.Key(&mut w, out_json, b"origin")
+    json.StrVal(&mut w, out_json, origin_cluster)
+    json.Key(&mut w, out_json, b"cluster_id")
+    json.StrVal(&mut w, out_json, ClusterIdentityID())
+    json.Key(&mut w, out_json, b"state")
+    json.StrVal(&mut w, out_json, b"active")
+    json.Key(&mut w, out_json, b"checkpoint_sha256")
+    json.StrVal(&mut w, out_json, actual_sha[0..64])
+    json.Key(&mut w, out_json, b"bundle_bytes")
+    json.U64Val(&mut w, out_json, bundle_bytes.len as u64)
+    if snapshot_ref.len > 0 && fed_valid_safe_id(snapshot_ref) {
+        json.Key(&mut w, out_json, b"snapshot_ref")
+        json.StrVal(&mut w, out_json, snapshot_ref)
+    }
     json.ObjEnd(&mut w, out_json)
     *out_len = w.pos
     if w.pos < out_json.len { out_json[w.pos] = 0u8 }

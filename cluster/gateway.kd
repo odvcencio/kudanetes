@@ -39,7 +39,7 @@ func MarkServerDirty(db: bool, fns: bool) {
     if fns { g_srv_dirty_fns = true }
 }
 
-func FlushServerDirty(cluster_dir: str, t: &Tables, force: bool, now_ms: i64) uses /fs:rw {
+func FlushServerDirty(cluster_dir: str, t: &Tables, force: bool, now_ms: i64) uses /fs:rw, /rand:ro {
     if !g_srv_dirty_db && !g_srv_dirty_fns { return }
     if !force && g_srv_last_flush_ms > 0i64 && (now_ms - g_srv_last_flush_ms) < 250i64 {
         return
@@ -802,6 +802,19 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
         var slen = 0usize
         var rc = 0i32
         var att = 0i32
+        let allow_s = job.Allowlist[0..job.AllowlistLen]
+        let allow_stateless = allow_s.len == 0 || c_eq(allow_s, b"*") || c_eq(allow_s, b"none")
+        let vm_stateless_ok = job.StepCount == 1 &&
+            job.VolumeCount == 0 &&
+            job.SecretCount == 0 &&
+            allow_stateless &&
+            job.ExtraEnvCount == 0 &&
+            !job.HasP9Mount &&
+            stp.NsBindCount == 0 &&
+            !stp.NsHasOut &&
+            stp.NsFactotumCount == 0 &&
+            !created_lease
+        SetVmStatelessPoolEligible(vm_stateless_ok)
         while att <= stp.MaxRetries {
             att = att + 1
             if ac > 0 {
@@ -809,6 +822,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             }
             if rc == 0 { break }
         }
+        SetVmStatelessPoolEligible(false)
         if created_lease {
             LeaseRevokeWithTable(t, actor_id_b[0..actor_id_n], now_ms)
         }
@@ -993,6 +1007,9 @@ func is_admin_route(ps: str) -> bool {
         str.starts_with(ps, "/api/v1/fed/peers/") ||
         ps == "/api/v1/fed/probe" ||
         ps == "/api/v1/fed/artifact-pull" ||
+        ps == "/api/v1/fed/migrate" ||
+        ps == "/api/v1/fed/migrate/receive" ||
+        ps == "/api/v1/egress/tape" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore" ||
         ps == "/api/v1/search" ||
@@ -1006,6 +1023,7 @@ func is_federated_allowed_route(ps: str, method: http.Method) -> bool {
         (method == http.Method.Get && ps == "/api/v1/ca/cert") ||
         (method == http.Method.Get && ps == "/api/v1/ca/crl") ||
         (method == http.Method.Post && ps == "/api/v1/fed/execute") ||
+        (method == http.Method.Post && ps == "/api/v1/fed/migrate/receive") ||
         (method == http.Method.Get && ps == "/api/v1/artifacts/blob") ||
         (method == http.Method.Post && ps == "/api/v1/artifacts") ||
         (method == http.Method.Get && str.starts_with(ps, "/api/v1/volumes/") && str.ends_with(ps, "/blob")) ||
@@ -1023,7 +1041,7 @@ func is_worker_allowed_route(ps: str, method: http.Method) -> bool {
         ps == "/api/v1/nodes/heartbeat" ||
         ps == "/api/v1/raft/status" ||
         str.starts_with(ps, "/api/v1/artifacts") ||
-        str.starts_with(ps, "/api/v1/egress/") ||
+        ps == "/api/v1/egress/forward" ||
         str.starts_with(ps, "/fn/") ||
         str.starts_with(ps, "/api/v1/mesh/call/") ||
         (is_ro && (ps == "/v2" || str.starts_with(ps, "/v2/")))
@@ -1057,6 +1075,7 @@ func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /pro
         }
     }
     let _ = LeasePumpAll(t, now_ms)
+    VmPoolTick(cluster_dir, now_ms)
     if dirty {
         let _ = SaveIncremental(cluster_dir, t)
         if RaftIsLeader() {
@@ -1068,6 +1087,7 @@ func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /pro
 
 var g_srv_req: [2162688]u8
 var g_pump_req: [16384]u8
+var g_gw_egress_body: [262144]u8
 var g_srv_listen_fd: i32 = -1i32
 var g_sse_body: [69632]u8
 var g_art_blob: [2097152]u8
@@ -1385,6 +1405,55 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
     if mesh_enabled {
         println("kudanetes pq-mesh: udp://{} ({})", mesh_listen_addr, MESH_PROTO_NAME)
     }
+    // Configure deterministic egress tape (record/replay) AFTER Vault auto-unseal.
+    var eff_replay_tape = ConfiguredReplayTapePath()
+    if eff_replay_tape.len == 0 { eff_replay_tape = env.GetOr("KUDANETES_REPLAY_TAPE", "") }
+    var eff_record_tape = ConfiguredRecordTapePath()
+    if eff_record_tape.len == 0 { eff_record_tape = env.GetOr("KUDANETES_RECORD_TAPE", "") }
+    if eff_replay_tape.len > 0 {
+        if !EgressTapeSetReplay(eff_replay_tape) {
+            eprintln("kudanetes server: failed to load replay tape {}", eff_replay_tape)
+            net.close(listener.fd)
+            return 1
+        }
+        println("kudanetes egress-tape: replay ({})", eff_replay_tape)
+    } else if eff_record_tape.len > 0 {
+        if !EgressTapeSetRecord(eff_record_tape) {
+            eprintln("kudanetes server: failed to enable record tape {} (invalid path or Vault sealed)", eff_record_tape)
+            net.close(listener.fd)
+            return 1
+        }
+        println("kudanetes egress-tape: record ({})", eff_record_tape)
+    }
+    var eg_sock_b: [512]u8
+    var eff_eg_sock = ConfiguredEgressSock()
+    if eff_eg_sock.len == 0 {
+        eff_eg_sock = DeriveEgressSockFromClusterDir(cluster_dir, eg_sock_b[0..512])
+    }
+    let egress_srv_enabled = eff_eg_sock.len > 0 && EgressServerStart(eff_eg_sock)
+    if egress_srv_enabled {
+        println("kudanetes egress: unix:{}", eff_eg_sock)
+    }
+    var vp_sock_b: [512]u8
+    var eff_vp_sock = ServerVmPoolSock()
+    let env_vp = env.GetOr("KUDANETES_VM_POOL", "")
+    let want_vm_pool = ServerVmPoolEnabled() || env_vp == "1" || env_vp == "true"
+    var vm_pool_started = false
+    if want_vm_pool {
+        if eff_vp_sock.len == 0 {
+            eff_vp_sock = DeriveVmPoolSockFromClusterDir(cluster_dir, vp_sock_b[0..512])
+        }
+        if eff_vp_sock.len > 0 && eff_vp_sock.len < 104 {
+            SetServerVmPool(true, eff_vp_sock)
+            if VmPoolStart(eff_vp_sock, 2u32, 1u32, true) {
+                vm_pool_started = true
+                VmPoolRefreshNow(cluster_dir)
+                println("kudanetes vm-pool: unix:{} (slots=2, prewarm=1, kuda=true)", eff_vp_sock)
+            } else {
+                eprintln("kudanetes server: warning - failed to start supervised warm-VM pool on {}", eff_vp_sock)
+            }
+        }
+    }
     println("kudanetes control plane: http://{}", listen_addr)
     g_srv_shutdown = false
     g_srv_dirty_db = false
@@ -1402,6 +1471,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
         }
         if mesh_enabled {
             let _ = MeshSrvStep(cluster_dir, &mut t, tick_ms)
+        }
+        if egress_srv_enabled {
+            if EgressServerStep(&mut t) {
+                g_srv_dirty_db = true
+            }
         }
         let _ = LeasePumpAll(&t, tick_ms)
         FlushServerDirty(cluster_dir, &t, false, tick_ms)
@@ -1434,12 +1508,18 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             mesh_slot = nfds as i32
             g_srv_pfds[nfds] = meshfd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
         }
+        var eg_slot: i32 = -1i32
+        let egfd = EgressServerListenFd()
+        if egress_srv_enabled && egfd >= 0 && nfds < 48 {
+            eg_slot = nfds as i32
+            g_srv_pfds[nfds] = egfd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
+        }
         let stream_start = nfds
         ReactorCollectPollFds(g_srv_pfds[0..48], g_srv_pev[0..48], &mut nfds)
         for pi in stream_start..nfds { g_srv_pout[pi] = 0u16 }
 
         var poll_ms: u32 = 50u32
-        if p9_enabled || fact_enabled { poll_ms = 10u32 }
+        if p9_enabled || fact_enabled || egress_srv_enabled { poll_ms = 10u32 }
         if ReactorActiveCount() > 0 || CellsZygoteInflightCount() > 0 { poll_ms = 5u32 }
         if ReactorNeedsFastTick() { poll_ms = 2u32 }
         let _ = net.poll(g_srv_pfds[0..nfds], g_srv_pev[0..nfds], g_srv_pout[0..nfds], poll_ms)
@@ -1462,6 +1542,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
         }
         if mesh_slot >= 0 && (g_srv_pout[mesh_slot as usize] & 1u16) != 0u16 {
             let _ = MeshSrvStep(cluster_dir, &mut t, post_ms)
+        }
+        if eg_slot >= 0 && (g_srv_pout[eg_slot as usize] & 1u16) != 0u16 {
+            if EgressServerStep(&mut t) {
+                g_srv_dirty_db = true
+            }
         }
         if (g_srv_pout[0] & 1u16) == 0u16 { continue }
         let conn = net.accept_timeout(listener.fd, 0u32) ?? -1i32
@@ -1491,7 +1576,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             json.Key(&mut hw, g_http_resp[0..1024], b"runtime")
             json.StrVal(&mut hw, g_http_resp[0..1024], b"kudanetes")
             json.Key(&mut hw, g_http_resp[0..1024], b"version")
-            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.24.0")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.25.0")
             json.Key(&mut hw, g_http_resp[0..1024], b"cluster_id")
             json.StrVal(&mut hw, g_http_resp[0..1024], ClusterIdentityID())
             json.Key(&mut hw, g_http_resp[0..1024], b"region")
@@ -1576,6 +1661,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             continue
         }
         if ps == "/metrics" && req.method == http.Method.Get {
+            VmPoolRefreshNow(cluster_dir)
             let mn = WritePrometheusMetrics(&t, g_http_resp[0..g_http_resp.len])
             let _ = gw_send_bytes(conn, 200, b"text/plain; version=0.0.4; charset=utf-8", b"", g_http_resp[0..mn])
             gw_close_conn(conn)
@@ -1616,6 +1702,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             ps == "/api/v1/fed/probe" ||
             ps == "/api/v1/fed/execute" ||
             ps == "/api/v1/fed/artifact-pull" ||
+            ps == "/api/v1/fed/migrate" ||
+            ps == "/api/v1/fed/migrate/receive" ||
+            ps == "/api/v1/egress/tape" ||
             ps == "/api/v1/snapshot" ||
             ps == "/api/v1/snapshot/restore" ||
             ps == "/api/v1/search"
@@ -1889,6 +1978,115 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             var plen = 0usize
             let pst = FedPullArtifact(cluster_dir, &mut t, pid_b[0..pid_n], key_b[0..key_n], rid_b[0..rid_n], now_ms, g_http_resp[0..g_http_resp.len], &mut plen)
             let _ = gw_send_json(conn, pst as usize, b"", g_http_resp[0..plen])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/migrate" && req.method == http.Method.Post {
+            let prev_mig_rev = t.Revision
+            var aid_b: [128]u8
+            let aid_n = json_unescape_copy(j_str(req.body, b"actor_id"), aid_b[0..128])
+            var pid_b: [64]u8
+            var pid_n = json_unescape_copy(j_str(req.body, b"peer_id"), pid_b[0..64])
+            if pid_n == 0 {
+                pid_n = json_unescape_copy(j_str(req.body, b"peer"), pid_b[0..64])
+            }
+            var sref_b: [128]u8
+            var sref_n = json_unescape_copy(j_str(req.body, b"snapshot_ref"), sref_b[0..128])
+            if sref_n == 0 {
+                sref_n = json_unescape_copy(j_str(req.body, b"snapshot"), sref_b[0..128])
+            }
+            var mlen = 0usize
+            let mst = FedMigrateActor(
+                cluster_dir,
+                &mut t,
+                aid_b[0..aid_n],
+                pid_b[0..pid_n],
+                sref_b[0..sref_n],
+                now_ms,
+                g_http_resp[0..g_http_resp.len],
+                &mut mlen,
+            )
+            if t.Revision != prev_mig_rev {
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_mig_rev, t.Revision)
+            }
+            let _ = gw_send_json(conn, mst as usize, b"", g_http_resp[0..mlen])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/fed/migrate/receive" && req.method == http.Method.Post {
+            let prev_rcv_rev = t.Revision
+            let origin_hdr = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Origin-Cluster")
+            var aid_b: [128]u8
+            let aid_n = URLDecodeCopy(gw_query_param(req.target, b"actor_id"), aid_b[0..128])
+            var tmpl_b: [128]u8
+            let tmpl_n = URLDecodeCopy(gw_query_param(req.target, b"template"), tmpl_b[0..128])
+            var pool_b: [128]u8
+            let pool_n = URLDecodeCopy(gw_query_param(req.target, b"pool"), pool_b[0..128])
+            var sref_b: [128]u8
+            let sref_n = URLDecodeCopy(gw_query_param(req.target, b"snapshot_ref"), sref_b[0..128])
+            var sha_q = gw_query_param(req.target, b"sha256")
+            if sha_q.len == 0 {
+                sha_q = gw_req_header(g_srv_req[0..g_srv_req.len], req.headersOff, b"X-Kudanetes-Bundle-Sha256")
+            }
+            var rlen = 0usize
+            let rst = FedReceiveMigrateActor(
+                cluster_dir,
+                &mut t,
+                origin_hdr,
+                aid_b[0..aid_n],
+                tmpl_b[0..tmpl_n],
+                pool_b[0..pool_n],
+                sha_q,
+                sref_b[0..sref_n],
+                req.body,
+                now_ms,
+                g_http_resp[0..g_http_resp.len],
+                &mut rlen,
+            )
+            if t.Revision != prev_rcv_rev {
+                let _ = SaveIncremental(cluster_dir, &t)
+                let _ = ReplicateToPeers(cluster_dir, &t, prev_rcv_rev, t.Revision)
+            }
+            let _ = gw_send_json(conn, rst as usize, b"", g_http_resp[0..rlen])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/egress/tape" && req.method == http.Method.Get {
+            let tn = WriteEgressTapeStatusJSON(g_http_resp[0..g_http_resp.len])
+            let _ = gw_send_json(conn, 200, b"", g_http_resp[0..tn])
+            gw_close_conn(conn)
+            continue
+        }
+        if ps == "/api/v1/egress/tape" && req.method == http.Method.Post {
+            var mode_b: [32]u8
+            let mode_n = json_unescape_copy(j_str(req.body, b"mode"), mode_b[0..32])
+            var path_b: [512]u8
+            let path_n = json_unescape_copy(j_str(req.body, b"path"), path_b[0..512])
+            let ms = mode_b[0..mode_n]
+            let tp = str.from_bytes(path_b[0..path_n])
+            if c_eq(ms, b"off") {
+                EgressTapeReset()
+                let tn = WriteEgressTapeStatusJSON(g_http_resp[0..g_http_resp.len])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..tn])
+            } else if c_eq(ms, b"record") {
+                if VaultIsSealed() {
+                    let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault sealed: refusing to record egress tape\"}")
+                } else if !EgressTapeSetRecord(tp) {
+                    let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid or unsafe record tape path\"}")
+                } else {
+                    let tn = WriteEgressTapeStatusJSON(g_http_resp[0..g_http_resp.len])
+                    let _ = gw_send_json(conn, 200, b"", g_http_resp[0..tn])
+                }
+            } else if c_eq(ms, b"replay") {
+                if !EgressTapeSetReplay(tp) {
+                    let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"failed to load replay tape\"}")
+                } else {
+                    let tn = WriteEgressTapeStatusJSON(g_http_resp[0..g_http_resp.len])
+                    let _ = gw_send_json(conn, 200, b"", g_http_resp[0..tn])
+                }
+            } else {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"mode must be off, record, or replay\"}")
+            }
             gw_close_conn(conn)
             continue
         }
@@ -2954,6 +3152,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
         }
 
         if ps == "/" || ps == "/ui" || str.starts_with(ps, "/ui/") {
+            VmPoolRefreshNow(cluster_dir)
             var hdr_b: [1024]u8
             var hdr_n = 0usize
             let n = RenderClusterShimuPage(g_srv_req[0..g_srv_req.len], req.headersOff, ps, &t, g_http_resp[0..g_http_resp.len], hdr_b[0..1024], &mut hdr_n)
@@ -2966,6 +3165,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             }
             let _ = gw_write_json(conn, 200, g_http_resp[0..mn])
         } else if ps == "/api/v1/status" {
+            VmPoolRefreshNow(cluster_dir)
             let n = WriteStatusJSON(&t, g_http_resp[0..g_http_resp.len])
             let _ = gw_write_json(conn, 200, g_http_resp[0..n])
         } else if (ps == "/api/v1/jobs/logs" || ps == "/api/v1/jobs/status") && req.method == http.Method.Get {
@@ -3201,8 +3401,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             json.ObjEnd(&mut w, g_http_resp[0..g_http_resp.len])
             let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/egress/forward" && req.method == http.Method.Post {
+            var gw_b: [128]u8
             var gw = query_param(req.target, b"gateway")
-            if gw.len == 0 { gw = j_str(req.body, b"gateway") }
+            if gw.len == 0 {
+                let gwn = json_unescape_copy(j_str(req.body, b"gateway"), gw_b[0..128])
+                gw = gw_b[0..gwn]
+            }
             var url_raw = query_param(req.target, b"url")
             var url_dec: [1024]u8
             var url = url_raw
@@ -3210,19 +3414,46 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
                 let un = URLDecodeCopy(url_raw, url_dec[0..1024])
                 url = url_dec[0..un]
             } else {
-                url = j_str(req.body, b"url")
+                let un = json_unescape_copy(j_str(req.body, b"url"), url_dec[0..1024])
+                url = url_dec[0..un]
             }
+            var meth_b: [16]u8
             var method = query_param(req.target, b"method")
-            if method.len == 0 { method = j_str(req.body, b"method") }
+            if method.len == 0 {
+                let mn = json_unescape_copy(j_str(req.body, b"method"), meth_b[0..16])
+                method = meth_b[0..mn]
+            }
             var cost = 0i64
             let cost_q = query_param(req.target, b"cost_micros")
             if cost_q.len > 0 { cost = parse_i64(cost_q) }
             else { cost = j_i64(req.body, b"cost_micros", 0i64) }
             var fwd_body = req.body
             let bf = json.Field(req.body, b"body")
-            if bf.err == 0 { fwd_body = j_str(req.body, b"body") }
+            if bf.err == 0 {
+                let bn = json_unescape_copy(strip_quotes(req.body[bf.val.start..bf.val.end]), g_gw_egress_body[0..g_gw_egress_body.len])
+                fwd_body = g_gw_egress_body[0..bn]
+            }
+            var chdr_wire: [2048]u8
+            var chdr_json: [2048]u8
+            var chdr_json_n = 0usize
+            var cct_b: [128]u8
+            var cct_n = 0usize
+            let chdr_wire_n = ParseSafeCallerHeaders(req.body, chdr_wire[0..2048], chdr_json[0..2048], &mut chdr_json_n, cct_b[0..128], &mut cct_n)
             var out_st = 200i32
-            let rn = EgressForwardHTTPEx(&mut t, gw, method, url, cost, fwd_body, true, g_http_resp[0..g_http_resp.len], &mut out_st)
+            let rn = EgressForwardHTTPFull(
+                &mut t,
+                gw,
+                method,
+                url,
+                cost,
+                fwd_body,
+                chdr_wire[0..chdr_wire_n],
+                chdr_json[0..chdr_json_n],
+                cct_b[0..cct_n],
+                true,
+                g_http_resp[0..g_http_resp.len],
+                &mut out_st,
+            )
             let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let _ = gw_send_json(conn, out_st as usize, b"", g_http_resp[0..rn])
@@ -3500,6 +3731,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
     }
     if mesh_enabled {
         MeshSrvStop()
+    }
+    if egress_srv_enabled {
+        EgressServerStop()
+    }
+    if vm_pool_started || ServerVmPoolEnabled() {
+        let _ = VmPoolStop(eff_vp_sock)
     }
     net.close(listener.fd)
     if ovl_cleaned > 0 {

@@ -395,7 +395,7 @@ func EncodeSnapshotBytes(mut dst: []mut u8) -> usize {
     return storage.TblSnapshotEncode(dst)
 }
 
-func RestoreSnapshotLocal(cluster_dir: str, t: &mut Tables, data: []u8) -> bool uses /fs:rw {
+func RestoreSnapshotLocal(cluster_dir: str, t: &mut Tables, data: []u8) -> bool uses /fs:rw, /rand:ro {
     if !HasTBS1Magic(data) { return false }
     if storage.TblSnapshotDecode(data) != 0 || !EnsureSchema(t) {
         let _ = LoadOrInit(cluster_dir, t)
@@ -405,7 +405,7 @@ func RestoreSnapshotLocal(cluster_dir: str, t: &mut Tables, data: []u8) -> bool 
     return LoadOrInit(cluster_dir, t)
 }
 
-func Save(cluster_dir: str) -> bool uses /fs:rw {
+func Save(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     let _ = stdfs.EnsureDir(cluster_dir)
     let n = storage.TblSnapshotEncode(g_cluster_snap[0..SNAP_CAP])
     if n == 0 { return false }
@@ -1250,6 +1250,37 @@ func WriteStatusJSON(t: &Tables, mut dst: []mut u8) -> usize {
     json.U64Val(&mut w, dst, wrp)
     json.Key(&mut w, dst, b"compactions")
     json.U64Val(&mut w, dst, wcp)
+    json.ObjEnd(&mut w, dst)
+    var vp_en = false
+    var vp_run = false
+    var vp_pid = 0u32
+    var vp_tot = 0u32
+    var vp_rdy = 0u32
+    var vp_ex = 0u64
+    var vp_hits = 0u64
+    var vp_cold = 0u64
+    var vp_ev = 0u64
+    VmPoolStats(&mut vp_en, &mut vp_run, &mut vp_pid, &mut vp_tot, &mut vp_rdy, &mut vp_ex, &mut vp_hits, &mut vp_cold, &mut vp_ev)
+    json.Key(&mut w, dst, b"vm_pool")
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"enabled")
+    json.BoolVal(&mut w, dst, vp_en)
+    json.Key(&mut w, dst, b"running")
+    json.BoolVal(&mut w, dst, vp_run)
+    json.Key(&mut w, dst, b"pid")
+    json.U64Val(&mut w, dst, vp_pid as u64)
+    json.Key(&mut w, dst, b"slots_total")
+    json.U64Val(&mut w, dst, vp_tot as u64)
+    json.Key(&mut w, dst, b"slots_ready")
+    json.U64Val(&mut w, dst, vp_rdy as u64)
+    json.Key(&mut w, dst, b"exec_count")
+    json.U64Val(&mut w, dst, vp_ex)
+    json.Key(&mut w, dst, b"warm_hits")
+    json.U64Val(&mut w, dst, vp_hits)
+    json.Key(&mut w, dst, b"cold_boots")
+    json.U64Val(&mut w, dst, vp_cold)
+    json.Key(&mut w, dst, b"evictions")
+    json.U64Val(&mut w, dst, vp_ev)
     json.ObjEnd(&mut w, dst)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
