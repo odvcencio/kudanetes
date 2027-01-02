@@ -1418,12 +1418,20 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
         }
         println("kudanetes egress-tape: replay ({})", eff_replay_tape)
     } else if eff_record_tape.len > 0 {
-        if !EgressTapeSetRecord(eff_record_tape) {
+        if VaultIsSealed() {
+            if !EgressTapeDeferRecord(eff_record_tape) {
+                eprintln("kudanetes server: failed to enable record tape {} (invalid or unsafe path)", eff_record_tape)
+                net.close(listener.fd)
+                return 1
+            }
+            println("kudanetes egress-tape: record deferred until Vault unseal ({})", eff_record_tape)
+        } else if !EgressTapeSetRecord(eff_record_tape) {
             eprintln("kudanetes server: failed to enable record tape {} (invalid path or Vault sealed)", eff_record_tape)
             net.close(listener.fd)
             return 1
+        } else {
+            println("kudanetes egress-tape: record ({})", eff_record_tape)
         }
-        println("kudanetes egress-tape: record ({})", eff_record_tape)
     }
     var eg_sock_b: [512]u8
     var eff_eg_sock = ConfiguredEgressSock()
@@ -1576,7 +1584,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             json.Key(&mut hw, g_http_resp[0..1024], b"runtime")
             json.StrVal(&mut hw, g_http_resp[0..1024], b"kudanetes")
             json.Key(&mut hw, g_http_resp[0..1024], b"version")
-            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.25.0")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.25.1")
             json.Key(&mut hw, g_http_resp[0..1024], b"cluster_id")
             json.StrVal(&mut hw, g_http_resp[0..1024], ClusterIdentityID())
             json.Key(&mut hw, g_http_resp[0..1024], b"region")
@@ -2443,6 +2451,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             let sh = j_str(req.body, b"share")
             var vlen = 0usize
             let vst = VaultUnseal(cluster_dir, sh, now_ms, g_http_resp[0..g_http_resp.len], &mut vlen)
+            if !VaultIsSealed() && EgressTapeHasPendingRecord() {
+                if EgressTapeActivatePendingIfUnsealed() {
+                    println("kudanetes egress-tape: record activated after Vault unseal ({})", EgressTapePath())
+                } else {
+                    eprintln("kudanetes egress-tape: failed to activate deferred record tape after Vault unseal (unsafe path; egress blocked 503)")
+                }
+            }
             let _ = gw_send_json(conn, vst as usize, b"", g_http_resp[0..vlen])
             gw_close_conn(conn)
             continue
@@ -3402,11 +3417,14 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             let _ = gw_send_json(conn, 200, b"", g_http_resp[0..w.pos])
         } else if ps == "/api/v1/egress/forward" && req.method == http.Method.Post {
             var gw_b: [128]u8
-            var gw = query_param(req.target, b"gateway")
-            if gw.len == 0 {
+            var gw_raw = query_param(req.target, b"gateway")
+            if gw_raw.len == 0 {
                 let gwn = json_unescape_copy(j_str(req.body, b"gateway"), gw_b[0..128])
-                gw = gw_b[0..gwn]
+                gw_raw = gw_b[0..gwn]
             }
+            var eff_gw_b: [128]u8
+            let eff_gw_n = ResolveDefaultEgressGateway(&t, gw_raw, eff_gw_b[0..128])
+            let gw = eff_gw_b[0..eff_gw_n]
             var url_raw = query_param(req.target, b"url")
             var url_dec: [1024]u8
             var url = url_raw

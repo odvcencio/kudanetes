@@ -12,8 +12,8 @@ const (
     TAPE_MODE_RECORD: u8 = 1
     TAPE_MODE_REPLAY: u8 = 2
 
-    TAPE_MAX_ENTRIES: usize = 64
-    TAPE_RESP_POOL_CAP: usize = 524288
+    TAPE_MAX_ENTRIES: usize = 512
+    TAPE_RESP_POOL_CAP: usize = 4194304
 )
 
 struct EgressTapeEntry {
@@ -32,6 +32,8 @@ struct EgressTapeEntry {
 var g_tape_mode: u8 = 0
 var g_tape_path: [512]u8
 var g_tape_path_len: usize = 0
+var g_tape_pending_record: [512]u8
+var g_tape_pending_record_len: usize = 0
 var g_tape_cfg_record: [512]u8
 var g_tape_cfg_record_len: usize = 0
 var g_tape_cfg_replay: [512]u8
@@ -40,12 +42,12 @@ var g_tape_seq: u64 = 0u64
 var g_tape_recorded: u64 = 0u64
 var g_tape_replayed: u64 = 0u64
 var g_tape_misses: u64 = 0u64
-var g_tape_entries: [64]EgressTapeEntry
+var g_tape_entries: [512]EgressTapeEntry
 var g_tape_entry_cnt: usize = 0
-var g_tape_resp_pool: [524288]u8
+var g_tape_resp_pool: [4194304]u8
 var g_tape_resp_used: usize = 0
-var g_tape_file_buf: [524288]u8
-var g_tape_line_buf: [524288]u8
+var g_tape_read_chunk: [16384]u8
+var g_tape_line_buf: [655360]u8
 var g_tape_req_scrub: [262144]u8
 var g_tape_resp_scrub: [262144]u8
 
@@ -90,12 +92,37 @@ func EgressTapePath() -> str {
 func EgressTapeReset() {
     g_tape_mode = TAPE_MODE_OFF
     g_tape_path_len = 0
+    g_tape_pending_record_len = 0
     g_tape_seq = 0u64
     g_tape_recorded = 0u64
     g_tape_replayed = 0u64
     g_tape_misses = 0u64
     g_tape_entry_cnt = 0
     g_tape_resp_used = 0
+}
+
+// EgressTapeDeferRecord validates path and defers recording until Vault is unsealed,
+// avoiding the sealed-Vault startup catch-22 on `k8d up --record-tape`.
+func EgressTapeDeferRecord(path: str) -> bool uses /fs:ro {
+    if !egress_valid_tape_path(path) { return false }
+    EgressTapeReset()
+    g_tape_pending_record_len = c_copy(g_tape_pending_record[0..512], path.as_bytes())
+    return true
+}
+
+func EgressTapeHasPendingRecord() -> bool {
+    return g_tape_pending_record_len > 0
+}
+
+func EgressTapeActivatePendingIfUnsealed() -> bool uses /fs:rw, /rand:ro {
+    if g_tape_pending_record_len == 0 || VaultIsSealed() { return false }
+    var p_copy: [512]u8
+    let plen = c_copy(p_copy[0..512], g_tape_pending_record[0..g_tape_pending_record_len])
+    let ok = EgressTapeSetRecord(str.from_bytes(p_copy[0..plen]))
+    if ok {
+        g_tape_pending_record_len = 0
+    }
+    return ok
 }
 
 func egress_valid_tape_path(path: str) -> bool uses /fs:ro {
@@ -147,6 +174,7 @@ func EgressTapeSetRecord(path: str) -> bool uses /fs:rw, /rand:ro {
     let _ = fs.chmod(path, 0o600u32)
     g_tape_mode = TAPE_MODE_RECORD
     g_tape_path_len = c_copy(g_tape_path[0..512], pb)
+    g_tape_pending_record_len = 0
     g_tape_seq = 0u64
     g_tape_recorded = 0u64
     g_tape_replayed = 0u64
@@ -174,8 +202,11 @@ func tape_load_line(line: []u8) -> bool {
     let resp_raw = j_str(line, b"resp_body")
     let avail = TAPE_RESP_POOL_CAP - g_tape_resp_used
     var rlen = 0usize
-    if resp_raw.len > 0 && avail > 0 {
+    if resp_raw.len > 0 {
+        if avail <= 1 { return false }
         rlen = json_unescape_copy(resp_raw, g_tape_resp_pool[g_tape_resp_used..TAPE_RESP_POOL_CAP])
+        // Fail closed if the response filled the pool to capacity and may have truncated.
+        if rlen >= avail { return false }
     }
     g_tape_entries[idx].RespOff = g_tape_resp_used
     g_tape_entries[idx].RespLen = rlen
@@ -184,29 +215,68 @@ func tape_load_line(line: []u8) -> bool {
     return true
 }
 
-// EgressTapeSetReplay loads a .k8d.tape JSONL file into memory and locks egress
-// into offline deterministic replay mode (zero live network dials).
+// EgressTapeSetReplay streams a .k8d.tape JSONL file line-by-line (no whole-file
+// size cap) into memory and locks egress into offline deterministic replay mode
+// (zero live network dials). Fails closed if entries or response pool exceed capacity.
 func EgressTapeSetReplay(path: str) -> bool uses /fs:ro {
     if !egress_valid_tape_path(path) || !fs.exists(path) { return false }
-    let n = read_file_bytes(path, g_tape_file_buf[0..g_tape_file_buf.len])
-    if n < 0 { return false }
+    let fd_r = fs.open_ro(path)
+    if fd_r.err != 0 || fd_r.val < 0 { return false }
+    let fd = fd_r.val
+    EgressTapeReset()
     g_tape_mode = TAPE_MODE_REPLAY
     g_tape_path_len = c_copy(g_tape_path[0..512], path.as_bytes())
-    g_tape_entry_cnt = 0
-    g_tape_resp_used = 0
-    g_tape_replayed = 0u64
-    g_tape_misses = 0u64
 
-    let raw = g_tape_file_buf[0..n as usize]
-    var ls = 0usize
-    for i in 0usize..raw.len + 1 {
-        if i == raw.len || raw[i] == 10u8 {
-            var le = i
-            if le > ls && raw[le - 1] == 13u8 { le = le - 1 }
-            if le > ls {
-                let _ = tape_load_line(raw[ls..le])
+    var line_len = 0usize
+    var overflowed = false
+    while true {
+        let rr = fs.read_fd(fd, g_tape_read_chunk[0..g_tape_read_chunk.len])
+        if rr.err != 0 {
+            fs.close(fd)
+            EgressTapeReset()
+            return false
+        }
+        let n = rr.val
+        if n == 0 { break }
+        for i in 0usize..n {
+            let b = g_tape_read_chunk[i]
+            if b == 10u8 {
+                if overflowed {
+                    fs.close(fd)
+                    EgressTapeReset()
+                    return false
+                }
+                var le = line_len
+                if le > 0 && g_tape_line_buf[le - 1] == 13u8 { le = le - 1 }
+                if le > 0 {
+                    if !tape_load_line(g_tape_line_buf[0..le]) {
+                        fs.close(fd)
+                        EgressTapeReset()
+                        return false
+                    }
+                }
+                line_len = 0
+            } else if line_len < g_tape_line_buf.len {
+                g_tape_line_buf[line_len] = b
+                line_len = line_len + 1
+            } else {
+                overflowed = true
             }
-            ls = i + 1
+        }
+    }
+    fs.close(fd)
+    if overflowed {
+        EgressTapeReset()
+        return false
+    }
+    if line_len > 0 {
+        var le = line_len
+        if le > 0 && g_tape_line_buf[le - 1] == 13u8 { le = le - 1 }
+        if le > 0 {
+            if !tape_load_line(g_tape_line_buf[0..le]) {
+                EgressTapeReset()
+                return false
+            }
         }
     }
     return true
@@ -350,14 +420,19 @@ func EgressTapeAppend(
 
 func WriteEgressTapeStatusJSON(mut dst: []mut u8) -> usize {
     var mode_s: []u8 = b"off"
+    var path_s: []u8 = g_tape_path[0..g_tape_path_len]
     if g_tape_mode == TAPE_MODE_RECORD { mode_s = b"record" }
     else if g_tape_mode == TAPE_MODE_REPLAY { mode_s = b"replay" }
+    else if g_tape_pending_record_len > 0 {
+        mode_s = b"record_pending"
+        path_s = g_tape_pending_record[0..g_tape_pending_record_len]
+    }
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"mode")
     json.StrVal(&mut w, dst, mode_s)
     json.Key(&mut w, dst, b"path")
-    json.StrVal(&mut w, dst, g_tape_path[0..g_tape_path_len])
+    json.StrVal(&mut w, dst, path_s)
     json.Key(&mut w, dst, b"recorded")
     json.U64Val(&mut w, dst, g_tape_recorded)
     json.Key(&mut w, dst, b"replayed")

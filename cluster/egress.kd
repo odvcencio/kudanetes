@@ -295,13 +295,95 @@ func BuildGatewaySecretHeaders(secrets_csv: []u8, mut hdr_out: []mut u8) -> usiz
     return pos
 }
 
-// BuildGatewaySecretHeadersWithVault resolves HeaderName:SECRET_NAME bindings from
-// DeltaDB/Vault secrets FIRST (failing closed with vault_sealed_err when Vault is
-// sealed), falling back to host environment variables. Captures injected values in
-// g_egress_inj_vals for defense-in-depth tape/response scrubbing and zeroes scratch.
-func BuildGatewaySecretHeadersWithVault(
+func egress_looks_like_host_scope(s: []u8) -> bool {
+    if s.len == 0 { return false }
+    if ascii_eq_fold(s, b"localhost") { return true }
+    return has_byte(s, 46u8) || has_byte(s, 42u8)
+}
+
+func egress_is_all_digits(s: []u8) -> bool {
+    if s.len == 0 { return false }
+    for i in 0usize..s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return false }
+    }
+    return true
+}
+
+func egress_valid_secret_hdr_name(s: []u8) -> bool {
+    if s.len == 0 || egress_hdr_name_bad(s) { return false }
+    var has_alpha = false
+    for i in 0usize..s.len {
+        let c = s[i]
+        let is_alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let is_digit = c >= 48u8 && c <= 57u8
+        if is_alpha { has_alpha = true }
+        else if !is_digit && c != 45u8 && c != 95u8 { return false }
+    }
+    return has_alpha
+}
+
+// HostMatchesSecretScope checks whether target_host satisfies a host-scoped secret
+// pattern (exact case-insensitive match or "*.domain.tld" subdomain wildcard).
+// Never allows bare "*" catch-all or empty host/pattern.
+func HostMatchesSecretScope(pat: []u8, host: []u8) -> bool {
+    if pat.len == 0 || host.len == 0 { return false }
+    if c_eq(pat, b"*") { return false }
+    if ascii_eq_fold(pat, host) { return true }
+    if pat.len > 2 && pat[0] == 42u8 && pat[1] == 46u8 {
+        let suf = pat[1..pat.len] // ".suffix"
+        // Reject degenerate "*." or nested wildcards like "*.*.com".
+        if suf.len < 2 || has_byte(suf, 42u8) { return false }
+        if host.len > suf.len {
+            let off = host.len - suf.len
+            if ascii_eq_fold(host[off..host.len], suf) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// EgressSecretScopeGate is the pure, formally verified gate governing host/port-scoped
+// egress secret injection and Vault seal fail-closed isolation.
+// Matches verify block 18 (egress_host_scoped_secret_isolation) in tests/verify_ingress.kd.
+func EgressSecretScopeGate(
+    has_host_scope: bool,
+    host_matched: bool,
+    port_scoped: bool,
+    port_matched: bool,
+    vault_sealed: bool,
+    in_vault: bool,
+) -> bool {
+    if has_host_scope && !host_matched { return false }
+    if port_scoped && !port_matched { return false }
+    if in_vault && vault_sealed { return false }
+    return true
+}
+
+func egress_parse_port_u16(s: []u8) -> u16 {
+    if s.len == 0 || s.len > 5 { return 0u16 }
+    var v = 0u32
+    for i in 0usize..s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return 0u16 }
+        v = v * 10u32 + ((s[i] - 48u8) as u32)
+        if v > 65535u32 { return 0u16 }
+    }
+    if v == 0u32 { return 0u16 }
+    return v as u16
+}
+
+// BuildGatewaySecretHeadersForTarget resolves Gateway.secrets bindings for a specific
+// target host & port, supporting:
+//   - host:port:Header:SECRET (exact host+port scoped)
+//   - host:Header:SECRET      (host or *.suffix scoped)
+//   - host:SECRET             (host or *.suffix scoped, injects Authorization: Bearer)
+//   - Header:SECRET           (legacy unscoped header binding)
+// Resolves Vault secrets first (failing closed when Vault is sealed), falling back to host env.
+func BuildGatewaySecretHeadersForTarget(
     t: &Tables,
     secrets_csv: []u8,
+    target_host: []u8,
+    target_port: u16,
     mut hdr_out: []mut u8,
     mut inj_cnt_out: &mut usize,
     mut vault_sealed_err: &mut bool,
@@ -316,54 +398,140 @@ func BuildGatewaySecretHeadersWithVault(
         while se < secrets_csv.len && secrets_csv[se] != 44u8 && secrets_csv[se] != 32u8 { se = se + 1 }
         if se > sc {
             let tok = secrets_csv[sc..se]
-            var col = -1i64
+            var c_pos: [4]usize
+            var c_cnt = 0usize
             for k in 0usize..tok.len {
-                if tok[k] == 58u8 { col = k as i64; break }
+                if tok[k] == 58u8 && c_cnt < 4 {
+                    c_pos[c_cnt] = k
+                    c_cnt = c_cnt + 1
+                }
             }
-            if col > 0 && (col as usize) + 1 < tok.len {
-                let hname = tok[0..col as usize]
-                let ename = tok[(col as usize) + 1..tok.len]
-                var vn = 0usize
-                if t.Ready && FindRowByKey(t.Secrets, ename) >= 0 {
-                    if VaultIsSealed() {
-                        *vault_sealed_err = true
-                        zero_slice(g_egress_sec_tmp[0..g_egress_sec_tmp.len])
-                        return 0
-                    }
-                    vn = GetSecretValue(t, ename, g_egress_sec_tmp[0..g_egress_sec_tmp.len])
+            var has_scope = false
+            var scope_host: []u8 = b""
+            var scope_port = 0u16
+            var hname: []u8 = b""
+            var ename: []u8 = b""
+            var valid_tok = false
+
+            if c_cnt == 3 {
+                // host:port:Header:SECRET
+                let p_part = tok[c_pos[0] + 1..c_pos[1]]
+                let pv = egress_parse_port_u16(p_part)
+                if c_pos[0] > 0 && pv > 0 && c_pos[2] > c_pos[1] + 1 && c_pos[2] + 1 < tok.len {
+                    has_scope = true
+                    scope_host = tok[0..c_pos[0]]
+                    scope_port = pv
+                    hname = tok[c_pos[1] + 1..c_pos[2]]
+                    ename = tok[c_pos[2] + 1..tok.len]
+                    valid_tok = true
                 }
-                if vn == 0 {
-                    let sval = os.env(str.from_bytes(ename)) ?? ""
-                    if sval.len > 0 {
-                        vn = c_copy(g_egress_sec_tmp[0..g_egress_sec_tmp.len], sval.as_bytes())
-                    }
-                }
-                if vn > 0 {
-                    let sb = g_egress_sec_tmp[0..vn]
-                    if *inj_cnt_out < 8 && vn >= 4 {
-                        let slot = *inj_cnt_out
-                        g_egress_inj_lens[slot] = c_copy(g_egress_inj_vals[slot][0..512], sb)
-                        *inj_cnt_out = slot + 1
-                    }
-                    let is_bearer = ascii_eq_fold(hname, b"Bearer") || (ascii_eq_fold(hname, b"Authorization") && !has_byte(sb, 32u8))
-                    if ascii_eq_fold(hname, b"Bearer") {
-                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"Authorization: Bearer ")
-                    } else if is_bearer {
-                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], hname)
-                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b": Bearer ")
+            } else if c_cnt == 2 {
+                // host:port:SECRET (when middle segment is all digits) OR host:Header:SECRET.
+                // Reject invalid all-digit ports (e.g. :0: or :99999:) fail-closed instead of
+                // falling through as an HTTP header name.
+                if c_pos[0] > 0 && c_pos[1] > c_pos[0] + 1 && c_pos[1] + 1 < tok.len {
+                    let mid = tok[c_pos[0] + 1..c_pos[1]]
+                    has_scope = true
+                    scope_host = tok[0..c_pos[0]]
+                    ename = tok[c_pos[1] + 1..tok.len]
+                    if egress_is_all_digits(mid) {
+                        let pv = egress_parse_port_u16(mid)
+                        if pv > 0 {
+                            scope_port = pv
+                            hname = b"Authorization"
+                            valid_tok = true
+                        }
                     } else {
-                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], hname)
-                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b": ")
+                        hname = mid
+                        valid_tok = true
                     }
-                    pos = pos + c_copy(hdr_out[pos..hdr_out.len], sb)
-                    pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"\r\n")
-                    zero_slice(g_egress_sec_tmp[0..vn])
+                }
+            } else if c_cnt == 1 {
+                if c_pos[0] > 0 && c_pos[0] + 1 < tok.len {
+                    let left = tok[0..c_pos[0]]
+                    let right = tok[c_pos[0] + 1..tok.len]
+                    if egress_looks_like_host_scope(left) {
+                        // host:SECRET -> Authorization: Bearer <SECRET>
+                        has_scope = true
+                        scope_host = left
+                        hname = b"Authorization"
+                        ename = right
+                    } else {
+                        // Legacy Header:SECRET
+                        hname = left
+                        ename = right
+                    }
+                    valid_tok = true
+                }
+            }
+
+            if valid_tok && !egress_valid_secret_hdr_name(hname) {
+                valid_tok = false
+            }
+
+            if valid_tok {
+                let host_ok = !has_scope || HostMatchesSecretScope(scope_host, target_host)
+                let port_scoped = scope_port > 0u16
+                let port_ok = !port_scoped || target_port == scope_port
+                if EgressSecretScopeGate(has_scope, host_ok, port_scoped, port_ok, false, false) {
+                    var vn = 0usize
+                    let in_vault = t.Ready && FindRowByKey(t.Secrets, ename) >= 0
+                    if in_vault {
+                        if !EgressSecretScopeGate(has_scope, host_ok, port_scoped, port_ok, VaultIsSealed(), true) {
+                            *vault_sealed_err = true
+                            if pos > 0 { zero_slice(hdr_out[0..pos]) }
+                            egress_wipe_inj_vals(*inj_cnt_out)
+                            *inj_cnt_out = 0
+                            zero_slice(g_egress_sec_tmp[0..g_egress_sec_tmp.len])
+                            return 0
+                        }
+                        vn = GetSecretValue(t, ename, g_egress_sec_tmp[0..g_egress_sec_tmp.len])
+                    }
+                    if vn == 0 {
+                        let sval = os.env(str.from_bytes(ename)) ?? ""
+                        if sval.len > 0 {
+                            vn = c_copy(g_egress_sec_tmp[0..g_egress_sec_tmp.len], sval.as_bytes())
+                        }
+                    }
+                    if vn > 0 {
+                        let sb = g_egress_sec_tmp[0..vn]
+                        if *inj_cnt_out < 8 && vn >= 4 {
+                            let slot = *inj_cnt_out
+                            g_egress_inj_lens[slot] = c_copy(g_egress_inj_vals[slot][0..512], sb)
+                            *inj_cnt_out = slot + 1
+                        }
+                        let is_bearer = ascii_eq_fold(hname, b"Bearer") || (ascii_eq_fold(hname, b"Authorization") && !has_byte(sb, 32u8))
+                        if ascii_eq_fold(hname, b"Bearer") {
+                            pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"Authorization: Bearer ")
+                        } else if is_bearer {
+                            pos = pos + c_copy(hdr_out[pos..hdr_out.len], hname)
+                            pos = pos + c_copy(hdr_out[pos..hdr_out.len], b": Bearer ")
+                        } else {
+                            pos = pos + c_copy(hdr_out[pos..hdr_out.len], hname)
+                            pos = pos + c_copy(hdr_out[pos..hdr_out.len], b": ")
+                        }
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], sb)
+                        pos = pos + c_copy(hdr_out[pos..hdr_out.len], b"\r\n")
+                        zero_slice(g_egress_sec_tmp[0..vn])
+                    }
                 }
             }
         }
         sc = se + 1
     }
     return pos
+}
+
+// BuildGatewaySecretHeadersWithVault resolves legacy unscoped HeaderName:SECRET_NAME bindings
+// from DeltaDB/Vault secrets first (failing closed when Vault is sealed), falling back to env.
+func BuildGatewaySecretHeadersWithVault(
+    t: &Tables,
+    secrets_csv: []u8,
+    mut hdr_out: []mut u8,
+    mut inj_cnt_out: &mut usize,
+    mut vault_sealed_err: &mut bool,
+) -> usize uses /env:ro {
+    return BuildGatewaySecretHeadersForTarget(t, secrets_csv, b"", 0u16, hdr_out, inj_cnt_out, vault_sealed_err)
 }
 
 func eg_scan_max_json_int(buf: []u8, key: []u8) -> i64 {
@@ -398,7 +566,8 @@ func eg_scan_max_json_int(buf: []u8, key: []u8) -> i64 {
 
 // ParseLLMUsageMicros extracts exact token counts from JSON or SSE `data:` streams
 // across OpenAI (prompt_tokens/completion_tokens), Anthropic (input_tokens/output_tokens),
-// and Gemini (promptTokenCount/candidatesTokenCount), using the maximum/latest value seen.
+// Gemini (promptTokenCount/candidatesTokenCount), and AWS Bedrock Converse
+// (inputTokens/outputTokens), using the maximum/latest value seen.
 // Defaults to $1.00 / 1M input tokens and $3.00 / 1M output tokens when rates <= 0.
 func ParseLLMUsageMicros(resp_body: []u8, in_per_mtok: i64, out_per_mtok: i64) -> i64 {
     var in_rate = in_per_mtok
@@ -411,12 +580,16 @@ func ParseLLMUsageMicros(resp_body: []u8, in_per_mtok: i64, out_per_mtok: i64) -
     if ant_in > in_tok { in_tok = ant_in }
     let gem_in = eg_scan_max_json_int(resp_body, b"promptTokenCount")
     if gem_in > in_tok { in_tok = gem_in }
+    let bed_in = eg_scan_max_json_int(resp_body, b"inputTokens")
+    if bed_in > in_tok { in_tok = bed_in }
 
     var out_tok = eg_scan_max_json_int(resp_body, b"completion_tokens")
     let ant_out = eg_scan_max_json_int(resp_body, b"output_tokens")
     if ant_out > out_tok { out_tok = ant_out }
     let gem_out = eg_scan_max_json_int(resp_body, b"candidatesTokenCount")
     if gem_out > out_tok { out_tok = gem_out }
+    let bed_out = eg_scan_max_json_int(resp_body, b"outputTokens")
+    if bed_out > out_tok { out_tok = bed_out }
 
     if in_tok == 0 && out_tok == 0 { return 0i64 }
     return (in_tok * in_rate + out_tok * out_rate + 999999i64) / 1000000i64
@@ -514,6 +687,16 @@ func EgressForwardHTTPFull(
         return c_copy(resp_out, g_egress_resp[0..rep_len])
     }
 
+    if EgressTapeHasPendingRecord() {
+        if VaultIsSealed() {
+            *http_status_out = 503
+            return c_copy(resp_out, b"{\"error\":\"vault is sealed; egress tape recording deferred until unseal\"}")
+        }
+        if !EgressTapeActivatePendingIfUnsealed() {
+            *http_status_out = 503
+            return c_copy(resp_out, b"{\"error\":\"egress tape activation failed (invalid or unsafe tape path)\"}")
+        }
+    }
     if EgressTapeMode() == TAPE_MODE_RECORD && VaultIsSealed() {
         *http_status_out = 503
         return c_copy(resp_out, b"{\"error\":\"vault is sealed; egress tape recording unavailable\"}")
@@ -521,7 +704,7 @@ func EgressForwardHTTPFull(
 
     var inj_cnt = 0usize
     var sealed_err = false
-    var extra_n = BuildGatewaySecretHeadersWithVault(t, secrets_buf[0..slen], g_egress_hdrs[0..g_egress_hdrs.len], &mut inj_cnt, &mut sealed_err)
+    var extra_n = BuildGatewaySecretHeadersForTarget(t, secrets_buf[0..slen], host, port, g_egress_hdrs[0..g_egress_hdrs.len], &mut inj_cnt, &mut sealed_err)
     if sealed_err {
         egress_wipe_inj_vals(inj_cnt)
         *http_status_out = 503
@@ -815,6 +998,26 @@ func ActorEgressSockPath(actor_id: []u8) -> str {
     return str.from_bytes(g_egress_unix_paths[idx][0..g_egress_unix_path_lens[idx]])
 }
 
+// ResolveDefaultEgressGateway resolves an optional gateway name for host-level
+// egress requests: prefers explicit custom gateway names, keeps explicit "gw-default"
+// when present, and transparently falls back omitted/"gw-default" to "default-egress"
+// (seeded by `k8d up`) when "gw-default" does not exist.
+func ResolveDefaultEgressGateway(t: &Tables, req_gw: []u8, mut dst: []mut u8) -> usize {
+    if req_gw.len > 0 {
+        if c_eq(req_gw, b"gw-default") && FindRowByKey(t.Gateways, b"gw-default") < 0 && FindRowByKey(t.Gateways, b"default-egress") >= 0 {
+            return c_copy(dst, b"default-egress")
+        }
+        return c_copy(dst, req_gw)
+    }
+    if FindRowByKey(t.Gateways, b"gw-default") >= 0 {
+        return c_copy(dst, b"gw-default")
+    }
+    if FindRowByKey(t.Gateways, b"default-egress") >= 0 {
+        return c_copy(dst, b"default-egress")
+    }
+    return c_copy(dst, b"gw-default")
+}
+
 func egress_dispatch_json_req_ex(
     t: &mut Tables,
     actor_id: []u8,
@@ -839,12 +1042,9 @@ func egress_dispatch_json_req_ex(
         }
     }
     if gw_n == 0 && allow_gw_override {
-        let gw_req = j_str(raw, b"gateway")
-        if gw_req.len > 0 {
-            gw_n = json_unescape_copy(gw_req, gw_b[0..128])
-        } else {
-            gw_n = c_copy(gw_b[0..128], b"gw-default")
-        }
+        var req_gw_b: [128]u8
+        let req_gw_n = json_unescape_copy(j_str(raw, b"gateway"), req_gw_b[0..128])
+        gw_n = ResolveDefaultEgressGateway(t, req_gw_b[0..req_gw_n], gw_b[0..128])
     }
     var meth_b: [16]u8
     let meth_n = json_unescape_copy(j_str(raw, b"method"), meth_b[0..16])
