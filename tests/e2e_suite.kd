@@ -530,10 +530,17 @@ func run_mock_llm(listen_addr: str, exp_secret: str) -> i32 uses /net:rw, /clock
         json.StrVal(&mut w, g_e2e_body[0..4096], b"hello-from-mock-llm")
         json.Key(&mut w, g_e2e_body[0..4096], b"usage")
         json.ObjBegin(&mut w, g_e2e_body[0..4096])
-        json.Key(&mut w, g_e2e_body[0..4096], b"prompt_tokens")
-        json.U64Val(&mut w, g_e2e_body[0..4096], 1000u64)
-        json.Key(&mut w, g_e2e_body[0..4096], b"completion_tokens")
-        json.U64Val(&mut w, g_e2e_body[0..4096], 500u64)
+        if str.ends_with(ps, "/converse") {
+            json.Key(&mut w, g_e2e_body[0..4096], b"inputTokens")
+            json.U64Val(&mut w, g_e2e_body[0..4096], 420u64)
+            json.Key(&mut w, g_e2e_body[0..4096], b"outputTokens")
+            json.U64Val(&mut w, g_e2e_body[0..4096], 110u64)
+        } else {
+            json.Key(&mut w, g_e2e_body[0..4096], b"prompt_tokens")
+            json.U64Val(&mut w, g_e2e_body[0..4096], 1000u64)
+            json.Key(&mut w, g_e2e_body[0..4096], b"completion_tokens")
+            json.U64Val(&mut w, g_e2e_body[0..4096], 500u64)
+        }
         json.ObjEnd(&mut w, g_e2e_body[0..4096])
         json.ObjEnd(&mut w, g_e2e_body[0..4096])
         let _ = http.SendJSON(conn, 200, b"", g_e2e_body[0..w.pos])
@@ -650,7 +657,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.25.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.25.1") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -995,7 +1002,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.25.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.25.1\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -3099,7 +3106,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
     tls.Close(&mut g_e2e_tls, fd_adm.val)
     net.close(fd_adm.val)
-    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.25.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
+    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.25.1\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
         kill_all_bg(); eprintln("FAIL: mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..m_tot])); return 406
     }
     // Auto-mTLS CLI: `k8d ps --dir`, `k8d ca status --dir`, `k8d ca cert --dir`, `k8d ca issue`!
@@ -3815,7 +3822,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let _ = hex.Decode(vt_hx[0..vt_hn], g_e2e_cli_key[0..32])
     var vt_st = 0i32
     let vt_hn2 = cluster.HttpCallMtlsCustom(v21_tls_ep, b"GET", b"/healthz", b"", b"", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut vt_st, 5000u32)
-    if vt_st != 200 || !b_has(g_e2e_body[0..vt_hn2], b"\"pq_group\":\"X25519MLKEM768\"") || !b_has(g_e2e_body[0..vt_hn2], b"\"version\":\"0.25.0\"") {
+    if vt_st != 200 || !b_has(g_e2e_body[0..vt_hn2], b"\"pq_group\":\"X25519MLKEM768\"") || !b_has(g_e2e_body[0..vt_hn2], b"\"version\":\"0.25.1\"") {
         kill_all_bg(); eprintln("FAIL: v21 mTLS healthz: st={} body={}", vt_st, str.from_bytes(g_e2e_body[0..vt_hn2])); return 504
     }
 
@@ -4527,7 +4534,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let doc_st = http_get_st(s36_ep, b"/api/v1/doctor", &mut out_n)
     let has_t2_kvm = doc_st == 200 && b_has(g_e2e_body[0..out_n], b"\"tier2_kvm\":true")
     if has_t2_kvm {
-        let vm_st = http_post(s36_ep, b"/api/v1/jobs/submit", b"", b"", b"{\"name\":\"vm-e2e\",\"isolation\":\"vm\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test ! -f /etc/os-release && echo K8D_VM_E2E_OK && id\"]}]}", &mut out_n)
+        var vm_st = 0i32
+        out_n = cluster.HttpCallWithHeadersTimeout(s36_ep, b"POST", b"/api/v1/jobs/submit", b"", b"application/json", b"", b"{\"name\":\"vm-e2e\",\"isolation\":\"vm\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test ! -f /etc/os-release && echo K8D_VM_E2E_OK && id\"]}]}", g_e2e_body[0..g_e2e_body.len], &mut vm_st, 30000u32)
         if vm_st != 200 || !b_has(g_e2e_body[0..out_n], b"K8D_VM_E2E_OK") || !b_has(g_e2e_body[0..out_n], b"uid=0") {
             let _ = run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n)
             kill_all_bg(); eprintln("FAIL: 36c vm job got {} body={}", vm_st, str.from_bytes(g_e2e_body[0..out_n])); return 607
@@ -4908,7 +4916,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
         // Job 1 (Sync -nic none KVM): zero NIC + allowlisted egress (200) + blocked egress (403 EUS5102)
         // + scoped 9P2000.L Factotum signing (VM_ALLOWED_KEY OK, VM_DENIED_KEY EACCES=13).
         let vm_cap_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"vmcap1\",\"isolation\":\"vm\",\"allowlist\":\"127.0.0.1\",\"budget_micros\":1000,\"volumes\":[{\"name\":\"probevol\",\"mount\":\"probe\",\"readonly\":true}],\"steps\":[{\"id\":\"s1\",\"namespace\":{\"factotum\":[\"VM_ALLOWED_KEY\"]},\"argv\":[\"/toolchain/kuda\",\"run\",\"/workspace/probe/vm_probe.kd\"]}]}"
-        let vm_j1_st = http_post(vm_ep, b"/api/v1/jobs/submit", vm_tok.as_bytes(), b"", vm_cap_job, &mut out_n)
+        var vm_j1_st = 0i32
+        out_n = cluster.HttpCallWithHeadersTimeout(vm_ep, b"POST", b"/api/v1/jobs/submit", vm_tok.as_bytes(), b"application/json", b"", vm_cap_job, g_e2e_body[0..g_e2e_body.len], &mut vm_j1_st, 30000u32)
         if vm_j1_st != 200 {
             kill_all_bg(); eprintln("FAIL: 37e sync vm cap job submit got {}: {}", vm_j1_st, str.from_bytes(g_e2e_body[0..out_n])); return 664
         }
@@ -5234,6 +5243,146 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     kill_all_bg()
     let _ = stdfs.RemoveAll(mig_a_dir)
     let _ = stdfs.RemoveAll(mig_b_dir)
+
+    // 39. v0.25.1: Dogfooding Fixes E2E (CLI --help/help, default-egress fallback, host/port-scoped multi-provider secrets,
+    // Bedrock inputTokens/outputTokens metering, Gateway spent_micros preservation on apply, sealed-Vault --record-tape defer & unseal activation).
+    var h1: [1]str = ["--help"]
+    if run_bin(k8d, h1[0..1], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.25.1") || !b_has(g_e2e_out[0..out_n], b"--record-tape") {
+        eprintln("FAIL: 39a k8d --help"); return 714
+    }
+    var h2: [1]str = ["help"]
+    if run_bin(k8d, h2[0..1], 5000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"usage: k8d") {
+        eprintln("FAIL: 39a k8d help"); return 715
+    }
+
+    let d251 = "/tmp/k8d_e2e_v0251"
+    let ep251 = "127.0.0.1:18591"
+    let mock_or_ep = "127.0.0.1:18592"
+    let mock_br_ep = "127.0.0.1:18593"
+    let tok251 = "e2e-v0251-tok"
+    let _ = stdfs.RemoveAll(d251)
+    let _ = fs.mkdir_all(d251)
+
+    var mor_args: [4]str = [self_bin, "--mock-llm", mock_or_ep, "sk-or-e2e-251"]
+    var mbr_args: [4]str = [self_bin, "--mock-llm", mock_br_ep, "br-tok-e2e-251"]
+    if !spawn_bg("/tmp/k8d_e2e_v0251/mor.pid", mor_args[0..4]) || !wait_http(mock_or_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 39b mock-or start"); return 716
+    }
+    if !spawn_bg("/tmp/k8d_e2e_v0251/mbr.pid", mbr_args[0..4]) || !wait_http(mock_br_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 39b mock-br start"); return 717
+    }
+    // Start via `k8d up -d` so `default-egress` is seeded and NO `gw-default` exists!
+    var up251: [9]str = ["up", "-d", "--dir", d251, "--listen", ep251, "--no-mtls", "--token", tok251]
+    if run_bin(k8d, up251[0..9], 15000u32, &mut out_n) != 0 || !wait_http(ep251, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 39b k8d up -d: {}", str.from_bytes(g_e2e_out[0..out_n])); return 718
+    }
+    if http_post(ep251, b"/api/v1/secrets", tok251.as_bytes(), b"", b"{\"name\":\"OR_251\",\"namespace\":\"default\",\"value\":\"sk-or-e2e-251\"}", &mut out_n) < 200 {
+        kill_all_bg(); eprintln("FAIL: 39b store OR_251"); return 719
+    }
+    if http_post(ep251, b"/api/v1/secrets", tok251.as_bytes(), b"", b"{\"name\":\"BR_251\",\"namespace\":\"default\",\"value\":\"br-tok-e2e-251\"}", &mut out_n) < 200 {
+        kill_all_bg(); eprintln("FAIL: 39b store BR_251"); return 720
+    }
+    // Update ONLY `default-egress` (no `gw-default`!) with port-scoped multi-provider secrets!
+    let gw_251 = b"{\"kind\":\"Gateway\",\"name\":\"default-egress\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"127.0.0.1:18592:Authorization:OR_251,127.0.0.1:18593:Authorization:BR_251\",\"budget_micros\":10000}"
+    if http_post(ep251, b"/api/v1/apply", tok251.as_bytes(), b"", gw_251, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 39b apply default-egress"); return 721
+    }
+    let sock251 = "/tmp/k8d_e2e_v0251/.k8d/egress.sock"
+    var rn251 = 0usize
+    // 1) Omitted gateway -> falls back to default-egress, injects ONLY OR_251 -> 200 + 2500 micros!
+    let st_or251 = dial_egress_sock(sock251, b"{\"method\":\"POST\",\"url\":\"http://127.0.0.1:18592/v1/chat/completions\",\"body\":\"{}\"}\n", g_e2e_body[0..g_e2e_body.len], &mut rn251)
+    if st_or251 != 200 || !b_has(g_e2e_body[0..rn251], b"\"auth_ok\":true") {
+        kill_all_bg(); eprintln("FAIL: 39b default-egress OR call st={} body={}", st_or251, str.from_bytes(g_e2e_body[0..rn251])); return 722
+    }
+    // 2) Omitted gateway -> injects ONLY BR_251 on port 18593 + Bedrock inputTokens/outputTokens meters 750 micros (total 3250)!
+    let st_br251 = dial_egress_sock(sock251, b"{\"method\":\"POST\",\"url\":\"http://127.0.0.1:18593/model/test/converse\",\"body\":\"{}\"}\n", g_e2e_body[0..g_e2e_body.len], &mut rn251)
+    if st_br251 != 200 || !b_has(g_e2e_body[0..rn251], b"\"auth_ok\":true") {
+        kill_all_bg(); eprintln("FAIL: 39b default-egress Bedrock call st={} body={}", st_br251, str.from_bytes(g_e2e_body[0..rn251])); return 723
+    }
+    // 3) Re-apply default-egress WITHOUT spent_micros -> MUST preserve spent_micros == 3250!
+    let gw_251_upd = b"{\"kind\":\"Gateway\",\"name\":\"default-egress\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"127.0.0.1:18592:Authorization:OR_251,127.0.0.1:18593:Authorization:BR_251\",\"budget_micros\":20000}"
+    if http_post(ep251, b"/api/v1/apply", tok251.as_bytes(), b"", gw_251_upd, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 39b re-apply default-egress"); return 724
+    }
+    var gw_st251 = 0i32
+    let gw_ln251 = cluster.HttpCall(ep251, b"GET", b"/api/v1/gateways", tok251.as_bytes(), b"", b"", g_e2e_body[0..4096], &mut gw_st251)
+    if gw_st251 != 200 || !b_has(g_e2e_body[0..gw_ln251], b"\"spent_micros\":3250") {
+        kill_all_bg(); eprintln("FAIL: 39b expected spent_micros:3250 preserved got: {}", str.from_bytes(g_e2e_body[0..gw_ln251])); return 725
+    }
+
+    // 39c. Sealed-Vault `--record-tape` boot catch-22 fix: init Vault, stop, restart with --record-tape while sealed, unseal, record!
+    if http_post(ep251, b"/api/v1/vault/init", tok251.as_bytes(), b"", b"{\"shares\":3,\"threshold\":2}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 39c vault init"); return 726
+    }
+    // Extract first 2 unseal shares from JSON array `"unseal_shares":["s1","s2",...]`.
+    var s1_b: [80]u8
+    var s2_b: [80]u8
+    var s1_n = 0usize
+    var s2_n = 0usize
+    let us_f = json.Field(g_e2e_body[0..out_n], b"unseal_shares")
+    if us_f.err == 0 {
+        let arr_sl = g_e2e_body[us_f.val.start..us_f.val.end]
+        var a_it = json.NewArrIter(arr_sl) ?? json.ArrIter.{}
+        let e1 = a_it.Next() ?? b""
+        let e2 = a_it.Next() ?? b""
+        if e1.len >= 2 && e1[0] == 34u8 { s1_n = b_copy(s1_b[0..80], e1[1..e1.len - 1]) }
+        if e2.len >= 2 && e2[0] == 34u8 { s2_n = b_copy(s2_b[0..80], e2[1..e2.len - 1]) }
+    }
+    if s1_n == 0 || s2_n == 0 {
+        kill_all_bg(); eprintln("FAIL: 39c parse unseal shares"); return 727
+    }
+    // Re-store OR_251 encrypted under Vault so it survives restart while sealed!
+    if http_post(ep251, b"/api/v1/secrets", tok251.as_bytes(), b"", b"{\"name\":\"OR_251\",\"namespace\":\"default\",\"value\":\"sk-or-e2e-251\"}", &mut out_n) < 200 {
+        kill_all_bg(); eprintln("FAIL: 39c re-store OR_251 under vault"); return 728
+    }
+    var dn251: [3]str = ["down", "--dir", d251]
+    let _ = run_bin(k8d, dn251[0..3], 10000u32, &mut out_n)
+    clock.sleep_ms(200u32)
+
+    let def_tape = "/tmp/k8d_e2e_v0251/deferred.k8d.tape"
+    var srv_def: [11]str = [k8d, "server", "--dir", d251, "--listen", ep251, "--no-mtls", "--token", tok251, "--record-tape", def_tape]
+    if !spawn_bg("/tmp/k8d_e2e_v0251/srv_def.pid", srv_def[0..11]) || !wait_http(ep251, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 39c server boot with --record-tape while vault sealed"); return 729
+    }
+    // Mode must be record_pending and egress call while sealed must fail closed with 503!
+    var st_tp = 0i32
+    let tp_n = cluster.HttpCall(ep251, b"GET", b"/api/v1/egress/tape", tok251.as_bytes(), b"", b"", g_e2e_body[0..2048], &mut st_tp)
+    if st_tp != 200 || !b_has(g_e2e_body[0..tp_n], b"\"mode\":\"record_pending\"") {
+        kill_all_bg(); eprintln("FAIL: 39c expected mode=record_pending got: {}", str.from_bytes(g_e2e_body[0..tp_n])); return 730
+    }
+    let st_s503 = dial_egress_sock(sock251, b"{\"method\":\"POST\",\"url\":\"http://127.0.0.1:18592/v1/chat/completions\",\"body\":\"{}\"}\n", g_e2e_body[0..g_e2e_body.len], &mut rn251)
+    if st_s503 != 503 {
+        kill_all_bg(); eprintln("FAIL: 39c expected 503 while sealed+pending got {}", st_s503); return 731
+    }
+    // Unseal via 2 shares -> deferred tape auto-activates to mode=record!
+    var ub1: [128]u8
+    var up1 = b_copy(ub1[0..128], b"{\"share\":\"")
+    up1 = up1 + b_copy(ub1[up1..128], s1_b[0..s1_n])
+    up1 = up1 + b_copy(ub1[up1..128], b"\"}")
+    if http_post(ep251, b"/api/v1/vault/unseal", tok251.as_bytes(), b"", ub1[0..up1], &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 39c unseal share 1"); return 732
+    }
+    var ub2: [128]u8
+    var up2 = b_copy(ub2[0..128], b"{\"share\":\"")
+    up2 = up2 + b_copy(ub2[up2..128], s2_b[0..s2_n])
+    up2 = up2 + b_copy(ub2[up2..128], b"\"}")
+    if http_post(ep251, b"/api/v1/vault/unseal", tok251.as_bytes(), b"", ub2[0..up2], &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 39c unseal share 2"); return 733
+    }
+    let tp_n2 = cluster.HttpCall(ep251, b"GET", b"/api/v1/egress/tape", tok251.as_bytes(), b"", b"", g_e2e_body[0..2048], &mut st_tp)
+    if st_tp != 200 || !b_has(g_e2e_body[0..tp_n2], b"\"mode\":\"record\"") {
+        kill_all_bg(); eprintln("FAIL: 39c expected mode=record after unseal got: {}", str.from_bytes(g_e2e_body[0..tp_n2])); return 734
+    }
+    let st_rec_ok = dial_egress_sock(sock251, b"{\"method\":\"POST\",\"url\":\"http://127.0.0.1:18592/v1/chat/completions\",\"body\":\"{}\"}\n", g_e2e_body[0..g_e2e_body.len], &mut rn251)
+    if st_rec_ok != 200 || !b_has(g_e2e_body[0..rn251], b"\"auth_ok\":true") {
+        kill_all_bg(); eprintln("FAIL: 39c post-unseal record call st={} body={}", st_rec_ok, str.from_bytes(g_e2e_body[0..rn251])); return 735
+    }
+    let def_td = read_file_all(def_tape, g_e2e_out[0..g_e2e_out.len])
+    if def_td <= 0 || b_has(g_e2e_out[0..def_td as usize], b"sk-or-e2e-251") || !b_has(g_e2e_out[0..def_td as usize], b"hello-from-mock-llm") {
+        kill_all_bg(); eprintln("FAIL: 39c deferred tape missing record or leaked secret"); return 736
+    }
+    kill_all_bg()
+    let _ = stdfs.RemoveAll(d251)
 
     kill_all_bg()
     unmount_e2e_overlays("/tmp/k8d_e2e_")

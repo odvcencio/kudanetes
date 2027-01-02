@@ -128,7 +128,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.25.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.25.1\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -297,7 +297,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.25.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.25.1") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -2383,6 +2383,128 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     let rxn = fs.read_fd(rxfd, rx_file[0..64]) ?? 0usize
     fs.close(rxfd)
     if rxn != 14 || !cluster.BytesHasSub(rx_file[0..rxn], b"pq-migrated-ok") { return 1737 }
+
+    // 40. v0.25.1: Dogfooding Egress, Gateway, Bedrock Metering & Streaming Tape Regression Suite.
+    // 40a. Fix 1: Default egress gateway resolution (default-egress fallback when gw-default absent; explicit gw-default preserved).
+    var t_d1: cluster.Tables
+    let d1_dir = "/tmp/k8d_u_v0251"
+    let _ = stdfs.RemoveAll(d1_dir)
+    let _ = fs.mkdir_all(d1_dir)
+    if !cluster.LoadOrInit(d1_dir, &mut t_d1) { return 1740 }
+    let _ = cluster.UpsertGateway(&mut t_d1, b"default-egress", b"*", b"", 0i64, 0i64)
+    var rgw_b: [128]u8
+    let rgw_n1 = cluster.ResolveDefaultEgressGateway(&t_d1, b"", rgw_b[0..128])
+    if str.from_bytes(rgw_b[0..rgw_n1]) != "default-egress" { return 1741 }
+    let rgw_n2 = cluster.ResolveDefaultEgressGateway(&t_d1, b"gw-default", rgw_b[0..128])
+    if str.from_bytes(rgw_b[0..rgw_n2]) != "default-egress" { return 1742 }
+    let rgw_n3 = cluster.ResolveDefaultEgressGateway(&t_d1, b"gw-custom", rgw_b[0..128])
+    if str.from_bytes(rgw_b[0..rgw_n3]) != "gw-custom" { return 1743 }
+    let _ = cluster.UpsertGateway(&mut t_d1, b"gw-default", b"127.0.0.1", b"", 1000i64, 0i64)
+    let rgw_n4 = cluster.ResolveDefaultEgressGateway(&t_d1, b"", rgw_b[0..128])
+    if str.from_bytes(rgw_b[0..rgw_n4]) != "gw-default" { return 1744 }
+
+    // 40b. Fix 2: Host-scoped & port-scoped secret injection + EgressSecretScopeGate (matches verify block 18).
+    if !cluster.HostMatchesSecretScope(b"openrouter.ai", b"openrouter.ai") { return 1745 }
+    if !cluster.HostMatchesSecretScope(b"OpenRouter.AI", b"openrouter.ai") { return 1746 }
+    if cluster.HostMatchesSecretScope(b"openrouter.ai", b"openrouter.ai.evil.com") { return 1747 }
+    if cluster.HostMatchesSecretScope(b"*.amazonaws.com", b"bedrock-runtime.us-east-1.amazonaws.com") == false { return 1748 }
+    if cluster.HostMatchesSecretScope(b"*.amazonaws.com", b"evil-amazonaws.com") { return 1749 }
+    if cluster.HostMatchesSecretScope(b"*.amazonaws.com", b"amazonaws.com") { return 1750 }
+    if cluster.HostMatchesSecretScope(b"*", b"openrouter.ai") { return 1751 }
+    if cluster.EgressSecretScopeGate(true, false, false, false, false, false) { return 1752 }
+    if cluster.EgressSecretScopeGate(true, true, true, false, false, false) { return 1753 }
+    if cluster.EgressSecretScopeGate(true, true, false, false, true, true) { return 1754 }
+    if !cluster.EgressSecretScopeGate(true, true, true, true, false, true) { return 1755 }
+
+    let _ = cluster.UpsertSecret(&mut t_d1, b"OR_SECRET", b"default", b"sk-or-scoped-111", 1000i64)
+    let _ = cluster.UpsertSecret(&mut t_d1, b"BR_SECRET", b"default", b"br-tok-scoped-222", 1000i64)
+    let _ = cluster.UpsertSecret(&mut t_d1, b"LP_SECRET", b"default", b"lp-port-scoped-333", 1000i64)
+    let _ = cluster.UpsertSecret(&mut t_d1, b"SH_SECRET", b"default", b"sh-host-only-444", 1000i64)
+    let scoped_csv = b"openrouter.ai:Authorization:OR_SECRET,*.amazonaws.com:Authorization:BR_SECRET,127.0.0.1:18710:x-api-key:LP_SECRET,api.short.test:SH_SECRET"
+    var sh_out: [1024]u8
+    var sh_cnt = 0usize
+    var sh_sealed = false
+    let n_or = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"openrouter.ai", 443u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 1 || !cluster.BytesHasSub(sh_out[0..n_or], b"Authorization: Bearer sk-or-scoped-111\r\n") || cluster.BytesHasSub(sh_out[0..n_or], b"br-tok-scoped-222") {
+        return 1756
+    }
+    let n_br = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"bedrock-runtime.us-east-1.amazonaws.com", 443u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 1 || !cluster.BytesHasSub(sh_out[0..n_br], b"Authorization: Bearer br-tok-scoped-222\r\n") || cluster.BytesHasSub(sh_out[0..n_br], b"sk-or-scoped-111") {
+        return 1757
+    }
+    let n_evil = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"openrouter.ai.evil.com", 443u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 0 || n_evil != 0 { return 1758 }
+    let n_lp_ok = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"127.0.0.1", 18710u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 1 || !cluster.BytesHasSub(sh_out[0..n_lp_ok], b"x-api-key: lp-port-scoped-333\r\n") { return 1759 }
+    let n_lp_no = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"127.0.0.1", 18711u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 0 || n_lp_no != 0 { return 1760 }
+    let n_sh = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"api.short.test", 443u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 1 || !cluster.BytesHasSub(sh_out[0..n_sh], b"Authorization: Bearer sh-host-only-444\r\n") { return 1761 }
+
+    // 40c. Fix 3: Bedrock Converse camelCase usage metering (inputTokens/outputTokens).
+    let bed_usage = b"{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":420,\"outputTokens\":110,\"totalTokens\":530}}"
+    if cluster.ParseLLMUsageMicros(bed_usage, 0i64, 0i64) != 750i64 { return 1762 }
+
+    // 40d. Fix 4: ApplyManifestJSON preserves existing Gateway.spent_micros when omitted; allows explicit override.
+    let _ = cluster.UpsertGateway(&mut t_d1, b"gw-spend", b"127.0.0.1", b"Authorization:OR_SECRET", 50000i64, 12345i64)
+    if cluster.ApplyManifestJSON(&mut t_d1, b"{\"kind\":\"Gateway\",\"name\":\"gw-spend\",\"allowlist\":\"127.0.0.1,openrouter.ai\",\"secrets\":\"openrouter.ai:OR_SECRET\",\"budget_micros\":60000}", 2000i64) != 1 {
+        return 1763
+    }
+    let sp_row = cluster.FindRowByKey(t_d1.Gateways, b"gw-spend")
+    if sp_row < 0 || cluster.GetCellInt(sp_row, 4) != 12345i64 { return 1764 }
+    if cluster.ApplyManifestJSON(&mut t_d1, b"{\"kind\":\"Gateway\",\"name\":\"gw-spend\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"\",\"budget_micros\":60000,\"spent_micros\":0}", 2001i64) != 1 {
+        return 1765
+    }
+    if cluster.GetCellInt(cluster.FindRowByKey(t_d1.Gateways, b"gw-spend"), 4) != 0i64 { return 1766 }
+
+    // 40e. Fix 5: Streaming .k8d.tape replay loader handles >64 entries and >512 KiB file size (160 entries, ~700 KB).
+    cluster.EgressTapeReset()
+    let big_tape_path = "/tmp/k8d_u_v0251/big160.k8d.tape"
+    if !cluster.EgressTapeSetRecord(big_tape_path) { return 1767 }
+    var big_req: [4096]u8
+    for bi in 0usize..4096 { big_req[bi] = 97u8 }
+    var big_resp: [128]u8
+    for idx in 0usize..160 {
+        big_req[0] = (48 + (idx / 100)) as u8
+        big_req[1] = (48 + ((idx / 10) % 10)) as u8
+        big_req[2] = (48 + (idx % 10)) as u8
+        let r_tag = b"{\"ok\":true,\"turn\":\""
+        var rp = 0usize
+        for k in 0usize..r_tag.len { big_resp[rp] = r_tag[k]; rp = rp + 1 }
+        big_resp[rp] = big_req[0]; rp = rp + 1
+        big_resp[rp] = big_req[1]; rp = rp + 1
+        big_resp[rp] = big_req[2]; rp = rp + 1
+        big_resp[rp] = 34u8; rp = rp + 1
+        big_resp[rp] = 125u8; rp = rp + 1
+        var empty_inj: [1]str = [""]
+        if !cluster.EgressTapeAppend(&t_d1, b"gw-default", b"POST", b"http://127.0.0.1:1/v1", b"{}", big_req[0..4096], 200i32, 10i64, big_resp[0..rp], empty_inj[0..0], 3000i64 + (idx as i64)) {
+            return 1768
+        }
+    }
+    if !cluster.EgressTapeSetReplay(big_tape_path) { return 1769 }
+    var st_j: [512]u8
+    let st_jn = cluster.WriteEgressTapeStatusJSON(st_j[0..512])
+    if !cluster.BytesHasSub(st_j[0..st_jn], b"\"entries\":160") { return 1770 }
+    // Verify entry #160 (idx=159) replays cleanly!
+    big_req[0] = 49u8; big_req[1] = 53u8; big_req[2] = 57u8
+    var big_out: [256]u8
+    var big_st = 0i32
+    let big_rn = cluster.EgressForwardHTTPFull(&mut t_d1, b"gw-default", b"POST", b"http://127.0.0.1:1/v1", 0i64, big_req[0..4096], b"", b"{}", b"application/json", false, big_out[0..256], &mut big_st)
+    if big_st != 200 || !cluster.BytesHasSub(big_out[0..big_rn], b"\"turn\":\"159\"") { return 1771 }
+    cluster.EgressTapeReset()
+
+    // 40f. Fix 6: EgressTapeDeferRecord validates path, reports record_pending, and activates when unsealed.
+    if cluster.EgressTapeDeferRecord("/tmp/../bad.tape") { return 1772 }
+    let def_tape_path = "/tmp/k8d_u_v0251/deferred.k8d.tape"
+    if !cluster.EgressTapeDeferRecord(def_tape_path) || !cluster.EgressTapeHasPendingRecord() { return 1773 }
+    let pst_n = cluster.WriteEgressTapeStatusJSON(st_j[0..512])
+    if !cluster.BytesHasSub(st_j[0..pst_n], b"\"mode\":\"record_pending\"") { return 1774 }
+    if !cluster.EgressTapeActivatePendingIfUnsealed() || cluster.EgressTapeHasPendingRecord() { return 1775 }
+    let ast_n = cluster.WriteEgressTapeStatusJSON(st_j[0..512])
+    if !cluster.BytesHasSub(st_j[0..ast_n], b"\"mode\":\"record\"") { return 1776 }
+    cluster.EgressTapeReset()
+
+    let _ = stdfs.RemoveAll(d1_dir)
     let _ = stdfs.RemoveAll(eg_t_dir)
     return 0
 }

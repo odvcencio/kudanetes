@@ -315,6 +315,18 @@ verify "egress_tape_redaction_and_replay_gate"(mode: u8, vault_sealed: bool, has
     }
 }
 
+// (r) Host/port-scoped egress secret isolation gate matches production EgressSecretScopeGate.
+verify "egress_host_scoped_secret_isolation"(has_host_scope: bool, host_matched: bool, port_scoped: bool, port_matched: bool, vault_sealed: bool, in_vault: bool) {
+    rfork(1) {
+        let scope_ok: bool = (!has_host_scope || host_matched) && (!port_scoped || port_matched)
+        let vault_ok: bool = !in_vault || !vault_sealed
+        let admitted: bool = scope_ok && vault_ok
+        verify.invariant(!(has_host_scope && !host_matched) || !admitted, "host-scoped secret never injected for non-matching target host")
+        verify.invariant(!(port_scoped && !port_matched) || !admitted, "port-scoped secret never injected for non-matching target port")
+        verify.invariant(!(in_vault && vault_sealed) || !admitted, "vault secret never injected while vault is sealed")
+    }
+}
+
 func main() -> i32 {
     return 0
 }

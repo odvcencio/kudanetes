@@ -13,7 +13,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.25.0"
+const K8D_VERSION: str = "0.25.1"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -3266,13 +3266,38 @@ func run_9p_cmd(
     return 2
 }
 
+func print_cli_usage_stdout() uses /io/stdout:wo {
+    println("kudanetes v{} (k8d) — Pure-Kuda Zero-Ceremony Agent Orchestrator", K8D_VERSION)
+    println("usage: k8d <command> [options]")
+    println("")
+    println("Commands:")
+    println("  up|down|status|metrics|top|ps|logs|events|search|doctor|self-check|version")
+    println("  run|submit|apply|get|cancel|approve|exec|call|fork|session|suspend|resume")
+    println("  vault|secret|factotum|ca|join|fed|egress-call|token-mint|ingress|mesh|svc-mesh")
+    println("  image|images|rollout|cron|artifacts|fn|vol|gpu|9p|cpu|backup|restore|snapshot")
+    println("  init|server|agent|import|reconcile|claim|cordon|uncordon|drain|route|help")
+    println("")
+    println("Common `k8d up` flags:")
+    println("  --dir <dir>              Cluster state directory (default: .k8d)")
+    println("  --listen <host:port>     Control-plane HTTP/mTLS address (default: 127.0.0.1:7443)")
+    println("  -d, --detach             Run detached in the background")
+    println("  --no-mtls | --mtls-only  Disable or require Hybrid PQ mTLS")
+    println("  --vm-pool                Supervise warm Tier-2 KVM microVM pool (.k8d/vm-pool.sock)")
+    println("  --record-tape <path>     Record secret-scrubbed egress tape (.k8d.tape JSONL)")
+    println("  --replay-tape <path>     Serve deterministic offline egress replay (zero live network)")
+}
+
 func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|vault|rollout|ingress|mesh|image|9p|search|fn|vol|svc-mesh|gpu|import|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|vault|rollout|ingress|mesh|image|9p|search|fn|vol|svc-mesh|gpu|import|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route|help> [options]")
         return 2
     }
     let sub = os.argv(1)
+    if sub == "help" || sub == "--help" || sub == "-h" {
+        print_cli_usage_stdout()
+        return 0
+    }
     if sub == "_cell-exec" {
         return cluster.RunCellExecChild(argc)
     }
@@ -4238,6 +4263,9 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         println("  Control Center : http://{}/ui", eff_listen)
         println("  OCI Registry   : http://{}/v2/", eff_listen)
         println("  MCP Endpoint   : http://{}/mcp", eff_listen)
+        if up_eg_sock.len > 0 && up_eg_sock.len < 104 {
+            println("  Egress Proxy   : unix:{}", up_eg_sock)
+        }
         if eff_p9.len > 0 {
             println("  9P2000.L FS    : {}", eff_p9)
         }
