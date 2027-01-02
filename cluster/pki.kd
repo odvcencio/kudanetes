@@ -171,14 +171,14 @@ func pki_pem_to_der(pem: []u8, mut der_out: []mut u8) -> usize {
     return r ?? 0usize
 }
 
-func pki_write_file_mode(path: str, data: []u8, mode: u32) -> bool uses /fs:rw {
+func pki_write_file_mode(path: str, data: []u8, mode: u32) -> bool uses /fs:rw, /rand:ro {
     let wr = stdfs.WriteFileAtomic(path, data)
     if wr.err != 0 { return false }
     let _ = fs.chmod(path, mode)
     return true
 }
 
-func pki_write_key_hex(path: str, priv32: []u8) -> bool uses /fs:rw {
+func pki_write_key_hex(path: str, priv32: []u8) -> bool uses /fs:rw, /rand:ro {
     var hex_b: [64]u8
     let er = hex.Encode(priv32[0..32], hex_b[0..64])
     if er.err != 0 || er.val != 64 { return false }

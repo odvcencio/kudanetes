@@ -128,7 +128,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.24.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.25.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -297,7 +297,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.24.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.25.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -2195,6 +2195,195 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     var fp_rej_n = 0usize
     if cluster.MeshSrvAddPeerPkHex("/etc/passwd", fp_rej[0..64], &mut fp_rej_n) { return 1695 }
     let _ = stdfs.RemoveAll(eg_u_dir)
+
+    // 39. v0.25.0: Zero-Secret LLM Egress + Deterministic .k8d.tape + Cross-Host PQ Migrate Validation.
+    // 39a. Formally verified EgressTapePolicyGate boundary invariants (matches verify block 17).
+    if cluster.EgressTapePolicyGate(cluster.TAPE_MODE_RECORD, true, false, false, false, true) { return 1700 }
+    if cluster.EgressTapePolicyGate(cluster.TAPE_MODE_RECORD, false, true, false, false, true) { return 1701 }
+    if cluster.EgressTapePolicyGate(cluster.TAPE_MODE_OFF, false, false, false, false, true) { return 1702 }
+    if !cluster.EgressTapePolicyGate(cluster.TAPE_MODE_RECORD, false, false, false, false, true) { return 1703 }
+    if cluster.EgressTapePolicyGate(cluster.TAPE_MODE_REPLAY, false, false, true, true, false) { return 1704 }
+    if cluster.EgressTapePolicyGate(cluster.TAPE_MODE_REPLAY, false, false, false, false, false) { return 1705 }
+    if !cluster.EgressTapePolicyGate(cluster.TAPE_MODE_REPLAY, false, false, true, false, false) { return 1706 }
+
+    // 39b. EgressIsSensitiveHeaderName + ParseSafeCallerHeaders (strips auth/hop-by-hop/CRLF).
+    if !cluster.EgressIsSensitiveHeaderName(b"Authorization") { return 1707 }
+    if !cluster.EgressIsSensitiveHeaderName(b"x-api-key") { return 1708 }
+    if !cluster.EgressIsSensitiveHeaderName(b"X-Goog-Api-Key") { return 1709 }
+    if !cluster.EgressIsSensitiveHeaderName(b"Proxy-Authorization") { return 1710 }
+    if !cluster.EgressIsSensitiveHeaderName(b"Cookie") { return 1711 }
+    if !cluster.EgressIsSensitiveHeaderName(b"X-Kudanetes-Token") { return 1712 }
+    if cluster.EgressIsSensitiveHeaderName(b"anthropic-version") { return 1713 }
+
+    let hdr_req_json = b"{\"headers\":{\"Authorization\":\"Bearer spoofed\",\"x-api-key\":\"spoof2\",\"anthropic-version\":\"2023-06-01\",\"X-Trace\":\"ok-1\",\"Bad\\r\\nInject\":\"v\",\"Content-Type\":\"application/json\"}}"
+    var ch_wire: [1024]u8
+    var ch_json: [1024]u8
+    var ch_json_n = 0usize
+    var ch_ct: [128]u8
+    var ch_ct_n = 0usize
+    let ch_wire_n = cluster.ParseSafeCallerHeaders(hdr_req_json, ch_wire[0..1024], ch_json[0..1024], &mut ch_json_n, ch_ct[0..128], &mut ch_ct_n)
+    if cluster.BytesHasSub(ch_wire[0..ch_wire_n], b"spoofed") || cluster.BytesHasSub(ch_wire[0..ch_wire_n], b"Authorization") || cluster.BytesHasSub(ch_wire[0..ch_wire_n], b"spoof2") || cluster.BytesHasSub(ch_wire[0..ch_wire_n], b"Inject") {
+        return 1714
+    }
+    if !cluster.BytesHasSub(ch_wire[0..ch_wire_n], b"anthropic-version: 2023-06-01\r\n") || !cluster.BytesHasSub(ch_wire[0..ch_wire_n], b"X-Trace: ok-1\r\n") {
+        return 1715
+    }
+    if !cluster.BytesHasSub(ch_ct[0..ch_ct_n], b"application/json") { return 1716 }
+
+    // 39c. BuildGatewaySecretHeadersWithVault: DeltaDB/Vault priority + Bearer vs raw header + sealed fail-closed.
+    var t_eg: cluster.Tables
+    let eg_t_dir = "/tmp/k8d_u_tape"
+    let _ = stdfs.RemoveAll(eg_t_dir)
+    let _ = fs.mkdir_all(eg_t_dir)
+    if !cluster.LoadOrInit(eg_t_dir, &mut t_eg) { return 1717 }
+    if cluster.UpsertSecret(&mut t_eg, b"OPENAI_API_KEY", b"default", b"sk-vault-unit-top-secret-999", 1000i64) < 0 { return 1718 }
+    if cluster.UpsertSecret(&mut t_eg, b"ANTHROPIC_KEY", b"default", b"sk-ant-unit-777", 1000i64) < 0 { return 1719 }
+    var sec_hdrs: [1024]u8
+    var inj_cnt = 0usize
+    var sealed_err = false
+    let sh_n = cluster.BuildGatewaySecretHeadersWithVault(&t_eg, b"Authorization:OPENAI_API_KEY,x-api-key:ANTHROPIC_KEY", sec_hdrs[0..1024], &mut inj_cnt, &mut sealed_err)
+    if sealed_err || inj_cnt != 2 { return 1720 }
+    if !cluster.BytesHasSub(sec_hdrs[0..sh_n], b"Authorization: Bearer sk-vault-unit-top-secret-999\r\n") { return 1721 }
+    if !cluster.BytesHasSub(sec_hdrs[0..sh_n], b"x-api-key: sk-ant-unit-777\r\n") { return 1722 }
+
+    // 39d. Deterministic .k8d.tape recording (redaction + path traversal guard) + offline FIFO replay + EUS5103 miss.
+    cluster.EgressTapeReset()
+    if cluster.EgressTapeSetRecord("/tmp/../evil.k8d.tape") { return 1723 }
+    let ut_tape_path = "/tmp/k8d_u_tape/llm.k8d.tape"
+    if !cluster.EgressTapeSetRecord(ut_tape_path) { return 1724 }
+    let _ = cluster.UpsertGateway(&mut t_eg, b"gw-tape", b"127.0.0.1", b"Authorization:OPENAI_API_KEY", 50000i64, 0i64)
+    var ut_sec_arr: [1]str = ["sk-vault-unit-top-secret-999"]
+    let _ = cluster.EgressTapeAppend(
+        &t_eg,
+        b"gw-tape",
+        b"POST",
+        b"http://127.0.0.1:1/v1/chat/completions",
+        ch_json[0..ch_json_n],
+        b"{\"prompt\":\"echo sk-vault-unit-top-secret-999\"}",
+        200i32,
+        150i64,
+        b"{\"reply\":\"turn-1-ok sk-vault-unit-top-secret-999\"}",
+        ut_sec_arr[0..1],
+        1000i64,
+    )
+    let _ = cluster.EgressTapeAppend(
+        &t_eg,
+        b"gw-tape",
+        b"POST",
+        b"http://127.0.0.1:1/v1/chat/completions",
+        ch_json[0..ch_json_n],
+        b"{\"prompt\":\"echo sk-vault-unit-top-secret-999\"}",
+        200i32,
+        200i64,
+        b"{\"reply\":\"turn-2-fifo-ok\"}",
+        ut_sec_arr[0..1],
+        1001i64,
+    )
+    // Verify recorded tape on disk has ZERO secret leakage and contains [REDACTED].
+    var tape_disk: [16384]u8
+    let tfd = fs.open_ro(ut_tape_path) ?? -1i32
+    if tfd < 0 { return 1725 }
+    let tsz = fs.read_fd(tfd, tape_disk[0..16384]) ?? 0usize
+    fs.close(tfd)
+    if tsz == 0 || cluster.BytesHasSub(tape_disk[0..tsz], b"sk-vault-unit-top-secret-999") || cluster.BytesHasSub(tape_disk[0..tsz], b"Authorization") {
+        return 1726
+    }
+    if !cluster.BytesHasSub(tape_disk[0..tsz], b"[REDACTED]") || !cluster.BytesHasSub(tape_disk[0..tsz], b"turn-2-fifo-ok") {
+        return 1727
+    }
+    // Offline replay: ZERO live dial (port 1 unreachable), bit-for-bit FIFO order, 404 EUS5103 on miss!
+    if !cluster.EgressTapeSetReplay(ut_tape_path) { return 1728 }
+    var rep_out: [4096]u8
+    var rep_st = 0i32
+    let r1_n = cluster.EgressForwardHTTPFull(
+        &mut t_eg,
+        b"gw-tape",
+        b"POST",
+        b"http://127.0.0.1:1/v1/chat/completions",
+        0i64,
+        b"{\"prompt\":\"echo sk-vault-unit-top-secret-999\"}",
+        b"",
+        b"{}",
+        b"application/json",
+        false,
+        rep_out[0..4096],
+        &mut rep_st,
+    )
+    if rep_st != 200 || !cluster.BytesHasSub(rep_out[0..r1_n], b"turn-1-ok [REDACTED]") { return 1729 }
+    let r2_n = cluster.EgressForwardHTTPFull(
+        &mut t_eg,
+        b"gw-tape",
+        b"POST",
+        b"http://127.0.0.1:1/v1/chat/completions",
+        0i64,
+        b"{\"prompt\":\"echo sk-vault-unit-top-secret-999\"}",
+        b"",
+        b"{}",
+        b"application/json",
+        false,
+        rep_out[0..4096],
+        &mut rep_st,
+    )
+    if rep_st != 200 || !cluster.BytesHasSub(rep_out[0..r2_n], b"turn-2-fifo-ok") { return 1730 }
+    // 3rd call has no remaining tape entry -> fail-closed 404 EUS5103!
+    let r3_n = cluster.EgressForwardHTTPFull(
+        &mut t_eg,
+        b"gw-tape",
+        b"POST",
+        b"http://127.0.0.1:1/v1/chat/completions",
+        0i64,
+        b"{\"prompt\":\"echo sk-vault-unit-top-secret-999\"}",
+        b"",
+        b"{}",
+        b"application/json",
+        false,
+        rep_out[0..4096],
+        &mut rep_st,
+    )
+    if rep_st != 404 || !cluster.BytesHasSub(rep_out[0..r3_n], b"EUS5103") { return 1731 }
+    cluster.EgressTapeReset()
+
+    // 39e. FedReceiveMigrateActor: rejects invalid actor_id, invalid sha256, non-EUSB1, and tampered bundle; accepts valid EUSB1!
+    var mig_resp: [2048]u8
+    var mig_rn = 0usize
+    let bad_id_st = cluster.FedReceiveMigrateActor(eg_t_dir, &mut t_eg, b"origin-a", b"../escape", b"default", b"default", b"0000000000000000000000000000000000000000000000000000000000000000", b"", b"EUSB1\x00\x00\x00", 1000i64, mig_resp[0..2048], &mut mig_rn)
+    if bad_id_st != 400 { return 1732 }
+    let bad_mag_st = cluster.FedReceiveMigrateActor(eg_t_dir, &mut t_eg, b"origin-a", b"act-rx-1", b"default", b"default", b"0000000000000000000000000000000000000000000000000000000000000000", b"", b"NOT_EUSB", 1000i64, mig_resp[0..2048], &mut mig_rn)
+    if bad_mag_st != 400 { return 1733 }
+    // Construct a minimal valid 1-file EUSB1 bundle ("hello.txt" -> "pq-migrated-ok").
+    var eusb: [64]u8
+    eusb[0] = 69u8; eusb[1] = 85u8; eusb[2] = 83u8; eusb[3] = 66u8; eusb[4] = 49u8; eusb[5] = 0u8
+    eusb[6] = 1u8; eusb[7] = 0u8 // fcount = 1
+    eusb[8] = 9u8; eusb[9] = 0u8 // nlen = 9 ("hello.txt")
+    let fn_b = b"hello.txt"
+    for k in 0usize..9 { eusb[10 + k] = fn_b[k] }
+    eusb[19] = 14u8; eusb[20] = 0u8; eusb[21] = 0u8; eusb[22] = 0u8 // flen = 14
+    let fc_b = b"pq-migrated-ok"
+    for k in 0usize..14 { eusb[23 + k] = fc_b[k] }
+    let eusb_len = 37usize
+    // Tampered SHA-256 MUST fail with 400!
+    let bad_sha_st = cluster.FedReceiveMigrateActor(eg_t_dir, &mut t_eg, b"origin-a", b"act-rx-1", b"default", b"default", b"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", b"", eusb[0..eusb_len], 1000i64, mig_resp[0..2048], &mut mig_rn)
+    if bad_sha_st != 400 { return 1734 }
+    // Compute exact SHA-256 -> MUST return 200 and unpack hello.txt cleanly!
+    var eusb_sha: [64]u8
+    var dig_d: crypto.Sha256Digest
+    crypto.Sha256Oneshot(eusb[0..eusb_len], &mut dig_d)
+    let hx_c = b"0123456789abcdef"
+    for k in 0usize..32 {
+        eusb_sha[k * 2] = hx_c[(dig_d.bytes[k] >> 4) as usize]
+        eusb_sha[k * 2 + 1] = hx_c[(dig_d.bytes[k] & 15u8) as usize]
+    }
+    let ok_rx_st = cluster.FedReceiveMigrateActor(eg_t_dir, &mut t_eg, b"origin-a", b"act-rx-1", b"default", b"default", eusb_sha[0..64], b"snap-u1", eusb[0..eusb_len], 1000i64, mig_resp[0..2048], &mut mig_rn)
+    if ok_rx_st != 200 || !cluster.BytesHasSub(mig_resp[0..mig_rn], b"\"state\":\"active\"") || !cluster.BytesHasSub(mig_resp[0..mig_rn], b"\"snapshot_ref\":\"snap-u1\"") {
+        return 1735
+    }
+    var rx_file: [64]u8
+    let rxfd = fs.open_ro("/tmp/k8d_u_tape/actors/act-rx-1/workspace/hello.txt") ?? -1i32
+    if rxfd < 0 { return 1736 }
+    let rxn = fs.read_fd(rxfd, rx_file[0..64]) ?? 0usize
+    fs.close(rxfd)
+    if rxn != 14 || !cluster.BytesHasSub(rx_file[0..rxn], b"pq-migrated-ok") { return 1737 }
+    let _ = stdfs.RemoveAll(eg_t_dir)
     return 0
 }
 

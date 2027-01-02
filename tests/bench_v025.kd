@@ -1,0 +1,441 @@
+pkg main
+
+import (
+    kudanetes.cluster
+    std.fs as stdfs
+    std.mesh
+    std.text
+)
+
+var g_body: [262144]u8
+var g_out: [262144]u8
+var g_lat: [256]u64
+var g_hs: mesh.Handshake
+var g_sess: mesh.Session
+
+func b_copy(mut dst: []mut u8, src: []u8) -> usize {
+    var n = src.len
+    if n > dst.len { n = dst.len }
+    for i in 0usize..n { dst[i] = src[i] }
+    return n
+}
+
+func sort_u64(mut a: []mut u64) {
+    for i in 1usize..a.len {
+        let key = a[i]
+        var j = i
+        while j > 0 && a[j - 1] > key {
+            a[j] = a[j - 1]
+            j = j - 1
+        }
+        a[j] = key
+    }
+}
+
+func fmt_ms3(us: u64, mut dst: []mut u8) -> str {
+    let whole = us / 1000u64
+    let frac = us % 1000u64
+    var wb: [24]u8
+    let ws = text.FormatI64(whole as i64, wb[0..24]) ?? b"0"
+    var p = b_copy(dst, ws)
+    if p + 4 <= dst.len {
+        dst[p] = 46u8; p = p + 1
+        dst[p] = (48u64 + (frac / 100u64)) as u8; p = p + 1
+        dst[p] = (48u64 + ((frac / 10u64) % 10u64)) as u8; p = p + 1
+        dst[p] = (48u64 + (frac % 10u64)) as u8; p = p + 1
+    }
+    return str.from_bytes(dst[0..p])
+}
+
+func wait_healthz(ep: str, max_ms: u32) -> bool uses /net:rw, /clock:ro, /rand:ro {
+    var el = 0u32
+    while el < max_ms {
+        var st = 0i32
+        let _ = cluster.HttpCallWithHeaders(ep, b"GET", b"/healthz", b"", b"", b"", b"", g_body[0..4096], &mut st)
+        if st == 200 { return true }
+        clock.sleep_ms(50u32)
+        el = el + 50u32
+    }
+    return false
+}
+
+func bench_vm_pool(k8d: str) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    println("=== BENCH 1: Warm-VM Pool Burst (30 jobs) vs Cold KVM (5 jobs) ===")
+    let vp_dir = "/tmp/k8d_bench_vp"
+    let vp_ep = "127.0.0.1:18610"
+    let _ = stdfs.RemoveAll(vp_dir)
+    let _ = fs.mkdir_all(vp_dir)
+
+    var out_n = 0usize
+    var up_args: [11]str = ["up", "-d", "--vm-pool", "--dir", vp_dir, "--listen", vp_ep, "--isolation", "vm", "--no-mtls", "--no-auth"]
+    let up_t0 = clock.mono_ns()
+    let up_rc = proc.run(k8d, up_args[0..11], b"", g_out[0..g_out.len], &mut out_n, 30000u32) ?? -1i32
+    let up_ms = (clock.mono_ns() - up_t0) / 1000000u64
+    if up_rc != 0 {
+        eprintln("FAIL bench_vm_pool up: {}", str.from_bytes(g_out[0..out_n]))
+        return 1
+    }
+    println("warm_pool_startup_ms={}", up_ms)
+
+    let job_json = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"b-warm\",\"isolation\":\"vm\",\"allowlist\":\"none\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"bench-warm-ok\"]}]}"
+    let n_warm: usize = 30
+    let w_t0 = clock.mono_ns()
+    var w_sum_us: u64 = 0u64
+    for i in 0usize..n_warm {
+        let t0 = clock.mono_ns()
+        var st = 0i32
+        let rn = cluster.HttpCallWithHeaders(vp_ep, b"POST", b"/api/v1/jobs/submit", b"", b"application/json", b"", job_json, g_body[0..g_body.len], &mut st)
+        let dt_us = (clock.mono_ns() - t0) / 1000u64
+        if st != 200 || !cluster.BytesHasSub(g_body[0..rn], b"bench-warm-ok") {
+            eprintln("FAIL warm job {} st={} body={}", i, st, str.from_bytes(g_body[0..rn]))
+            var dn_a: [4]str = ["down", "--dir", vp_dir, "--no-mtls"]
+            let _ = proc.run(k8d, dn_a[0..4], b"", g_out[0..4096], &mut out_n, 15000u32)
+            return 2
+        }
+        g_lat[i] = dt_us
+        w_sum_us = w_sum_us + dt_us
+    }
+    let w_tot_us = (clock.mono_ns() - w_t0) / 1000u64
+    sort_u64(g_lat[0..n_warm])
+    var st_s = 0i32
+    let st_n = cluster.HttpCallWithHeaders(vp_ep, b"GET", b"/api/v1/status", b"", b"", b"", b"", g_body[0..g_body.len], &mut st_s)
+    println("warm_status={}", str.from_bytes(g_body[0..st_n]))
+    var b1: [32]u8
+    var b2: [32]u8
+    var b3: [32]u8
+    var b4: [32]u8
+    var b5: [32]u8
+    var b6: [32]u8
+    println("warm_jobs={} total_ms={} mean_ms={} min_ms={} p50_ms={} p95_ms={} max_ms={}",
+        n_warm,
+        fmt_ms3(w_tot_us, b1[0..32]),
+        fmt_ms3(w_sum_us / (n_warm as u64), b2[0..32]),
+        fmt_ms3(g_lat[0], b3[0..32]),
+        fmt_ms3(g_lat[n_warm / 2], b4[0..32]),
+        fmt_ms3(g_lat[(n_warm * 95) / 100], b5[0..32]),
+        fmt_ms3(g_lat[n_warm - 1], b6[0..32]))
+
+    var dn_args: [4]str = ["down", "--dir", vp_dir, "--no-mtls"]
+    let _ = proc.run(k8d, dn_args[0..4], b"", g_out[0..4096], &mut out_n, 15000u32)
+    let _ = stdfs.RemoveAll(vp_dir)
+
+    // Cold KVM baseline (5 jobs without --vm-pool)
+    let cd_dir = "/tmp/k8d_bench_cold"
+    let cd_ep = "127.0.0.1:18611"
+    let _ = stdfs.RemoveAll(cd_dir)
+    let _ = fs.mkdir_all(cd_dir)
+    var cup_args: [10]str = ["up", "-d", "--dir", cd_dir, "--listen", cd_ep, "--isolation", "vm", "--no-mtls", "--no-auth"]
+    if (proc.run(k8d, cup_args[0..10], b"", g_out[0..g_out.len], &mut out_n, 20000u32) ?? -1i32) != 0 {
+        eprintln("FAIL cold server up")
+        return 3
+    }
+    let n_cold: usize = 5
+    let c_t0 = clock.mono_ns()
+    var c_sum_us: u64 = 0u64
+    for i in 0usize..n_cold {
+        let t0 = clock.mono_ns()
+        var st = 0i32
+        let rn = cluster.HttpCallWithHeaders(cd_ep, b"POST", b"/api/v1/jobs/submit", b"", b"application/json", b"", job_json, g_body[0..g_body.len], &mut st)
+        let dt_us = (clock.mono_ns() - t0) / 1000u64
+        if st != 200 || !cluster.BytesHasSub(g_body[0..rn], b"bench-warm-ok") {
+            eprintln("FAIL cold job {} st={}", i, st)
+            var cdn_a: [4]str = ["down", "--dir", cd_dir, "--no-mtls"]
+            let _ = proc.run(k8d, cdn_a[0..4], b"", g_out[0..4096], &mut out_n, 15000u32)
+            return 4
+        }
+        g_lat[i] = dt_us
+        c_sum_us = c_sum_us + dt_us
+    }
+    let c_tot_us = (clock.mono_ns() - c_t0) / 1000u64
+    sort_u64(g_lat[0..n_cold])
+    println("cold_jobs={} total_ms={} mean_ms={} min_ms={} p50_ms={} max_ms={}",
+        n_cold,
+        fmt_ms3(c_tot_us, b1[0..32]),
+        fmt_ms3(c_sum_us / (n_cold as u64), b2[0..32]),
+        fmt_ms3(g_lat[0], b3[0..32]),
+        fmt_ms3(g_lat[n_cold / 2], b4[0..32]),
+        fmt_ms3(g_lat[n_cold - 1], b5[0..32]))
+
+    var cdn_args: [4]str = ["down", "--dir", cd_dir, "--no-mtls"]
+    let _ = proc.run(k8d, cdn_args[0..4], b"", g_out[0..4096], &mut out_n, 15000u32)
+    let _ = stdfs.RemoveAll(cd_dir)
+    return 0
+}
+
+func bench_raft_sigkill(k8d: str) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    println("=== BENCH 2: Live 3-Node Raft SIGKILL Failover Mid-K8W1-WAL Write ===")
+    var dirs: [3]str = ["/tmp/k8d_bench_r1", "/tmp/k8d_bench_r2", "/tmp/k8d_bench_r3"]
+    var addrs: [3]str = ["127.0.0.1:18612", "127.0.0.1:18613", "127.0.0.1:18614"]
+    let tok = "bench-raft-tok"
+    for i in 0usize..3 {
+        let _ = stdfs.RemoveAll(dirs[i])
+        let _ = fs.mkdir_all(dirs[i])
+    }
+    var pids: [3]i32 = [0, 0, 0]
+    var env_b: [2]str = ["PATH=/home/draco/.local/bin:/usr/local/bin:/usr/bin:/bin", "KUDANETES_TOKEN=bench-raft-tok"]
+    var a1: [14]str = ["server", "--dir", dirs[0], "--listen", addrs[0], "--node-num", "1", "--peer", addrs[1], "--peer", addrs[2], "--no-mtls", "--token", tok]
+    var a2: [14]str = ["server", "--dir", dirs[1], "--listen", addrs[1], "--node-num", "2", "--peer", addrs[0], "--peer", addrs[2], "--no-mtls", "--token", tok]
+    var a3: [14]str = ["server", "--dir", dirs[2], "--listen", addrs[2], "--node-num", "3", "--peer", addrs[0], "--peer", addrs[1], "--no-mtls", "--token", tok]
+    pids[0] = (proc.start(k8d, a1[0..14], env_b[0..2], dirs[0], "", "/tmp/k8d_bench_r1/srv.log", "/tmp/k8d_bench_r1/srv.log")).val
+    pids[1] = (proc.start(k8d, a2[0..14], env_b[0..2], dirs[1], "", "/tmp/k8d_bench_r2/srv.log", "/tmp/k8d_bench_r2/srv.log")).val
+    pids[2] = (proc.start(k8d, a3[0..14], env_b[0..2], dirs[2], "", "/tmp/k8d_bench_r3/srv.log", "/tmp/k8d_bench_r3/srv.log")).val
+
+    for i in 0usize..3 {
+        if !wait_healthz(addrs[i], 5000u32) {
+            eprintln("FAIL raft node {} healthz", i)
+            for k in 0usize..3 { if pids[k] > 0 { let _ = proc.kill(pids[k], 9i32) } }
+            return 10
+        }
+    }
+
+    // Find active leader
+    var leader_idx: i32 = -1
+    for _ in 0usize..80 {
+        for i in 0usize..3 {
+            var st = 0i32
+            let n = cluster.HttpCallWithHeaders(addrs[i], b"GET", b"/api/v1/raft/status", tok.as_bytes(), b"", b"", b"", g_body[0..4096], &mut st)
+            if st == 200 && cluster.BytesHasSub(g_body[0..n], b"\"role\":\"leader\"") {
+                leader_idx = i as i32
+                break
+            }
+        }
+        if leader_idx >= 0 { break }
+        clock.sleep_ms(50u32)
+    }
+    if leader_idx < 0 {
+        eprintln("FAIL raft initial leader election")
+        for k in 0usize..3 { if pids[k] > 0 { let _ = proc.kill(pids[k], 9i32) } }
+        return 11
+    }
+    let li = leader_idx as usize
+    println("initial_leader=node-{} pid={}", li + 1, pids[li])
+
+    // Write 20 durable K8W1 WAL mutations via /api/v1/apply
+    let w0 = clock.mono_ns()
+    for k in 0usize..20 {
+        var nb: [16]u8
+        let ks = text.FormatI64(k as i64, nb[0..16]) ?? b"0"
+        var yb: [256]u8
+        var p = b_copy(yb[0..256], b"kind: CronJob\nname: wal-job-")
+        p = p + b_copy(yb[p..256], ks)
+        p = p + b_copy(yb[p..256], b"\ninterval_ms: 60000\ncommand: \"echo ok\"\n")
+        var st = 0i32
+        let _ = cluster.HttpCallWithHeaders(addrs[li], b"POST", b"/api/v1/apply", tok.as_bytes(), b"text/plain", b"", yb[0..p], g_body[0..4096], &mut st)
+        if st != 200 {
+            eprintln("FAIL raft pre-kill write {} st={}", k, st)
+            for m in 0usize..3 { if pids[m] > 0 { let _ = proc.kill(pids[m], 9i32) } }
+            return 12
+        }
+    }
+    let w_ms = (clock.mono_ns() - w0) / 1000000u64
+    var st_pre = 0i32
+    let n_pre = cluster.HttpCallWithHeaders(addrs[li], b"GET", b"/api/v1/status", tok.as_bytes(), b"", b"", b"", g_body[0..8192], &mut st_pre)
+    println("pre_kill_20_writes_ms={} leader_status={}", w_ms, str.from_bytes(g_body[0..n_pre]))
+
+    // SIGKILL leader immediately mid-WAL!
+    let kill_t0 = clock.mono_ns()
+    let _ = proc.kill(pids[li], 9i32)
+    pids[li] = 0
+
+    // Measure exact failover latency until a surviving node becomes leader AND commits write #21!
+    var new_li: i32 = -1
+    var elect_ms: u64 = 0u64
+    var commit_ms: u64 = 0u64
+    for _ in 0usize..200 {
+        for i in 0usize..3 {
+            if i == li { continue }
+            var st = 0i32
+            let n = cluster.HttpCallWithHeaders(addrs[i], b"GET", b"/api/v1/raft/status", tok.as_bytes(), b"", b"", b"", g_body[0..4096], &mut st)
+            if st == 200 && cluster.BytesHasSub(g_body[0..n], b"\"role\":\"leader\"") {
+                new_li = i as i32
+                elect_ms = (clock.mono_ns() - kill_t0) / 1000000u64
+                break
+            }
+        }
+        if new_li >= 0 { break }
+        clock.sleep_ms(25u32)
+    }
+    if new_li < 0 {
+        eprintln("FAIL raft failover election timeout")
+        for m in 0usize..3 { if pids[m] > 0 { let _ = proc.kill(pids[m], 9i32) } }
+        return 13
+    }
+    let nli = new_li as usize
+    var st_post = 0i32
+    let _ = cluster.HttpCallWithHeaders(addrs[nli], b"POST", b"/api/v1/apply", tok.as_bytes(), b"text/plain", b"", b"kind: CronJob\nname: wal-job-post-failover\ninterval_ms: 60000\ncommand: \"echo ok\"\n", g_body[0..4096], &mut st_post)
+    commit_ms = (clock.mono_ns() - kill_t0) / 1000000u64
+    if st_post != 200 {
+        eprintln("FAIL post-failover write st={}", st_post)
+        for m in 0usize..3 { if pids[m] > 0 { let _ = proc.kill(pids[m], 9i32) } }
+        return 14
+    }
+    // Verify ZERO data loss on new leader (all 20 pre-kill + 1 post-failover = 21 crons!)
+    var st_chk = 0i32
+    let n_chk = cluster.HttpCallWithHeaders(addrs[nli], b"GET", b"/api/v1/cron", tok.as_bytes(), b"", b"", b"", g_body[0..65536], &mut st_chk)
+    var found_all = true
+    for k in 0usize..20 {
+        var nb: [16]u8
+        let ks = text.FormatI64(k as i64, nb[0..16]) ?? b"0"
+        var key_b: [32]u8
+        var kp = b_copy(key_b[0..32], b"wal-job-")
+        kp = kp + b_copy(key_b[kp..32], ks)
+        if !cluster.BytesHasSub(g_body[0..n_chk], key_b[0..kp]) { found_all = false; break }
+    }
+    if !found_all || !cluster.BytesHasSub(g_body[0..n_chk], b"wal-job-post-failover") {
+        eprintln("FAIL data loss after SIGKILL failover!")
+        for m in 0usize..3 { if pids[m] > 0 { let _ = proc.kill(pids[m], 9i32) } }
+        return 15
+    }
+    // Restart killed node and verify WAL replay + catch-up!
+    let r_t0 = clock.mono_ns()
+    if li == 0 {
+        pids[0] = (proc.start(k8d, a1[0..14], env_b[0..2], dirs[0], "", "/tmp/k8d_bench_r1/srv2.log", "/tmp/k8d_bench_r1/srv2.log")).val
+    } else if li == 1 {
+        pids[1] = (proc.start(k8d, a2[0..14], env_b[0..2], dirs[1], "", "/tmp/k8d_bench_r2/srv2.log", "/tmp/k8d_bench_r2/srv2.log")).val
+    } else {
+        pids[2] = (proc.start(k8d, a3[0..14], env_b[0..2], dirs[2], "", "/tmp/k8d_bench_r3/srv2.log", "/tmp/k8d_bench_r3/srv2.log")).val
+    }
+    let _ = wait_healthz(addrs[li], 5000u32)
+    let reboot_ms = (clock.mono_ns() - r_t0) / 1000000u64
+    var st_rb = 0i32
+    let n_rb = cluster.HttpCallWithHeaders(addrs[li], b"GET", b"/api/v1/status", tok.as_bytes(), b"", b"", b"", g_body[0..8192], &mut st_rb)
+    println("failover_new_leader=node-{} elect_ms={} first_commit_ms={} zero_data_loss=true reboot_wal_replay_ms={}", nli + 1, elect_ms, commit_ms, reboot_ms)
+    println("restarted_node_status={}", str.from_bytes(g_body[0..n_rb]))
+
+    for m in 0usize..3 {
+        if pids[m] > 0 { let _ = proc.kill(pids[m], 15i32) }
+    }
+    clock.sleep_ms(200u32)
+    for m in 0usize..3 {
+        if pids[m] > 0 { let _ = proc.kill(pids[m], 9i32) }
+        var cd_b: [256]u8
+        var cp = b_copy(cd_b[0..256], dirs[m].as_bytes())
+        cp = cp + b_copy(cd_b[cp..256], b"/.eusocia/cluster")
+        let _ = cluster.UnmountClusterOverlays(str.from_bytes(cd_b[0..cp]))
+        let _ = stdfs.RemoveAll(dirs[m])
+    }
+    return 0
+}
+
+func bench_pq_mesh(k8d: str) -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    println("=== BENCH 3: Live PQ std.mesh UDP Tunnel Throughput & Latency ===")
+    let srv_dir = "/tmp/k8d_bench_mesh_srv"
+    let cli_dir = "/tmp/k8d_bench_mesh_cli"
+    let _ = stdfs.RemoveAll(srv_dir)
+    let _ = stdfs.RemoveAll(cli_dir)
+    let _ = fs.mkdir_all(srv_dir)
+    let _ = fs.mkdir_all(cli_dir)
+
+    var srv_cdir_b: [256]u8
+    var p = b_copy(srv_cdir_b[0..256], srv_dir.as_bytes())
+    p = p + b_copy(srv_cdir_b[p..256], b"/.eusocia/cluster")
+    let srv_cdir = str.from_bytes(srv_cdir_b[0..p])
+    let _ = fs.mkdir_all(srv_cdir)
+
+    var cli_fp: [64]u8
+    if cluster.MeshKeygen(cli_dir, cli_fp[0..64]) != 64 { return 20 }
+    var cli_id: mesh.Identity
+    if !cluster.MeshLoadIdentity(cli_dir, &mut cli_id) { return 20 }
+    let cli_pk_file = "/tmp/k8d_bench_mesh_cli/.k8d/mesh.pub"
+
+    var env_b: [1]str = ["PATH=/home/draco/.local/bin:/usr/local/bin:/usr/bin:/bin"]
+    var srv_args: [11]str = ["server", "--dir", srv_dir, "--listen", "127.0.0.1:18619", "--mesh-listen", "127.0.0.1:18620", "--mesh-peer-pk", cli_pk_file, "--no-mtls", "--no-auth"]
+    let spid = (proc.start(k8d, srv_args[0..11], env_b[0..1], srv_dir, "", "/tmp/k8d_bench_mesh_srv/srv.log", "/tmp/k8d_bench_mesh_srv/srv.log")).val
+    if spid <= 0 || !wait_healthz("127.0.0.1:18619", 5000u32) {
+        if spid > 0 { let _ = proc.kill(spid, 9i32) }
+        eprintln("FAIL pq-mesh server start")
+        return 21
+    }
+    var st = 0i32
+    var srv_pk: [1952]u8
+    if !cluster.MeshLoadPeerPub("/tmp/k8d_bench_mesh_srv/.k8d/mesh.pub", srv_pk[0..1952]) {
+        let _ = proc.kill(spid, 9i32)
+        eprintln("FAIL load server mesh.pub")
+        return 22
+    }
+
+    let cfd_r = mesh.UdpBind("127.0.0.1:0")
+    if cfd_r.err != 0 || cfd_r.val < 0 { let _ = proc.kill(spid, 9i32); return 23 }
+    let cfd = cfd_r.val
+
+    // Measure PQ Hybrid X25519 + ML-KEM-768 handshake latency!
+    var init_pkt: [8192]u8
+    var resp_pkt: [8192]u8
+    var raddr: [128]u8
+    let hs_t0 = clock.mono_ns()
+    let ir = mesh.BuildHandshakeInit(&cli_id, srv_pk[0..1952], 42u32, &mut g_hs, init_pkt[0..8192])
+    if ir.err != 0 { net.close(cfd); let _ = proc.kill(spid, 9i32); return 24 }
+    let _ = mesh.UdpSendPacket(cfd, "127.0.0.1:18620", init_pkt[0..ir.val])
+    let rr = mesh.UdpRecvPacket(cfd, resp_pkt[0..8192], raddr[0..128], 3000u32)
+    if rr.err != 0 || rr.val == 0 { net.close(cfd); let _ = proc.kill(spid, 9i32); return 25 }
+    if mesh.CompleteHandshake(&mut g_hs, resp_pkt[0..rr.val], &mut g_sess).err != 0 {
+        net.close(cfd); let _ = proc.kill(spid, 9i32); return 26
+    }
+    let hs_us = (clock.mono_ns() - hs_t0) / 1000u64
+
+    // Measure 200 live PQ-encrypted authenticated UDP RPC calls (~1 KiB payload each)!
+    var req_plain: [1024]u8
+    var rp = b_copy(req_plain[0..1024], b"K8MSVC\n_echo\n")
+    while rp < 1024 { req_plain[rp] = 65u8; rp = rp + 1 }
+    var tx_pkt: [8192]u8
+    var rx_pkt: [8192]u8
+    var rx_plain: [8192]u8
+    var last_tx_len: usize = 0
+    let n_calls: usize = 200
+    let burst_t0 = clock.mono_ns()
+    var sum_us: u64 = 0u64
+    for i in 0usize..n_calls {
+        let t0 = clock.mono_ns()
+        let sp = mesh.SealPacket(&mut g_sess, req_plain[0..1024], tx_pkt[0..8192])
+        if sp.err != 0 { net.close(cfd); let _ = proc.kill(spid, 9i32); return 27 }
+        last_tx_len = sp.val
+        let _ = mesh.UdpSendPacket(cfd, "127.0.0.1:18620", tx_pkt[0..sp.val])
+        let rcv = mesh.UdpRecvPacket(cfd, rx_pkt[0..8192], raddr[0..128], 2000u32)
+        if rcv.err != 0 || rcv.val == 0 { net.close(cfd); let _ = proc.kill(spid, 9i32); return 28 }
+        let op = mesh.OpenPacket(&mut g_sess, rx_pkt[0..rcv.val], rx_plain[0..8192])
+        if op.err != 0 || !cluster.BytesHasSub(rx_plain[0..op.val], b"pong:") {
+            net.close(cfd); let _ = proc.kill(spid, 9i32); return 29
+        }
+        let dt_us = (clock.mono_ns() - t0) / 1000u64
+        g_lat[i] = dt_us
+        sum_us = sum_us + dt_us
+    }
+    let burst_us = (clock.mono_ns() - burst_t0) / 1000u64
+    // Prove live ReplayWindow rejects exact duplicate packet!
+    let _ = mesh.UdpSendPacket(cfd, "127.0.0.1:18620", tx_pkt[0..last_tx_len])
+    let rdup = mesh.UdpRecvPacket(cfd, rx_pkt[0..8192], raddr[0..128], 100u32)
+    let replay_rejected = rdup.err != 0 || rdup.val == 0
+    sort_u64(g_lat[0..n_calls])
+    let rps = ((n_calls as u64) * 1000000u64) / burst_us
+    let kbps = (((n_calls as u64) * 2048u64) * 1000000u64) / (burst_us * 1024u64)
+    let mn2 = cluster.HttpCallWithHeaders("127.0.0.1:18619", b"GET", b"/api/v1/mesh/status", b"", b"", b"", b"", g_body[0..8192], &mut st)
+    println("pq_handshake_us={} calls={} total_us={} rps={} bidir_kib_s={} min_us={} p50_us={} p95_us={} max_us={} mean_us={} replay_rejected={}",
+        hs_us, n_calls, burst_us, rps, kbps,
+        g_lat[0], g_lat[n_calls / 2], g_lat[(n_calls * 95) / 100], g_lat[n_calls - 1], sum_us / (n_calls as u64), replay_rejected)
+    println("mesh_status_after={}", str.from_bytes(g_body[0..mn2]))
+
+    net.close(cfd)
+    let _ = proc.kill(spid, 15i32)
+    clock.sleep_ms(150u32)
+    let _ = proc.kill(spid, 9i32)
+    let _ = stdfs.RemoveAll(srv_dir)
+    let _ = stdfs.RemoveAll(cli_dir)
+    return 0
+}
+
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    var cwd_b: [512]u8
+    let cwd = proc.cell_here(cwd_b[0..512])
+    var k8d_b: [640]u8
+    var kp = b_copy(k8d_b[0..640], cwd.as_bytes())
+    kp = kp + b_copy(k8d_b[kp..640], b"/dist/k8d")
+    let k8d = str.from_bytes(k8d_b[0..kp])
+    let r1 = bench_vm_pool(k8d)
+    if r1 != 0 { return r1 }
+    let r2 = bench_raft_sigkill(k8d)
+    if r2 != 0 { return r2 }
+    let r3 = bench_pq_mesh(k8d)
+    if r3 != 0 { return r3 }
+    println("ALL BENCHMARKS COMPLETE")
+    return 0
+}

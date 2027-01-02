@@ -196,7 +196,7 @@ func VolWriteListJSON(mut dst: []mut u8) -> usize {
     return w.pos
 }
 
-func SaveVolumes(cluster_dir: str) -> bool uses /fs:rw {
+func SaveVolumes(cluster_dir: str) -> bool uses /fs:rw, /rand:ro {
     if cluster_dir.len == 0 { return false }
     var kdir_b: [512]u8
     let kdir = DeriveK8dDir(cluster_dir, kdir_b[0..512])
@@ -287,7 +287,7 @@ func VolCreate(
     ro_default: bool,
     size_limit_mb: i64,
     now_ms: i64,
-) -> bool uses /fs:rw {
+) -> bool uses /fs:rw, /rand:ro {
     if !vol_valid_name(name) { return false }
     if VolFind(name) >= 0 { return false }
     var slot = -1i32
@@ -356,7 +356,7 @@ func vol_unpack_raw_bundle(bundle: []u8, target_dir: str) -> bool uses /fs:rw {
     return true
 }
 
-func VolPutFile(cluster_dir: str, name: []u8, rel_path: []u8, data: []u8, now_ms: i64) -> bool uses /fs:rw {
+func VolPutFile(cluster_dir: str, name: []u8, rel_path: []u8, data: []u8, now_ms: i64) -> bool uses /fs:rw, /rand:ro {
     let idx_i = VolFind(name)
     if idx_i < 0 { return false }
     if !is_safe_rel_path(rel_path) { return false }
@@ -393,7 +393,7 @@ func vol_has_snap(vol: &VolumeDef, snap_id: []u8) -> bool {
     return false
 }
 
-func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut dig_out64: []mut u8) -> bool uses /fs:rw {
+func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut dig_out64: []mut u8) -> bool uses /fs:rw, /rand:ro {
     let idx_i = VolFind(name)
     if idx_i < 0 || !vol_valid_name(snap_id) { return false }
     let idx = idx_i as usize
@@ -423,7 +423,7 @@ func VolSnapshot(cluster_dir: str, name: []u8, snap_id: []u8, now_ms: i64, mut d
     return SaveVolumes(cluster_dir)
 }
 
-func VolClone(cluster_dir: str, src_name: []u8, snap_id: []u8, dst_name: []u8, owner_cn: []u8, now_ms: i64) -> bool uses /fs:rw {
+func VolClone(cluster_dir: str, src_name: []u8, snap_id: []u8, dst_name: []u8, owner_cn: []u8, now_ms: i64) -> bool uses /fs:rw, /rand:ro {
     if VolFind(src_name) < 0 || !vol_valid_name(snap_id) || !vol_valid_name(dst_name) { return false }
     if VolFind(dst_name) >= 0 { return false }
     let spath = vol_snap_path(cluster_dir, src_name, snap_id, g_vol_path1[0..512])
@@ -459,7 +459,7 @@ func VolAttachToWorkspace(cluster_dir: str, actor_id: []u8, vol_name: []u8, moun
     return vol_copy_dir_recursive(src, dst, read_only, 0usize)
 }
 
-func VolDetachFromWorkspace(cluster_dir: str, actor_id: []u8, vol_name: []u8, mount_rel: []u8, read_only: bool, now_ms: i64) -> bool uses /fs:rw {
+func VolDetachFromWorkspace(cluster_dir: str, actor_id: []u8, vol_name: []u8, mount_rel: []u8, read_only: bool, now_ms: i64) -> bool uses /fs:rw, /rand:ro {
     if read_only { return true }
     let idx_i = VolFind(vol_name)
     if idx_i < 0 { return false }
@@ -610,7 +610,7 @@ func vol_trash_dir(cluster_dir: str, name: []u8, mut dst: []mut u8) -> str {
     return str.from_bytes(dst[0..p])
 }
 
-func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw {
+func VolDelete(cluster_dir: str, name: []u8) -> bool uses /fs:rw, /rand:ro {
     let idx_i = VolFind(name)
     if idx_i < 0 { return false }
     var kdir_b: [512]u8

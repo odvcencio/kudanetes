@@ -1,0 +1,458 @@
+// Deterministic Egress Tape Recording/Replay (.k8d.tape JSONL) and Cluster-Level
+// Host Egress Unix Socket (<dir>/.k8d/egress.sock) for zero-secret LLM agents.
+pkg cluster
+
+import (
+    std.fs as stdfs
+    std.json
+)
+
+const (
+    TAPE_MODE_OFF: u8 = 0
+    TAPE_MODE_RECORD: u8 = 1
+    TAPE_MODE_REPLAY: u8 = 2
+
+    TAPE_MAX_ENTRIES: usize = 64
+    TAPE_RESP_POOL_CAP: usize = 524288
+)
+
+struct EgressTapeEntry {
+    Method: [16]u8,
+    MethodLen: usize,
+    Url: [1024]u8,
+    UrlLen: usize,
+    ReqSha256: [64]u8,
+    Status: i32,
+    CostMicros: i64,
+    RespOff: usize,
+    RespLen: usize,
+    Consumed: bool,
+}
+
+var g_tape_mode: u8 = 0
+var g_tape_path: [512]u8
+var g_tape_path_len: usize = 0
+var g_tape_cfg_record: [512]u8
+var g_tape_cfg_record_len: usize = 0
+var g_tape_cfg_replay: [512]u8
+var g_tape_cfg_replay_len: usize = 0
+var g_tape_seq: u64 = 0u64
+var g_tape_recorded: u64 = 0u64
+var g_tape_replayed: u64 = 0u64
+var g_tape_misses: u64 = 0u64
+var g_tape_entries: [64]EgressTapeEntry
+var g_tape_entry_cnt: usize = 0
+var g_tape_resp_pool: [524288]u8
+var g_tape_resp_used: usize = 0
+var g_tape_file_buf: [524288]u8
+var g_tape_line_buf: [524288]u8
+var g_tape_req_scrub: [262144]u8
+var g_tape_resp_scrub: [262144]u8
+
+// Cluster-level host egress socket (<dir>/.k8d/egress.sock) for host supervisors (e.g. inu).
+var g_egress_srv_fd: i32 = -1i32
+var g_egress_srv_path: [512]u8
+var g_egress_srv_path_len: usize = 0
+var g_egress_cfg_path: [512]u8
+var g_egress_cfg_path_len: usize = 0
+
+// EgressTapePolicyGate is the pure, formally verified gate governing egress tape
+// recording secret-redaction and offline replay airgap isolation.
+// Matches verify block 17 (egress_tape_redaction_and_replay_gate) in tests/verify_ingress.kd.
+func EgressTapePolicyGate(
+    mode: u8,
+    vault_sealed: bool,
+    has_secret_hdr: bool,
+    tape_hit: bool,
+    want_live_dial: bool,
+    want_tape_write: bool,
+) -> bool {
+    if want_tape_write {
+        return mode == TAPE_MODE_RECORD && !vault_sealed && !has_secret_hdr
+    }
+    if want_live_dial {
+        return mode != TAPE_MODE_REPLAY
+    }
+    if mode == TAPE_MODE_REPLAY {
+        return tape_hit
+    }
+    return true
+}
+
+func EgressTapeMode() -> u8 {
+    return g_tape_mode
+}
+
+func EgressTapePath() -> str {
+    return str.from_bytes(g_tape_path[0..g_tape_path_len])
+}
+
+func EgressTapeReset() {
+    g_tape_mode = TAPE_MODE_OFF
+    g_tape_path_len = 0
+    g_tape_seq = 0u64
+    g_tape_recorded = 0u64
+    g_tape_replayed = 0u64
+    g_tape_misses = 0u64
+    g_tape_entry_cnt = 0
+    g_tape_resp_used = 0
+}
+
+func egress_valid_tape_path(path: str) -> bool uses /fs:ro {
+    let pb = path.as_bytes()
+    if pb.len == 0 || pb.len >= 500 { return false }
+    for i in 0usize..pb.len {
+        if pb[i] == 0u8 || pb[i] == 10u8 || pb[i] == 13u8 { return false }
+    }
+    // Reject path traversal segments ("..") and any symlink component along the path.
+    var seg_start = 0usize
+    var link_b: [256]u8
+    for i in 0usize..pb.len + 1 {
+        if i == pb.len || pb[i] == 47u8 {
+            let slen = i - seg_start
+            if slen == 2 && pb[seg_start] == 46u8 && pb[seg_start + 1] == 46u8 {
+                return false
+            }
+            if i > 0 {
+                let pfx = str.from_bytes(pb[0..i])
+                if fs.readlink(pfx, link_b[0..256]).err == 0 {
+                    return false
+                }
+            }
+            seg_start = i + 1
+        }
+    }
+    return true
+}
+
+// EgressTapeSetRecord enables deterministic JSONL egress tape recording to path.
+// Fails closed if Vault is sealed or path is invalid/traversal/symlink.
+func EgressTapeSetRecord(path: str) -> bool uses /fs:rw, /rand:ro {
+    if VaultIsSealed() { return false }
+    if !egress_valid_tape_path(path) { return false }
+    let pb = path.as_bytes()
+    var last_sl: usize = 0
+    for i in 0usize..pb.len {
+        if pb[i] == 47u8 { last_sl = i }
+    }
+    if last_sl > 0 {
+        let pdir = str.from_bytes(pb[0..last_sl])
+        if !fs.exists(pdir) {
+            let _ = fs.mkdir_all(pdir)
+        }
+    }
+    // Touch/truncate tape file with strict 0600 permissions.
+    let wr = stdfs.WriteFileAtomic(path, b"")
+    if wr.err != 0 { return false }
+    let _ = fs.chmod(path, 0o600u32)
+    g_tape_mode = TAPE_MODE_RECORD
+    g_tape_path_len = c_copy(g_tape_path[0..512], pb)
+    g_tape_seq = 0u64
+    g_tape_recorded = 0u64
+    g_tape_replayed = 0u64
+    g_tape_misses = 0u64
+    g_tape_entry_cnt = 0
+    g_tape_resp_used = 0
+    return true
+}
+
+func tape_load_line(line: []u8) -> bool {
+    if line.len < 2 || g_tape_entry_cnt >= TAPE_MAX_ENTRIES { return false }
+    let meth_raw = j_str(line, b"method")
+    let url_raw = j_str(line, b"url")
+    let sha_raw = j_str(line, b"req_body_sha256")
+    if meth_raw.len == 0 || url_raw.len == 0 || sha_raw.len != 64 { return false }
+
+    let idx = g_tape_entry_cnt
+    g_tape_entries[idx].MethodLen = json_unescape_copy(meth_raw, g_tape_entries[idx].Method[0..16])
+    g_tape_entries[idx].UrlLen = json_unescape_copy(url_raw, g_tape_entries[idx].Url[0..1024])
+    let _ = c_copy(g_tape_entries[idx].ReqSha256[0..64], sha_raw)
+    g_tape_entries[idx].Status = j_i64(line, b"status", 200i64) as i32
+    g_tape_entries[idx].CostMicros = j_i64(line, b"cost_micros", 0i64)
+    g_tape_entries[idx].Consumed = false
+
+    let resp_raw = j_str(line, b"resp_body")
+    let avail = TAPE_RESP_POOL_CAP - g_tape_resp_used
+    var rlen = 0usize
+    if resp_raw.len > 0 && avail > 0 {
+        rlen = json_unescape_copy(resp_raw, g_tape_resp_pool[g_tape_resp_used..TAPE_RESP_POOL_CAP])
+    }
+    g_tape_entries[idx].RespOff = g_tape_resp_used
+    g_tape_entries[idx].RespLen = rlen
+    g_tape_resp_used = g_tape_resp_used + rlen
+    g_tape_entry_cnt = idx + 1
+    return true
+}
+
+// EgressTapeSetReplay loads a .k8d.tape JSONL file into memory and locks egress
+// into offline deterministic replay mode (zero live network dials).
+func EgressTapeSetReplay(path: str) -> bool uses /fs:ro {
+    if !egress_valid_tape_path(path) || !fs.exists(path) { return false }
+    let n = read_file_bytes(path, g_tape_file_buf[0..g_tape_file_buf.len])
+    if n < 0 { return false }
+    g_tape_mode = TAPE_MODE_REPLAY
+    g_tape_path_len = c_copy(g_tape_path[0..512], path.as_bytes())
+    g_tape_entry_cnt = 0
+    g_tape_resp_used = 0
+    g_tape_replayed = 0u64
+    g_tape_misses = 0u64
+
+    let raw = g_tape_file_buf[0..n as usize]
+    var ls = 0usize
+    for i in 0usize..raw.len + 1 {
+        if i == raw.len || raw[i] == 10u8 {
+            var le = i
+            if le > ls && raw[le - 1] == 13u8 { le = le - 1 }
+            if le > ls {
+                let _ = tape_load_line(raw[ls..le])
+            }
+            ls = i + 1
+        }
+    }
+    return true
+}
+
+// EgressTapeLookup finds the next unconsumed recorded response matching
+// (method, url, req_body_sha256) in deterministic FIFO order.
+func EgressTapeLookup(
+    method: []u8,
+    target_url: []u8,
+    req_sha256: []u8,
+    mut resp_out: []mut u8,
+    mut resp_len: &mut usize,
+    mut status_out: &mut i32,
+    mut cost_out: &mut i64,
+) -> bool {
+    *resp_len = 0
+    *status_out = 404i32
+    *cost_out = 0i64
+    if g_tape_mode != TAPE_MODE_REPLAY || req_sha256.len != 64 { return false }
+    for i in 0usize..g_tape_entry_cnt {
+        if g_tape_entries[i].Consumed { continue }
+        if !c_eq(g_tape_entries[i].Method[0..g_tape_entries[i].MethodLen], method) { continue }
+        if !c_eq(g_tape_entries[i].Url[0..g_tape_entries[i].UrlLen], target_url) { continue }
+        if !c_eq(g_tape_entries[i].ReqSha256[0..64], req_sha256) { continue }
+        g_tape_entries[i].Consumed = true
+        g_tape_replayed = g_tape_replayed + 1u64
+        *status_out = g_tape_entries[i].Status
+        *cost_out = g_tape_entries[i].CostMicros
+        let off = g_tape_entries[i].RespOff
+        let rlen = g_tape_entries[i].RespLen
+        *resp_len = c_copy(resp_out, g_tape_resp_pool[off..off + rlen])
+        return true
+    }
+    g_tape_misses = g_tape_misses + 1u64
+    return false
+}
+
+// EgressTapeAppend persists one redacted k8d.egress.tape/v1 JSONL record with fsync.
+// Injected auth/API-key headers are strictly excluded; active/versioned Vault secrets
+// and injected secret values are scrubbed to [REDACTED] before writing.
+func EgressTapeAppend(
+    t: &Tables,
+    gw_name: []u8,
+    method: []u8,
+    target_url: []u8,
+    safe_hdrs_json: []u8,
+    req_body: []u8,
+    resp_status: i32,
+    cost_micros: i64,
+    resp_body: []u8,
+    inj_vals: []str,
+    now_ms: i64,
+) -> bool uses /fs:rw {
+    if !EgressTapePolicyGate(g_tape_mode, VaultIsSealed(), false, false, false, true) {
+        return false
+    }
+    if g_tape_path_len == 0 { return false }
+
+    var req_sha: [64]u8
+    let _ = sha256_hex(req_body, req_sha[0..64])
+
+    var req_n = c_copy(g_tape_req_scrub[0..g_tape_req_scrub.len], req_body)
+    req_n = ScrubAllClusterSecrets(t, g_tape_req_scrub[0..g_tape_req_scrub.len], req_n)
+    if inj_vals.len > 0 && req_n > 0 {
+        req_n = ScrubSecretsInPlace(g_tape_req_scrub[0..g_tape_req_scrub.len], req_n, inj_vals)
+    }
+
+    var resp_n = c_copy(g_tape_resp_scrub[0..g_tape_resp_scrub.len], resp_body)
+    resp_n = ScrubAllClusterSecrets(t, g_tape_resp_scrub[0..g_tape_resp_scrub.len], resp_n)
+    if inj_vals.len > 0 && resp_n > 0 {
+        resp_n = ScrubSecretsInPlace(g_tape_resp_scrub[0..g_tape_resp_scrub.len], resp_n, inj_vals)
+    }
+
+    var resp_sha: [64]u8
+    let _ = sha256_hex(g_tape_resp_scrub[0..resp_n], resp_sha[0..64])
+
+    g_tape_seq = g_tape_seq + 1u64
+    var w = json.JsonInit(g_tape_line_buf.len - 1)
+    json.ObjBegin(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1])
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"format")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"k8d.egress.tape/v1")
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"seq")
+    json.U64Val(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], g_tape_seq)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"ts_ms")
+    json.I64Val(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], now_ms)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"gateway")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], gw_name)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"method")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], method)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"url")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], target_url)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"req_body_sha256")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], req_sha[0..64])
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"req_body")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], g_tape_req_scrub[0..req_n])
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"status")
+    json.I64Val(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], resp_status as i64)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"cost_micros")
+    json.I64Val(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], cost_micros)
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"resp_body_sha256")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], resp_sha[0..64])
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"resp_body")
+    json.StrVal(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], g_tape_resp_scrub[0..resp_n])
+    json.Key(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1], b"req_headers")
+    if safe_hdrs_json.len >= 2 && safe_hdrs_json[0] == 123u8 && safe_hdrs_json[safe_hdrs_json.len - 1] == 125u8 {
+        if w.pos + safe_hdrs_json.len < g_tape_line_buf.len - 1 {
+            w.pos = w.pos + c_copy(g_tape_line_buf[w.pos..g_tape_line_buf.len - 1], safe_hdrs_json)
+        } else {
+            json.ObjBegin(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1])
+            json.ObjEnd(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1])
+        }
+    } else {
+        json.ObjBegin(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1])
+        json.ObjEnd(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1])
+    }
+    json.ObjEnd(&mut w, g_tape_line_buf[0..g_tape_line_buf.len - 1])
+    if w.overflow { return false }
+    g_tape_line_buf[w.pos] = 10u8
+    let total = w.pos + 1
+
+    let tpath = str.from_bytes(g_tape_path[0..g_tape_path_len])
+    if !egress_valid_tape_path(tpath) { return false }
+    let fd_r = fs.open_append(tpath)
+    if fd_r.err != 0 || fd_r.val < 0 { return false }
+    let fd = fd_r.val
+    var sent = 0usize
+    while sent < total {
+        let wr = fs.append(fd, g_tape_line_buf[sent..total])
+        if wr.err != 0 || wr.val == 0 {
+            fs.close(fd)
+            return false
+        }
+        sent = sent + wr.val
+    }
+    let _ = fs.fsync(fd)
+    fs.close(fd)
+    g_tape_recorded = g_tape_recorded + 1u64
+    return true
+}
+
+func WriteEgressTapeStatusJSON(mut dst: []mut u8) -> usize {
+    var mode_s: []u8 = b"off"
+    if g_tape_mode == TAPE_MODE_RECORD { mode_s = b"record" }
+    else if g_tape_mode == TAPE_MODE_REPLAY { mode_s = b"replay" }
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"mode")
+    json.StrVal(&mut w, dst, mode_s)
+    json.Key(&mut w, dst, b"path")
+    json.StrVal(&mut w, dst, g_tape_path[0..g_tape_path_len])
+    json.Key(&mut w, dst, b"recorded")
+    json.U64Val(&mut w, dst, g_tape_recorded)
+    json.Key(&mut w, dst, b"replayed")
+    json.U64Val(&mut w, dst, g_tape_replayed)
+    json.Key(&mut w, dst, b"misses")
+    json.U64Val(&mut w, dst, g_tape_misses)
+    json.Key(&mut w, dst, b"entries")
+    json.U64Val(&mut w, dst, g_tape_entry_cnt as u64)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}
+
+// --- Cluster-Level Host Egress Unix Socket (<dir>/.k8d/egress.sock) ---
+
+func SetServerRecordTapePath(p: str) {
+    g_tape_cfg_record_len = c_copy(g_tape_cfg_record[0..512], p.as_bytes())
+}
+
+func ConfiguredRecordTapePath() -> str {
+    return str.from_bytes(g_tape_cfg_record[0..g_tape_cfg_record_len])
+}
+
+func SetServerReplayTapePath(p: str) {
+    g_tape_cfg_replay_len = c_copy(g_tape_cfg_replay[0..512], p.as_bytes())
+}
+
+func ConfiguredReplayTapePath() -> str {
+    return str.from_bytes(g_tape_cfg_replay[0..g_tape_cfg_replay_len])
+}
+
+func SetServerEgressSock(sock_path: str) {
+    g_egress_cfg_path_len = c_copy(g_egress_cfg_path[0..512], sock_path.as_bytes())
+}
+
+func ConfiguredEgressSock() -> str {
+    return str.from_bytes(g_egress_cfg_path[0..g_egress_cfg_path_len])
+}
+
+func DeriveEgressSockFromClusterDir(cluster_dir: str, mut dst: []mut u8) -> str {
+    if cluster_dir.len == 0 { return "" }
+    var tmp: [512]u8
+    let kdir = DeriveK8dDir(cluster_dir, tmp[0..512])
+    if kdir.len == 0 { return "" }
+    return c_join(kdir, "egress.sock", dst)
+}
+
+func EgressServerStart(sock_path: str) -> bool uses /fs:rw, /net:rw {
+    if sock_path.len == 0 || sock_path.len >= 104 { return false }
+    let sb = sock_path.as_bytes()
+    var last_sl: usize = 0
+    for i in 0usize..sb.len {
+        if sb[i] == 47u8 { last_sl = i }
+    }
+    if last_sl > 0 {
+        let parent = str.from_bytes(sb[0..last_sl])
+        if !fs.exists(parent) {
+            let _ = fs.mkdir_all(parent)
+        }
+    }
+    fs.unlink(sock_path)
+    var uaddr: [128]u8
+    var up = c_copy(uaddr[0..128], b"unix:")
+    up = up + c_copy(uaddr[up..128], sb)
+    let lr = net.listen(str.from_bytes(uaddr[0..up]))
+    if lr.err != 0 || lr.val < 0 { return false }
+    let _ = fs.chmod(sock_path, 0o600u32)
+    g_egress_srv_fd = lr.val
+    g_egress_srv_path_len = c_copy(g_egress_srv_path[0..512], sb)
+    return true
+}
+
+func EgressServerListenFd() -> i32 {
+    return g_egress_srv_fd
+}
+
+func EgressServerStop() uses /fs:rw, /net:rw {
+    if g_egress_srv_fd >= 0 {
+        net.close(g_egress_srv_fd)
+        g_egress_srv_fd = -1i32
+    }
+    if g_egress_srv_path_len > 0 {
+        fs.unlink(str.from_bytes(g_egress_srv_path[0..g_egress_srv_path_len]))
+        g_egress_srv_path_len = 0
+    }
+}
+
+func EgressServerStep(t: &mut Tables) -> bool uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro {
+    if g_egress_srv_fd < 0 { return false }
+    var did = false
+    for _ in 0usize..4 {
+        if !egress_service_unix_fd(t, b"", g_egress_srv_fd, true) {
+            break
+        }
+        did = true
+    }
+    return did
+}

@@ -185,7 +185,9 @@ func StartLocalAsync(
 
     var ws_b: [512]u8
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
-    let _ = StartActorEgressSocket(cluster_dir, actor_id)
+    if !VmStatelessPoolEligible() {
+        let _ = StartActorEgressSocket(cluster_dir, actor_id)
+    }
 
     if isolation == "gvisor" {
         let runsc_bin = find_runsc_bin()
@@ -278,14 +280,23 @@ func StartLocalAsync(
         cargs[ac] = "--min-tier=2"; ac = ac + 1
         if airgap { cargs[ac] = "--network=none"; ac = ac + 1 }
         else { cargs[ac] = "--network=host"; ac = ac + 1 }
-        if ws.len > 0 {
+        // Strictly pass ONLY an actively leased, per-actor scoped Factotum socket
+        // (never the unscoped cluster admin .k8d/factotum.sock).
+        let lease_sock = LeaseSockPath(actor_id)
+        let egr_sock = ActorEgressSockPath(actor_id)
+        let vm_pool_sock = ResolveActiveVmPoolSock(cluster_dir, vm_pool_arg_b[0..512])
+        let vm_warm = os.env("CELLS_VM_WARM") ?? ""
+        let use_stateless_slot = vm_pool_sock.len > 0 &&
+            VmStatelessPoolEligible() &&
+            lease_sock.len == 0 &&
+            egr_sock.len == 0 &&
+            dp_envs_only_actor_id(extra_env) &&
+            dp_dir_is_empty(ws)
+        if ws.len > 0 && !use_stateless_slot {
             let eff_ws = par_abs_path(ws, abs_ws_b[0..1024])
             cargs[ac] = "--workspace"; ac = ac + 1
             cargs[ac] = eff_ws; ac = ac + 1
         }
-        // Strictly pass ONLY an actively leased, per-actor scoped Factotum socket
-        // (never the unscoped cluster admin .k8d/factotum.sock).
-        let lease_sock = LeaseSockPath(actor_id)
         if VmCapBridgeGate(lease_sock.len > 0, true, lease_sock.len) && fs.exists(lease_sock) {
             let abs_fact = par_abs_path(lease_sock, abs_fact_b[0..640])
             if VmCapBridgeGate(true, true, abs_fact.len) {
@@ -293,7 +304,6 @@ func StartLocalAsync(
                 cargs[ac] = abs_fact; ac = ac + 1
             }
         }
-        let egr_sock = ActorEgressSockPath(actor_id)
         if VmCapBridgeGate(egr_sock.len > 0, true, egr_sock.len) && fs.exists(egr_sock) {
             let abs_egr = par_abs_path(egr_sock, abs_egr_b[0..640])
             if VmCapBridgeGate(true, true, abs_egr.len) {
@@ -301,12 +311,10 @@ func StartLocalAsync(
                 cargs[ac] = abs_egr; ac = ac + 1
             }
         }
-        let vm_pool_sock = os.env("CELLS_VM_POOL_SOCK") ?? ""
-        let vm_warm = os.env("CELLS_VM_WARM") ?? ""
         if vm_pool_sock.len > 0 {
-            let pn = c_copy(vm_pool_arg_b[0..512], vm_pool_sock.as_bytes())
+            cargs[ac] = "--warm"; ac = ac + 1
             cargs[ac] = "--vm-pool-sock"; ac = ac + 1
-            cargs[ac] = str.from_bytes(vm_pool_arg_b[0..pn]); ac = ac + 1
+            cargs[ac] = vm_pool_sock; ac = ac + 1
         } else if vm_warm == "1" {
             cargs[ac] = "--warm"; ac = ac + 1
         }
@@ -332,6 +340,7 @@ func StartLocalAsync(
         for i in 0usize..argv.len {
             cargs[ac] = argv[i]; ac = ac + 1
         }
+        var vm_path_b: [1024]u8
         var vm_kb_b: [512]u8
         var vm_home_b: [512]u8
         var vm_k_b: [512]u8
@@ -342,7 +351,14 @@ func StartLocalAsync(
         var vm_ps_b: [512]u8
         var vm_env: [10]str
         var vm_ec: usize = 0
-        vm_env[vm_ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; vm_ec = vm_ec + 1
+        let vm_path = os.env("PATH") ?? ""
+        if vm_path.len > 0 {
+            var pp = c_copy(vm_path_b[0..1024], b"PATH=")
+            pp = pp + c_copy(vm_path_b[pp..1024], vm_path.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_path_b[0..pp]); vm_ec = vm_ec + 1
+        } else {
+            vm_env[vm_ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; vm_ec = vm_ec + 1
+        }
         if vm_kuda.len > 0 {
             var vp = c_copy(vm_kb_b[0..512], b"KUDA_BIN=")
             vp = vp + c_copy(vm_kb_b[vp..512], vm_kuda.as_bytes())

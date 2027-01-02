@@ -300,7 +300,7 @@ func HandleRaftAppend(
     now_ms: i64,
     mut resp_out: []mut u8,
     mut status_out: &mut i32,
-) -> usize uses /fs:rw {
+) -> usize uses /fs:rw, /rand:ro {
     let term = j_i64(req_body, b"term", 0i64) as u64
     let leader_id = j_i64(req_body, b"leader_id", 0i64) as u64
     let leader_addr = j_str(req_body, b"leader_addr")

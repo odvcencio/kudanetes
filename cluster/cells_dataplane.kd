@@ -36,6 +36,13 @@ const (
     DP_POLLERR: u16 = 8u16
     DP_POLLHUP: u16 = 16u16
     DP_POLLNVAL: u16 = 32u16
+
+    DP_CRPC_MAGIC: u32 = 0x43505243u32
+    DP_CRPC_VERSION: u8 = 1
+    DP_CRPC_HDR_SIZE: usize = 16
+    DP_CRPC_POOL_STATUS: u8 = 7
+    DP_CRPC_POOL_SHUTDOWN: u8 = 9
+    DP_CRPC_POOL_STATUS_SIZE: usize = 48
 )
 
 struct DpCellResp {
@@ -94,6 +101,28 @@ var g_zjobs: [64]DpZygoteJob
 var g_dp_poll_fds: [1]i32
 var g_dp_poll_ev: [1]u16
 var g_dp_poll_out: [1]u16
+
+// Supervised warm Tier-2 KVM pool (cells-vm-zygote) state & live metrics cache.
+var g_vmpool_enabled: bool = false
+var g_vmpool_sock: [512]u8
+var g_vmpool_sock_len: usize = 0
+var g_vmpool_running: bool = false
+var g_vmpool_pid: u32 = 0u32
+var g_vmpool_slots_total: u32 = 0u32
+var g_vmpool_slots_ready: u32 = 0u32
+var g_vmpool_exec_count: u64 = 0u64
+var g_vmpool_warm_hits: u64 = 0u64
+var g_vmpool_cold_boots: u64 = 0u64
+var g_vmpool_evictions: u64 = 0u64
+var g_vmpool_last_poll_ms: i64 = 0i64
+var g_vmpool_stateless_hint: bool = false
+var g_vmpool_dir_buf: [8192]u8
+var g_vmpool_hdr: [16]u8
+var g_vmpool_st_buf: [48]u8
+var g_vmpool_uaddr: [176]u8
+var g_vmpool_tmp_sock: [512]u8
+var g_vmpool_tmp_dir: [512]u8
+var g_vmpool_out: [4096]u8
 
 func dp_put_u16le(mut dst: []mut u8, off: usize, v: u16) {
     dst[off] = (v & 0xffu16) as u8
@@ -373,6 +402,349 @@ func VmCapBridgeGate(has_lease: bool, is_actor_scoped: bool, path_len: usize) ->
     return has_lease && is_actor_scoped && path_len > 0 && path_len < 104
 }
 
+func SetServerVmPool(enabled: bool, sock_path: str) {
+    g_vmpool_enabled = enabled
+    g_vmpool_sock_len = c_copy(g_vmpool_sock[0..512], sock_path.as_bytes())
+}
+
+func ServerVmPoolEnabled() -> bool {
+    return g_vmpool_enabled
+}
+
+func ServerVmPoolSock() -> str {
+    return str.from_bytes(g_vmpool_sock[0..g_vmpool_sock_len])
+}
+
+func SetVmStatelessPoolEligible(v: bool) {
+    g_vmpool_stateless_hint = v
+}
+
+func VmStatelessPoolEligible() -> bool {
+    return g_vmpool_stateless_hint
+}
+
+func dp_envs_only_actor_id(envs: []str) -> bool {
+    for i in 0usize..envs.len {
+        if envs[i].len == 0 { continue }
+        if !str.starts_with(envs[i], "EUSOCIA_ACTOR_ID=") {
+            return false
+        }
+    }
+    return true
+}
+
+func dp_dir_is_empty(dir_path: str) -> bool uses /fs:ro {
+    if dir_path.len == 0 { return true }
+    let raw_n = fs.list(dir_path, g_vmpool_dir_buf[0..8192]) ?? 0usize
+    var off = 0usize
+    while off + 19 <= raw_n {
+        let reclen = (g_vmpool_dir_buf[off + 16] as usize) | ((g_vmpool_dir_buf[off + 17] as usize) << 8)
+        if reclen < 19 || off + reclen > raw_n { break }
+        var end = off + 19
+        while end < off + reclen && g_vmpool_dir_buf[end] != 0u8 { end = end + 1 }
+        let nm = g_vmpool_dir_buf[off + 19..end]
+        off = off + reclen
+        if nm.len > 0 && !is_internal_marker(nm) {
+            return false
+        }
+    }
+    return true
+}
+
+func DeriveVmPoolSockFromClusterDir(cluster_dir: str, mut dst: []mut u8) -> str {
+    if cluster_dir.len == 0 { return "" }
+    let kdir = DeriveK8dDir(cluster_dir, g_vmpool_tmp_dir[0..512])
+    if kdir.len == 0 { return "" }
+    return c_join(kdir, "vm-pool.sock", dst)
+}
+
+func ResolveActiveVmPoolSock(cluster_dir: str, mut dst: []mut u8) -> str uses /fs:ro, /env:ro {
+    let ev = env.GetOr("CELLS_VM_POOL_SOCK", "")
+    if ev.len > 0 {
+        let n = c_copy(dst, ev.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    if g_vmpool_sock_len > 0 {
+        let cfg = str.from_bytes(g_vmpool_sock[0..g_vmpool_sock_len])
+        if fs.exists(cfg) {
+            let n = c_copy(dst, g_vmpool_sock[0..g_vmpool_sock_len])
+            return str.from_bytes(dst[0..n])
+        }
+    }
+    if cluster_dir.len > 0 {
+        let cand = DeriveVmPoolSockFromClusterDir(cluster_dir, dst)
+        if cand.len > 0 && fs.exists(cand) {
+            return cand
+        }
+    }
+    return ""
+}
+
+func dp_sock_write_exact(fd: i32, src: []u8, timeout_ms: u32) -> bool uses /net:rw {
+    var sent: usize = 0
+    while sent < src.len {
+        let w = net.write_timeout(fd, src[sent..src.len], timeout_ms)
+        if w.err != 0 || w.val == 0 { return false }
+        sent = sent + w.val
+    }
+    return true
+}
+
+func dp_sock_read_exact(fd: i32, mut dst: []mut u8, timeout_ms: u32) -> bool uses /net:rw {
+    var got: usize = 0
+    while got < dst.len {
+        let r = net.read_timeout(fd, dst[got..dst.len], timeout_ms)
+        if r.err != 0 || r.val == 0 { return false }
+        got = got + r.val
+    }
+    return true
+}
+
+func dp_encode_crpc_hdr(frame_type: u8, mut out: []mut u8) {
+    dp_put_u32le(out, 0, DP_CRPC_MAGIC)
+    out[4] = DP_CRPC_VERSION
+    out[5] = frame_type
+    dp_put_u16le(out, 6, 0u16)
+    dp_put_u32le(out, 8, 0u32)
+    dp_put_u32le(out, 12, 1u32)
+}
+
+func VmPoolResetCachedStats() {
+    g_vmpool_running = false
+    g_vmpool_pid = 0u32
+    g_vmpool_slots_total = 0u32
+    g_vmpool_slots_ready = 0u32
+}
+
+// VmPoolQueryStatusDirect speaks the zero-alloc binary CELLRPC1 CRPC_POOL_STATUS
+// protocol directly over unix:<sock_path> (zero subprocesses, <100us).
+func VmPoolQueryStatusDirect(sock_path: str) -> bool uses /net:rw, /clock:ro {
+    if sock_path.len == 0 || sock_path.len >= 104 {
+        VmPoolResetCachedStats()
+        return false
+    }
+    var up = c_copy(g_vmpool_uaddr[0..176], b"unix:")
+    up = up + c_copy(g_vmpool_uaddr[up..176], sock_path.as_bytes())
+    let dr = net.dial_timeout(str.from_bytes(g_vmpool_uaddr[0..up]), 250u32)
+    if dr.err != 0 || dr.val < 0 {
+        VmPoolResetCachedStats()
+        return false
+    }
+    let fd = dr.val
+    dp_encode_crpc_hdr(DP_CRPC_POOL_STATUS, g_vmpool_hdr[0..DP_CRPC_HDR_SIZE])
+    if !dp_sock_write_exact(fd, g_vmpool_hdr[0..DP_CRPC_HDR_SIZE], 500u32) ||
+        !dp_sock_read_exact(fd, g_vmpool_hdr[0..DP_CRPC_HDR_SIZE], 1000u32) {
+        net.close(fd)
+        VmPoolResetCachedStats()
+        return false
+    }
+    let rmagic = dp_get_u32le(g_vmpool_hdr[0..DP_CRPC_HDR_SIZE], 0)
+    let rtype = g_vmpool_hdr[5]
+    let rplen = dp_get_u32le(g_vmpool_hdr[0..DP_CRPC_HDR_SIZE], 8) as usize
+    if rmagic != DP_CRPC_MAGIC || rtype != DP_CRPC_POOL_STATUS || rplen != DP_CRPC_POOL_STATUS_SIZE {
+        net.close(fd)
+        VmPoolResetCachedStats()
+        return false
+    }
+    if !dp_sock_read_exact(fd, g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 1000u32) {
+        net.close(fd)
+        VmPoolResetCachedStats()
+        return false
+    }
+    net.close(fd)
+    g_vmpool_running = true
+    g_vmpool_pid = dp_get_u32le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 0)
+    g_vmpool_slots_total = dp_get_u32le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 4)
+    g_vmpool_slots_ready = dp_get_u32le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 8)
+    g_vmpool_exec_count = dp_get_u64le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 16)
+    g_vmpool_warm_hits = dp_get_u64le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 24)
+    g_vmpool_cold_boots = dp_get_u64le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 32)
+    g_vmpool_evictions = dp_get_u64le(g_vmpool_st_buf[0..DP_CRPC_POOL_STATUS_SIZE], 40)
+    return true
+}
+
+// VmPoolStart starts a managed warm Tier-2 KVM pool via `cells vm-pool up`
+// (`--slots 2 --prewarm 1 [--kuda]`) and verifies live CRPC_POOL_STATUS readiness.
+func VmPoolStart(sock_path: str, slots: u32, prewarm: u32, use_kuda: bool) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if sock_path.len == 0 || sock_path.len >= 104 { return false }
+    if !Tier2KvmReady() { return false }
+    var abs_b: [512]u8
+    let abs_sock = dp_abs_path(sock_path, abs_b[0..512])
+    if abs_sock.len == 0 || abs_sock.len >= 104 { return false }
+    if VmPoolQueryStatusDirect(abs_sock) {
+        g_vmpool_sock_len = c_copy(g_vmpool_sock[0..512], abs_sock.as_bytes())
+        return true
+    }
+    let cbin = FindCellsCliBin(g_dp_cbin[0..512])
+    if cbin.len == 0 { return false }
+    // Ensure parent dir exists without mutating permissions of existing directories.
+    let sb = abs_sock.as_bytes()
+    var last_sl: usize = 0
+    for i in 0usize..sb.len {
+        if sb[i] == 47u8 { last_sl = i }
+    }
+    if last_sl > 0 {
+        let pdir = str.from_bytes(sb[0..last_sl])
+        if !fs.exists(pdir) {
+            let _ = fs.mkdir_all(pdir)
+        }
+    }
+    var sl_b: [16]u8
+    var pw_b: [16]u8
+    var eff_slots = slots
+    if eff_slots == 0u32 { eff_slots = 2u32 }
+    var eff_pw = prewarm
+    if eff_pw > eff_slots { eff_pw = eff_slots }
+    var args: [12]str
+    var ac: usize = 0
+    args[ac] = "vm-pool"; ac = ac + 1
+    args[ac] = "up"; ac = ac + 1
+    args[ac] = "--sock"; ac = ac + 1
+    args[ac] = abs_sock; ac = ac + 1
+    args[ac] = "--slots"; ac = ac + 1
+    args[ac] = str.from_bytes(fmt_u64(eff_slots as u64, sl_b[0..16])); ac = ac + 1
+    args[ac] = "--prewarm"; ac = ac + 1
+    args[ac] = str.from_bytes(fmt_u64(eff_pw as u64, pw_b[0..16])); ac = ac + 1
+    let kuda_ev = env.GetOr("KUDA_BIN", "")
+    var has_kuda = use_kuda && ((kuda_ev.len > 0 && fs.exists(kuda_ev)) || fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda"))
+    if use_kuda && !has_kuda {
+        let home = env.GetOr("HOME", "")
+        if home.len > 0 {
+            var hbuf: [512]u8
+            var kbuf: [512]u8
+            let hloc = c_join(home, ".local/bin", hbuf[0..512])
+            if fs.exists(c_join(hloc, "kuda", kbuf[0..512])) { has_kuda = true }
+        }
+    }
+    if has_kuda {
+        args[ac] = "--kuda"; ac = ac + 1
+    }
+    var n: usize = 0
+    let rc = proc.run(cbin, args[0..ac], b"", g_vmpool_out[0..g_vmpool_out.len], &mut n, 25000) ?? -1i32
+    if rc != 0 { return false }
+    g_vmpool_sock_len = c_copy(g_vmpool_sock[0..512], abs_sock.as_bytes())
+    return VmPoolQueryStatusDirect(abs_sock)
+}
+
+// VmPoolStop shuts down the supervised warm Tier-2 KVM pool cleanly (zero leftover QEMU procs).
+func VmPoolStop(sock_path: str) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    var eff_sock = sock_path
+    if eff_sock.len == 0 && g_vmpool_sock_len > 0 {
+        eff_sock = str.from_bytes(g_vmpool_sock[0..g_vmpool_sock_len])
+    }
+    if eff_sock.len == 0 { return false }
+    var abs_b: [512]u8
+    let abs_sock = dp_abs_path(eff_sock, abs_b[0..512])
+    var known_pid = g_vmpool_pid
+    if abs_sock.len > 0 && abs_sock.len < 104 && fs.exists(abs_sock) {
+        if VmPoolQueryStatusDirect(abs_sock) && g_vmpool_pid > 0u32 {
+            known_pid = g_vmpool_pid
+        }
+        var up = c_copy(g_vmpool_uaddr[0..176], b"unix:")
+        up = up + c_copy(g_vmpool_uaddr[up..176], abs_sock.as_bytes())
+        let dr = net.dial_timeout(str.from_bytes(g_vmpool_uaddr[0..up]), 500u32)
+        if dr.err == 0 && dr.val >= 0 {
+            let fd = dr.val
+            dp_encode_crpc_hdr(DP_CRPC_POOL_SHUTDOWN, g_vmpool_hdr[0..DP_CRPC_HDR_SIZE])
+            let _ = dp_sock_write_exact(fd, g_vmpool_hdr[0..DP_CRPC_HDR_SIZE], 500u32)
+            let _ = dp_sock_read_exact(fd, g_vmpool_hdr[0..DP_CRPC_HDR_SIZE], 3000u32)
+            net.close(fd)
+        }
+        for _ in 0usize..100 {
+            if !fs.exists(abs_sock) { break }
+            clock.sleep_ms(20u32)
+        }
+        if fs.exists(abs_sock) {
+            let cbin = FindCellsCliBin(g_dp_cbin[0..512])
+            if cbin.len > 0 {
+                var args: [4]str = ["vm-pool", "down", "--sock", abs_sock]
+                var n: usize = 0
+                let _ = proc.run(cbin, args[0..4], b"", g_vmpool_out[0..g_vmpool_out.len], &mut n, 5000) ?? -1i32
+            }
+        }
+        fs.unlink(abs_sock)
+    }
+    if known_pid > 0u32 {
+        for _ in 0usize..50 {
+            if proc.kill(known_pid as i32, 0i32).err != 0 { break }
+            clock.sleep_ms(20u32)
+        }
+        if proc.kill(known_pid as i32, 0i32).err == 0 {
+            let _ = proc.kill(known_pid as i32, 15i32)
+            for _ in 0usize..25 {
+                if proc.kill(known_pid as i32, 0i32).err != 0 { break }
+                clock.sleep_ms(20u32)
+            }
+            if proc.kill(known_pid as i32, 0i32).err == 0 {
+                let _ = proc.kill(known_pid as i32, 9i32)
+                for _ in 0usize..10 {
+                    if proc.kill(known_pid as i32, 0i32).err != 0 { break }
+                    clock.sleep_ms(20u32)
+                }
+            }
+        }
+    }
+    var log_b: [560]u8
+    var lp = c_copy(log_b[0..560], abs_sock.as_bytes())
+    lp = lp + c_copy(log_b[lp..560], b".log")
+    fs.unlink(str.from_bytes(log_b[0..lp]))
+    VmPoolResetCachedStats()
+    return true
+}
+
+func VmPoolTick(cluster_dir: str, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
+    if now_ms > 0i64 && g_vmpool_last_poll_ms > 0i64 && (now_ms - g_vmpool_last_poll_ms) < 1000i64 {
+        return
+    }
+    g_vmpool_last_poll_ms = now_ms
+    let sock = ResolveActiveVmPoolSock(cluster_dir, g_vmpool_tmp_sock[0..512])
+    if sock.len > 0 {
+        let _ = VmPoolQueryStatusDirect(sock)
+    } else {
+        VmPoolResetCachedStats()
+    }
+    if g_vmpool_enabled && !g_vmpool_running && Tier2KvmReady() {
+        var target = ServerVmPoolSock()
+        if target.len == 0 {
+            target = DeriveVmPoolSockFromClusterDir(cluster_dir, g_vmpool_tmp_sock[0..512])
+        }
+        if target.len > 0 && target.len < 104 {
+            let _ = VmPoolStart(target, 2u32, 1u32, true)
+        }
+    }
+}
+
+func VmPoolRefreshNow(cluster_dir: str) uses /fs:ro, /net:rw, /env:ro, /clock:ro {
+    let sock = ResolveActiveVmPoolSock(cluster_dir, g_vmpool_tmp_sock[0..512])
+    if sock.len > 0 {
+        let _ = VmPoolQueryStatusDirect(sock)
+    } else {
+        VmPoolResetCachedStats()
+    }
+}
+
+func VmPoolStats(
+    mut enabled_out: &mut bool,
+    mut running_out: &mut bool,
+    mut pid_out: &mut u32,
+    mut slots_total_out: &mut u32,
+    mut slots_ready_out: &mut u32,
+    mut execs_out: &mut u64,
+    mut warm_hits_out: &mut u64,
+    mut cold_boots_out: &mut u64,
+    mut evictions_out: &mut u64,
+) {
+    *enabled_out = g_vmpool_enabled || g_vmpool_running
+    *running_out = g_vmpool_running
+    *pid_out = g_vmpool_pid
+    *slots_total_out = g_vmpool_slots_total
+    *slots_ready_out = g_vmpool_slots_ready
+    *execs_out = g_vmpool_exec_count
+    *warm_hits_out = g_vmpool_warm_hits
+    *cold_boots_out = g_vmpool_cold_boots
+    *evictions_out = g_vmpool_evictions
+}
+
 // ExecViaCellsVMWithCaps executes argv inside a hardware-isolated Tier-2 KVM microVM
 // via cells CLI, optionally bridging scoped Factotum (--factotum-sock) and L7 Egress
 // (--egress-sock) AF_UNIX sockets over virtio-serial and using warm KVM pools when
@@ -419,7 +791,15 @@ func ExecViaCellsVMWithCaps(
     } else {
         args[ac] = "--network=host"; ac = ac + 1
     }
-    if ws.len > 0 {
+    let vm_pool_sock = ResolveActiveVmPoolSock("", g_dp_pool_sock[0..512])
+    let vm_warm = env.GetOr("CELLS_VM_WARM", "")
+    let use_stateless_slot = vm_pool_sock.len > 0 &&
+        VmStatelessPoolEligible() &&
+        factotum_sock.len == 0 &&
+        egress_sock.len == 0 &&
+        dp_envs_only_actor_id(env_extras) &&
+        dp_dir_is_empty(ws)
+    if ws.len > 0 && !use_stateless_slot {
         let abs_ws = dp_abs_path(ws, g_dp_ws_abs[0..640])
         args[ac] = "--workspace"; ac = ac + 1
         args[ac] = abs_ws; ac = ac + 1
@@ -438,12 +818,10 @@ func ExecViaCellsVMWithCaps(
             args[ac] = abs_egr; ac = ac + 1
         }
     }
-    let vm_pool_sock = env.GetOr("CELLS_VM_POOL_SOCK", "")
-    let vm_warm = env.GetOr("CELLS_VM_WARM", "")
     if vm_pool_sock.len > 0 {
-        let pn = c_copy(g_dp_pool_sock[0..512], vm_pool_sock.as_bytes())
+        args[ac] = "--warm"; ac = ac + 1
         args[ac] = "--vm-pool-sock"; ac = ac + 1
-        args[ac] = str.from_bytes(g_dp_pool_sock[0..pn]); ac = ac + 1
+        args[ac] = vm_pool_sock; ac = ac + 1
     } else if vm_warm == "1" {
         args[ac] = "--warm"; ac = ac + 1
     }
