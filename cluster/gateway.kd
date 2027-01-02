@@ -2454,6 +2454,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             if !VaultIsSealed() && EgressTapeHasPendingRecord() {
                 if EgressTapeActivatePendingIfUnsealed() {
                     println("kudanetes egress-tape: record activated after Vault unseal ({})", EgressTapePath())
+                } else {
+                    eprintln("kudanetes egress-tape: failed to activate deferred record tape after Vault unseal (unsafe path; egress blocked 503)")
                 }
             }
             let _ = gw_send_json(conn, vst as usize, b"", g_http_resp[0..vlen])

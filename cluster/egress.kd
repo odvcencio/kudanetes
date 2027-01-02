@@ -298,7 +298,28 @@ func BuildGatewaySecretHeaders(secrets_csv: []u8, mut hdr_out: []mut u8) -> usiz
 func egress_looks_like_host_scope(s: []u8) -> bool {
     if s.len == 0 { return false }
     if ascii_eq_fold(s, b"localhost") { return true }
-    return has_byte(s, 46u8)
+    return has_byte(s, 46u8) || has_byte(s, 42u8)
+}
+
+func egress_is_all_digits(s: []u8) -> bool {
+    if s.len == 0 { return false }
+    for i in 0usize..s.len {
+        if s[i] < 48u8 || s[i] > 57u8 { return false }
+    }
+    return true
+}
+
+func egress_valid_secret_hdr_name(s: []u8) -> bool {
+    if s.len == 0 || egress_hdr_name_bad(s) { return false }
+    var has_alpha = false
+    for i in 0usize..s.len {
+        let c = s[i]
+        let is_alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let is_digit = c >= 48u8 && c <= 57u8
+        if is_alpha { has_alpha = true }
+        else if !is_digit && c != 45u8 && c != 95u8 { return false }
+    }
+    return has_alpha
 }
 
 // HostMatchesSecretScope checks whether target_host satisfies a host-scoped secret
@@ -405,20 +426,25 @@ func BuildGatewaySecretHeadersForTarget(
                     valid_tok = true
                 }
             } else if c_cnt == 2 {
-                // host:port:SECRET (when middle segment is a numeric port) OR host:Header:SECRET
+                // host:port:SECRET (when middle segment is all digits) OR host:Header:SECRET.
+                // Reject invalid all-digit ports (e.g. :0: or :99999:) fail-closed instead of
+                // falling through as an HTTP header name.
                 if c_pos[0] > 0 && c_pos[1] > c_pos[0] + 1 && c_pos[1] + 1 < tok.len {
                     let mid = tok[c_pos[0] + 1..c_pos[1]]
-                    let pv = egress_parse_port_u16(mid)
                     has_scope = true
                     scope_host = tok[0..c_pos[0]]
-                    if pv > 0 {
-                        scope_port = pv
-                        hname = b"Authorization"
+                    ename = tok[c_pos[1] + 1..tok.len]
+                    if egress_is_all_digits(mid) {
+                        let pv = egress_parse_port_u16(mid)
+                        if pv > 0 {
+                            scope_port = pv
+                            hname = b"Authorization"
+                            valid_tok = true
+                        }
                     } else {
                         hname = mid
+                        valid_tok = true
                     }
-                    ename = tok[c_pos[1] + 1..tok.len]
-                    valid_tok = true
                 }
             } else if c_cnt == 1 {
                 if c_pos[0] > 0 && c_pos[0] + 1 < tok.len {
@@ -439,6 +465,10 @@ func BuildGatewaySecretHeadersForTarget(
                 }
             }
 
+            if valid_tok && !egress_valid_secret_hdr_name(hname) {
+                valid_tok = false
+            }
+
             if valid_tok {
                 let host_ok = !has_scope || HostMatchesSecretScope(scope_host, target_host)
                 let port_scoped = scope_port > 0u16
@@ -449,6 +479,9 @@ func BuildGatewaySecretHeadersForTarget(
                     if in_vault {
                         if !EgressSecretScopeGate(has_scope, host_ok, port_scoped, port_ok, VaultIsSealed(), true) {
                             *vault_sealed_err = true
+                            if pos > 0 { zero_slice(hdr_out[0..pos]) }
+                            egress_wipe_inj_vals(*inj_cnt_out)
+                            *inj_cnt_out = 0
                             zero_slice(g_egress_sec_tmp[0..g_egress_sec_tmp.len])
                             return 0
                         }
@@ -659,7 +692,10 @@ func EgressForwardHTTPFull(
             *http_status_out = 503
             return c_copy(resp_out, b"{\"error\":\"vault is sealed; egress tape recording deferred until unseal\"}")
         }
-        let _ = EgressTapeActivatePendingIfUnsealed()
+        if !EgressTapeActivatePendingIfUnsealed() {
+            *http_status_out = 503
+            return c_copy(resp_out, b"{\"error\":\"egress tape activation failed (invalid or unsafe tape path)\"}")
+        }
     }
     if EgressTapeMode() == TAPE_MODE_RECORD && VaultIsSealed() {
         *http_status_out = 503

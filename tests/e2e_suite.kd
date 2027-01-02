@@ -4962,7 +4962,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
         // Job 3 (Unleased -nic none KVM): no namespace.factotum -> CELLS_FACTOTUM_DEV unset & /dev/vport0p2 blocked!
         let vm_nolease_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"vmcap3\",\"isolation\":\"vm\",\"allowlist\":\"127.0.0.1\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test -z \\\"$CELLS_FACTOTUM_DEV\\\" && echo NO_FACT_ENV || echo HAS_FACT_ENV; (echo p > /dev/vport0p2 2>/dev/null && echo VP2_LEAK || echo VP2_BLOCKED)\"]}]}"
-        let vm_j3_st = http_post(vm_ep, b"/api/v1/jobs/submit", vm_tok.as_bytes(), b"", vm_nolease_job, &mut out_n)
+        var vm_j3_st = 0i32
+        out_n = cluster.HttpCallWithHeadersTimeout(vm_ep, b"POST", b"/api/v1/jobs/submit", vm_tok.as_bytes(), b"application/json", b"", vm_nolease_job, g_e2e_body[0..g_e2e_body.len], &mut vm_j3_st, 30000u32)
         if vm_j3_st != 200 || !b_has(g_e2e_body[0..out_n], b"NO_FACT_ENV") || !b_has(g_e2e_body[0..out_n], b"VP2_BLOCKED") || b_has(g_e2e_body[0..out_n], b"VP2_LEAK") {
             kill_all_bg(); eprintln("FAIL: 37e unleased vm isolation bad (st={}): {}", vm_j3_st, str.from_bytes(g_e2e_body[0..out_n])); return 671
         }
@@ -5299,10 +5300,14 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if st_br251 != 200 || !b_has(g_e2e_body[0..rn251], b"\"auth_ok\":true") {
         kill_all_bg(); eprintln("FAIL: 39b default-egress Bedrock call st={} body={}", st_br251, str.from_bytes(g_e2e_body[0..rn251])); return 723
     }
-    // 3) Re-apply default-egress WITHOUT spent_micros -> MUST preserve spent_micros == 3250!
+    // 3) Re-apply default-egress WITHOUT spent_micros AND with `"spent_micros":null` -> MUST preserve spent_micros == 3250!
     let gw_251_upd = b"{\"kind\":\"Gateway\",\"name\":\"default-egress\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"127.0.0.1:18592:Authorization:OR_251,127.0.0.1:18593:Authorization:BR_251\",\"budget_micros\":20000}"
     if http_post(ep251, b"/api/v1/apply", tok251.as_bytes(), b"", gw_251_upd, &mut out_n) != 200 {
         kill_all_bg(); eprintln("FAIL: 39b re-apply default-egress"); return 724
+    }
+    let gw_251_null = b"{\"kind\":\"Gateway\",\"name\":\"default-egress\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"127.0.0.1:18592:Authorization:OR_251,127.0.0.1:18593:Authorization:BR_251\",\"budget_micros\":20000,\"spent_micros\":null}"
+    if http_post(ep251, b"/api/v1/apply", tok251.as_bytes(), b"", gw_251_null, &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 39b re-apply default-egress null spent"); return 724
     }
     var gw_st251 = 0i32
     let gw_ln251 = cluster.HttpCall(ep251, b"GET", b"/api/v1/gateways", tok251.as_bytes(), b"", b"", g_e2e_body[0..4096], &mut gw_st251)

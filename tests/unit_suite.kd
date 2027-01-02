@@ -2440,18 +2440,26 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     if sh_sealed || sh_cnt != 0 || n_lp_no != 0 { return 1760 }
     let n_sh = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, scoped_csv, b"api.short.test", 443u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
     if sh_sealed || sh_cnt != 1 || !cluster.BytesHasSub(sh_out[0..n_sh], b"Authorization: Bearer sh-host-only-444\r\n") { return 1761 }
+    // Verifier regressions: bare *:SECRET, invalid numeric ports (:99999:, :0:), and bad header names MUST fail closed!
+    let n_bad_wc = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, b"*:OR_SECRET,127.0.0.1:99999:OR_SECRET,127.0.0.1:0:OR_SECRET,99999:OR_SECRET,127.0.0.1:443:*:OR_SECRET", b"127.0.0.1", 443u16, sh_out[0..1024], &mut sh_cnt, &mut sh_sealed)
+    if sh_sealed || sh_cnt != 0 || n_bad_wc != 0 { return 1777 }
 
     // 40c. Fix 3: Bedrock Converse camelCase usage metering (inputTokens/outputTokens).
     let bed_usage = b"{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":420,\"outputTokens\":110,\"totalTokens\":530}}"
     if cluster.ParseLLMUsageMicros(bed_usage, 0i64, 0i64) != 750i64 { return 1762 }
 
-    // 40d. Fix 4: ApplyManifestJSON preserves existing Gateway.spent_micros when omitted; allows explicit override.
+    // 40d. Fix 4: ApplyManifestJSON preserves existing Gateway.spent_micros when omitted or null; allows explicit override.
     let _ = cluster.UpsertGateway(&mut t_d1, b"gw-spend", b"127.0.0.1", b"Authorization:OR_SECRET", 50000i64, 12345i64)
     if cluster.ApplyManifestJSON(&mut t_d1, b"{\"kind\":\"Gateway\",\"name\":\"gw-spend\",\"allowlist\":\"127.0.0.1,openrouter.ai\",\"secrets\":\"openrouter.ai:OR_SECRET\",\"budget_micros\":60000}", 2000i64) != 1 {
         return 1763
     }
     let sp_row = cluster.FindRowByKey(t_d1.Gateways, b"gw-spend")
     if sp_row < 0 || cluster.GetCellInt(sp_row, 4) != 12345i64 { return 1764 }
+    // Explicit `"spent_micros": null` MUST also preserve accumulated spend!
+    if cluster.ApplyManifestJSON(&mut t_d1, b"{\"kind\":\"Gateway\",\"name\":\"gw-spend\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"\",\"budget_micros\":60000,\"spent_micros\":null}", 2000i64) != 1 {
+        return 1778
+    }
+    if cluster.GetCellInt(cluster.FindRowByKey(t_d1.Gateways, b"gw-spend"), 4) != 12345i64 { return 1779 }
     if cluster.ApplyManifestJSON(&mut t_d1, b"{\"kind\":\"Gateway\",\"name\":\"gw-spend\",\"allowlist\":\"127.0.0.1\",\"secrets\":\"\",\"budget_micros\":60000,\"spent_micros\":0}", 2001i64) != 1 {
         return 1765
     }
@@ -2503,6 +2511,34 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /
     let ast_n = cluster.WriteEgressTapeStatusJSON(st_j[0..512])
     if !cluster.BytesHasSub(st_j[0..ast_n], b"\"mode\":\"record\"") { return 1776 }
     cluster.EgressTapeReset()
+
+    // 40g. Verifier regression: deferred record tape swapped to a symlink before activation MUST fail closed with 503 (never forward unrecorded)!
+    let sym_tape_target = "/tmp/k8d_u_v0251/sym_target.txt"
+    let sym_tape_path = "/tmp/k8d_u_v0251/swapped.k8d.tape"
+    let _ = fs.write_file(sym_tape_target, b"target")
+    if !cluster.EgressTapeDeferRecord(sym_tape_path) || !cluster.EgressTapeHasPendingRecord() { return 1780 }
+    if fs.symlink(sym_tape_target, sym_tape_path).err != 0 { return 1781 }
+    if cluster.EgressTapeActivatePendingIfUnsealed() { return 1782 }
+    var sym_out: [256]u8
+    var sym_st = 0i32
+    let sym_rn = cluster.EgressForwardHTTPFull(&mut t_d1, b"gw-default", b"POST", b"http://127.0.0.1:1/v1", 0i64, b"{}", b"", b"{}", b"application/json", false, sym_out[0..256], &mut sym_st)
+    if sym_st != 503 || !cluster.BytesHasSub(sym_out[0..sym_rn], b"activation failed") { return 1783 }
+    cluster.EgressTapeReset()
+
+    // 40h. Verifier regression: hdr_out[0..pos] MUST be zero-wiped when a later Vault secret hits vault_sealed_err!
+    var v_init_out: [2048]u8
+    var v_init_n = 0usize
+    let _ = cluster.VaultInit(d1_dir, &mut t_d1, 3, 2, 1000i64, v_init_out[0..2048], &mut v_init_n)
+    let _ = cluster.UpsertSecret(&mut t_d1, b"VAULT_ONLY_SEC", b"default", b"vault-super-secret-xyz", 1000i64)
+    cluster.VaultSeal(1001i64)
+    var wipe_buf: [512]u8
+    for wi in 0usize..512 { wipe_buf[wi] = 0u8 }
+    var wipe_cnt = 0usize
+    var wipe_sealed = false
+    // First token injects host env PATH (non-Vault), second token hits sealed Vault secret -> MUST return 0 and wipe wipe_buf!
+    let wn = cluster.BuildGatewaySecretHeadersForTarget(&t_d1, b"X-Path:PATH,Authorization:VAULT_ONLY_SEC", b"127.0.0.1", 443u16, wipe_buf[0..512], &mut wipe_cnt, &mut wipe_sealed)
+    if !wipe_sealed || wn != 0 || wipe_cnt != 0 || cluster.BytesHasSub(wipe_buf[0..512], b"X-Path:") { return 1784 }
+    cluster.VaultResetMemory()
 
     let _ = stdfs.RemoveAll(d1_dir)
     let _ = stdfs.RemoveAll(eg_t_dir)

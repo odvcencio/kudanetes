@@ -1002,11 +1002,17 @@ func apply_object(t: &mut Tables, kind: []u8, obj: []u8, now_ms: i64) -> bool {
         let secs = j_str(obj, b"secrets")
         let budget = j_i64(obj, b"budget_micros", 0i64)
         var spent = 0i64
+        var has_explicit_spent = false
         let sp_f = json.Field(obj, b"spent_micros")
-        if sp_f.err == 0 {
-            spent = j_i64(obj, b"spent_micros", 0i64)
-            if spent < 0 { spent = 0i64 }
-        } else {
+        if sp_f.err == 0 && sp_f.val.start < sp_f.val.end && sp_f.val.end <= obj.len {
+            let sp_raw = obj[sp_f.val.start..sp_f.val.end]
+            if !c_eq(sp_raw, b"null") && ((sp_raw[0] >= 48u8 && sp_raw[0] <= 57u8) || sp_raw[0] == 45u8) {
+                has_explicit_spent = true
+                spent = j_i64(obj, b"spent_micros", 0i64)
+                if spent < 0 { spent = 0i64 }
+            }
+        }
+        if !has_explicit_spent {
             let existing_row = FindRowByKey(t.Gateways, name)
             if existing_row >= 0 {
                 spent = GetCellInt(existing_row, 4)
