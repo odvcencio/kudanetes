@@ -48,6 +48,7 @@ struct AsyncJobSlot {
     StepNodeAddr: [64][128]u8,
     StepNodeAddrLen: [64]usize,
     StepIsRem: [64]bool,
+    StepLiveHash: [64]u64,
 }
 
 var g_async_jobs: [32]AsyncJobSlot
@@ -233,6 +234,7 @@ func aj_expand_scatter(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: us
         g_async_jobs[slot_idx].StepNodeIDLen[ci] = 0
         g_async_jobs[slot_idx].StepNodeAddrLen[ci] = 0
         g_async_jobs[slot_idx].StepIsRem[ci] = false
+        g_async_jobs[slot_idx].StepLiveHash[ci] = 0u64
 
         var cid_b: [128]u8
         let cid_n = c_copy(cid_b[0..128], g_async_jobs[slot_idx].Job.Steps[ci].ID[0..idp])
@@ -285,7 +287,7 @@ func aj_expand_scatter(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: us
     return true
 }
 
-func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var nb: [32]u8
     var base_id: [128]u8
     let base_n = c_copy(base_id[0..128], g_async_jobs[slot_idx].ActorID[0..g_async_jobs[slot_idx].ActorIDLen])
@@ -360,6 +362,33 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
     if g_async_jobs[slot_idx].Job.ImageLen > 0 {
         img_n = c_copy(img_b[0..256], g_async_jobs[slot_idx].Job.Image[0..g_async_jobs[slot_idx].Job.ImageLen])
     }
+    if ac > 0 && !is_rem {
+        // Create a strictly actor-scoped Factotum lease only for secrets declared
+        // by job.secrets or step.namespace.factotum (never exposing cluster admin sock).
+        var lbuf: [8][128]u8
+        var llens: [8]usize
+        var lnames: [8]str
+        var lnc = 0usize
+        for li in 0usize..g_async_jobs[slot_idx].Job.SecretCount {
+            if lnc < 8 && g_async_jobs[slot_idx].Job.SecretLens[li] > 0 {
+                let n = c_copy(lbuf[lnc][0..128], g_async_jobs[slot_idx].Job.Secrets[li][0..g_async_jobs[slot_idx].Job.SecretLens[li]])
+                llens[lnc] = n
+                lnames[lnc] = str.from_bytes(lbuf[lnc][0..n])
+                lnc = lnc + 1
+            }
+        }
+        for li in 0usize..g_async_jobs[slot_idx].Job.Steps[si].NsFactotumCount {
+            if lnc < 8 && g_async_jobs[slot_idx].Job.Steps[si].NsFactotumLens[li] > 0 {
+                let n = c_copy(lbuf[lnc][0..128], g_async_jobs[slot_idx].Job.Steps[si].NsFactotum[li][0..g_async_jobs[slot_idx].Job.Steps[si].NsFactotumLens[li]])
+                llens[lnc] = n
+                lnames[lnc] = str.from_bytes(lbuf[lnc][0..n])
+                lnc = lnc + 1
+            }
+        }
+        if lnc > 0 {
+            let _ = LeaseCreate(cluster_dir, child_copy[0..child_n], lnames[0..lnc], 600000i64, now_ms)
+        }
+    }
     var ok = false
     if ac == 0 {
         ok = true
@@ -373,6 +402,7 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
         return false
     }
     g_async_jobs[slot_idx].StepState[si] = AJ_RUNNING
+    g_async_jobs[slot_idx].StepLiveHash[si] = 0u64
     var rid_b: [64]u8
     let rid_n = c_copy(rid_b[0..64], g_async_jobs[slot_idx].RunID[0..g_async_jobs[slot_idx].RunIDLen])
     var sid_b: [128]u8
@@ -382,7 +412,7 @@ func aj_launch_step(cluster_dir: str, t: &mut Tables, slot_idx: usize, si: usize
     return true
 }
 
-func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i64, mut out_json: []mut u8) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var slot_idx = -1i32
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { slot_idx = s as i32; break }
@@ -452,7 +482,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     if aid_n == 0 {
         let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
         let _ = EmitClusterEvent(now_ms, b"job.failed", rid_copy[0..rid_n], b"no ready node capacity")
-        let _ = Save(cluster_dir)
+        let _ = SaveIncremental(cluster_dir, t)
         let msg = b"{\"error\":\"no ready node capacity\"}"
         let n = c_copy(out_json, msg)
         if n < out_json.len { out_json[n] = 0u8 }
@@ -479,7 +509,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
             ReleaseJobActor(cluster_dir, t, gaid_b[0..gaid_n], cid_copy[0..cid_n], now_ms)
             let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
             let _ = EmitClusterEvent(now_ms, b"job.failed", rid_copy[0..rid_n], b"no free GPU available")
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             g_async_jobs[si_slot].Active = false
             let n = c_copy(out_json, b"{\"error\":\"no free GPU available\"}")
             if n < out_json.len { out_json[n] = 0u8 }
@@ -506,7 +536,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
             ReleaseJobActor(cluster_dir, t, vaid_b[0..vaid_n], cid_copy[0..cid_n], now_ms)
             let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
             let _ = EmitClusterEvent(now_ms, b"job.failed", rid_copy[0..rid_n], b"volume attach failed")
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             g_async_jobs[si_slot].Active = false
             let n = c_copy(out_json, b"{\"error\":\"volume attach failed\"}")
             if n < out_json.len { out_json[n] = 0u8 }
@@ -524,7 +554,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
             if g_async_jobs[si_slot].GpuLeased { let _ = GpuRelease(vaid_b[0..vaid_n]) }
             ReleaseJobActor(cluster_dir, t, vaid_b[0..vaid_n], cid_copy[0..cid_n], now_ms)
             let _ = UpsertWorkflowRun(t, rid_copy[0..rid_n], pipe_b[0..pipe_n], phash_b[0..phash_n], b"domain_failed", 0)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             g_async_jobs[si_slot].Active = false
             let n = c_copy(out_json, b"{\"error\":\"service mesh bind denied\"}")
             if n < out_json.len { out_json[n] = 0u8 }
@@ -542,6 +572,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
         g_async_jobs[si_slot].StepNodeIDLen[i] = 0
         g_async_jobs[si_slot].StepNodeAddrLen[i] = 0
         g_async_jobs[si_slot].StepIsRem[i] = false
+        g_async_jobs[si_slot].StepLiveHash[i] = 0u64
     }
 
     for i in 0usize..scount {
@@ -569,7 +600,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
         }
     }
 
-    let _ = Save(cluster_dir)
+    let _ = SaveIncremental(cluster_dir, t)
     var w = json.JsonInit(out_json.len)
     json.ObjBegin(&mut w, out_json)
     json.Key(&mut w, out_json, b"run_id")
@@ -587,7 +618,7 @@ func EnqueueAsyncJob(cluster_dir: str, t: &mut Tables, raw_json: []u8, now_ms: i
     return 0
 }
 
-func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var changed = false
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { continue }
@@ -671,11 +702,38 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
                 done = true
                 rc = 1
             }
-            if !done { continue }
+            if !done {
+                // Live incremental log streaming for running local, oci, gvisor, and vm steps
+                // so /api/v1/jobs/logs?follow=1 emits chunks while the step is still active.
+                if !is_rem {
+                    var live_n = 0usize
+                    if ReadLocalAsyncLiveOut(cluster_dir, child_b[0..child_n], g_aj_out[0..g_aj_out.len], &mut live_n) && live_n > 0 {
+                        var lscrub_envs: [8]str
+                        var lscrub_vals: [8]str
+                        let lscrub_n0 = ResolveJobSecrets(t, &g_async_jobs[s].Job, lscrub_envs[0..8], lscrub_vals[0..8])
+                        let lscrub_n = ResolveFactotumScrubValues(t, &g_async_jobs[s].Job.Steps[i], lscrub_vals[0..8], lscrub_n0)
+                        if lscrub_n > 0 {
+                            live_n = ScrubSecretsInPlace(g_aj_out[0..g_aj_out.len], live_n, lscrub_vals[0..lscrub_n])
+                        }
+                        let lh = reactor_fnv1a(g_aj_out[0..live_n])
+                        if lh != g_async_jobs[s].StepLiveHash[i] {
+                            g_async_jobs[s].StepLiveHash[i] = lh
+                            var lsk: [256]u8
+                            let lskn = MakeStepKey(rid_b[0..rid_n], sid_b[0..sid_n], lsk[0..256])
+                            let lrow = FindRowByKey(t.JobSteps, lsk[0..lskn])
+                            if lrow >= 0 {
+                                let _ = storage.TblSetCell(lrow, 11, g_aj_out[0..live_n])
+                            }
+                        }
+                    }
+                }
+                continue
+            }
 
             var scrub_envs: [8]str
             var scrub_vals: [8]str
-            let scrub_n = ResolveJobSecrets(t, &g_async_jobs[s].Job, scrub_envs[0..8], scrub_vals[0..8])
+            let scrub_n0 = ResolveJobSecrets(t, &g_async_jobs[s].Job, scrub_envs[0..8], scrub_vals[0..8])
+            let scrub_n = ResolveFactotumScrubValues(t, &g_async_jobs[s].Job.Steps[i], scrub_vals[0..8], scrub_n0)
             if scrub_n > 0 && olen > 0 {
                 olen = ScrubSecretsInPlace(g_aj_out[0..g_aj_out.len], olen, scrub_vals[0..scrub_n])
             }
@@ -692,7 +750,10 @@ func TickAsyncJobs(cluster_dir: str, t: &mut Tables, now_ms: i64) -> bool uses /
                     let _ = MergeCheckpointIntoActor(cluster_dir, base_b[0..base_n], g_aj_ckpt[0..64])
                     let barow = FindRowByKey(t.Actors, base_b[0..base_n])
                     if barow >= 0 {
+                        var rnb: [32]u8
                         let _ = storage.TblSetCell(barow, 5, g_aj_ckpt[0..64])
+                        let arev = next_rev(t)
+                        let _ = storage.TblSetCell(barow, 7, fmt_u64(arev, rnb[0..32]))
                     }
                 }
             }
@@ -911,7 +972,7 @@ func CancelAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8) -> bool uses
     return false
 }
 
-func ApproveAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8, step_id: []u8, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func ApproveAsyncJob(cluster_dir: str, t: &mut Tables, run_id: []u8, step_id: []u8, now_ms: i64) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     for s in 0usize..MAX_ASYNC_JOBS {
         if !g_async_jobs[s].Active { continue }
         if !c_eq(g_async_jobs[s].RunID[0..g_async_jobs[s].RunIDLen], run_id) { continue }

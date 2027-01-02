@@ -1,0 +1,418 @@
+// Incremental append-only CRC-32C WAL journal alongside state.tbs1 checkpoints.
+// Makes every state mutation crash-durable with a single fs.append + fs.fsync
+// without rewriting the full TBS1 snapshot on every tick, and compacts cleanly
+// on explicit checkpoint/shutdown or once the WAL reaches its size/frame budget.
+pkg cluster
+
+import (
+    deltadb.storage
+    deltadb.wire
+    std.fs as stdfs
+    std.json
+)
+
+const (
+    WAL_HDR_LEN: usize = 24
+    WAL_MAX_PAYLOAD: usize = 262144
+    WAL_COMPACT_BYTES: u64 = 262144u64
+    WAL_COMPACT_FRAMES: u64 = 64u64
+
+    WAL_OP_DELTA: u8 = 1
+    WAL_OP_DELETE: u8 = 2
+    WAL_OP_CHECKPOINT_ROW: u8 = 3
+
+    WAL_MAX_PEND: usize = 64
+)
+
+struct WalPendDel {
+    Table: [32]u8,
+    TableLen: usize,
+    Key: [256]u8,
+    KeyLen: usize,
+    Rev: u64,
+}
+
+struct WalPendCkpt {
+    Digest: [64]u8,
+    DigestLen: usize,
+    ActorID: [128]u8,
+    ActorIDLen: usize,
+    Kind: [32]u8,
+    KindLen: usize,
+    SizeBytes: i64,
+    CreatedMs: i64,
+}
+
+var g_wal_fd: i32 = -1i32
+var g_wal_dir: [512]u8
+var g_wal_dir_len: usize = 0
+var g_wal_path_b: [512]u8
+var g_wal_last_rev: u64 = 0u64
+var g_wal_bytes: u64 = 0u64
+var g_wal_frames: u64 = 0u64
+var g_wal_replayed: u64 = 0u64
+var g_wal_compactions: u64 = 0u64
+var g_wal_corrupt_tail: u64 = 0u64
+var g_wal_replaying: bool = false
+var g_wal_force_compact: bool = false
+var g_wal_frame: [262168]u8
+var g_wal_payload: [262144]u8
+var g_wal_pend_dels: [64]WalPendDel
+var g_wal_pend_del_cnt: usize = 0
+var g_wal_pend_ckpts: [64]WalPendCkpt
+var g_wal_pend_ckpt_cnt: usize = 0
+
+func WalClose() uses /fs:rw {
+    if g_wal_fd >= 0 {
+        fs.close(g_wal_fd)
+        g_wal_fd = -1i32
+    }
+    g_wal_dir_len = 0
+}
+
+func WalResetState() uses /fs:rw {
+    WalClose()
+    g_wal_last_rev = 0u64
+    g_wal_bytes = 0u64
+    g_wal_frames = 0u64
+    g_wal_replayed = 0u64
+    g_wal_corrupt_tail = 0u64
+    g_wal_replaying = false
+    g_wal_force_compact = false
+    g_wal_pend_del_cnt = 0
+    g_wal_pend_ckpt_cnt = 0
+}
+
+func WalStats(
+    mut frames_out: &mut u64,
+    mut bytes_out: &mut u64,
+    mut replayed_out: &mut u64,
+    mut compactions_out: &mut u64,
+    mut corrupt_tail_out: &mut u64,
+) {
+    *frames_out = g_wal_frames
+    *bytes_out = g_wal_bytes
+    *replayed_out = g_wal_replayed
+    *compactions_out = g_wal_compactions
+    *corrupt_tail_out = g_wal_corrupt_tail
+}
+
+func WalRecordDelete(table_name: []u8, key: []u8, rev: u64) {
+    if g_wal_replaying { return }
+    if g_wal_pend_del_cnt >= WAL_MAX_PEND {
+        g_wal_force_compact = true
+        return
+    }
+    let idx = g_wal_pend_del_cnt
+    g_wal_pend_dels[idx].TableLen = c_copy(g_wal_pend_dels[idx].Table[0..32], table_name)
+    g_wal_pend_dels[idx].KeyLen = c_copy(g_wal_pend_dels[idx].Key[0..256], key)
+    g_wal_pend_dels[idx].Rev = rev
+    g_wal_pend_del_cnt = idx + 1
+}
+
+func WalRecordCheckpoint(digest: []u8, actor_id: []u8, kind: []u8, size_bytes: i64, created_ms: i64) {
+    if g_wal_replaying { return }
+    if g_wal_pend_ckpt_cnt >= WAL_MAX_PEND {
+        g_wal_force_compact = true
+        return
+    }
+    let idx = g_wal_pend_ckpt_cnt
+    g_wal_pend_ckpts[idx].DigestLen = c_copy(g_wal_pend_ckpts[idx].Digest[0..64], digest)
+    g_wal_pend_ckpts[idx].ActorIDLen = c_copy(g_wal_pend_ckpts[idx].ActorID[0..128], actor_id)
+    g_wal_pend_ckpts[idx].KindLen = c_copy(g_wal_pend_ckpts[idx].Kind[0..32], kind)
+    g_wal_pend_ckpts[idx].SizeBytes = size_bytes
+    g_wal_pend_ckpts[idx].CreatedMs = created_ms
+    g_wal_pend_ckpt_cnt = idx + 1
+}
+
+func wal_file_path(cluster_dir: str, mut dst: []mut u8) -> str {
+    return c_join(cluster_dir, "state.wal", dst)
+}
+
+func wal_ensure_open(cluster_dir: str) -> bool uses /fs:rw {
+    let db = cluster_dir.as_bytes()
+    if g_wal_fd >= 0 && g_wal_dir_len == db.len && c_eq(g_wal_dir[0..g_wal_dir_len], db) {
+        return true
+    }
+    WalClose()
+    let _ = stdfs.EnsureDir(cluster_dir)
+    let wp = wal_file_path(cluster_dir, g_wal_path_b[0..512])
+    let r = fs.open_append(wp)
+    if r.err != 0 || r.val < 0 { return false }
+    g_wal_fd = r.val
+    g_wal_dir_len = c_copy(g_wal_dir[0..512], db)
+    g_wal_bytes = fs.fsize(g_wal_fd) ?? 0u64
+    return true
+}
+
+func wal_append_frame(op_kind: u8, target_rev: u64, payload: []u8) -> bool uses /fs:rw {
+    if g_wal_fd < 0 || payload.len > WAL_MAX_PAYLOAD { return false }
+    g_wal_frame[0] = 75u8 // 'K'
+    g_wal_frame[1] = 56u8 // '8'
+    g_wal_frame[2] = 87u8 // 'W'
+    g_wal_frame[3] = 49u8 // '1'
+    g_wal_frame[4] = op_kind
+    g_wal_frame[5] = 0u8
+    g_wal_frame[6] = 0u8
+    g_wal_frame[7] = 0u8
+    wire.WirePutU64LE(g_wal_frame[0..WAL_HDR_LEN], 8, target_rev)
+    wire.WirePutU32LE(g_wal_frame[0..WAL_HDR_LEN], 16, payload.len as u32)
+    let hcrc = wire.WireCrc(g_wal_frame[0..20])
+    let fcrc = wire.WireCrcExtend(hcrc, payload)
+    wire.WirePutU32LE(g_wal_frame[0..WAL_HDR_LEN], 20, fcrc)
+    for i in 0usize..payload.len {
+        g_wal_frame[WAL_HDR_LEN + i] = payload[i]
+    }
+    let total = WAL_HDR_LEN + payload.len
+    var sent = 0usize
+    while sent < total {
+        let wr = fs.append(g_wal_fd, g_wal_frame[sent..total])
+        if wr.err != 0 || wr.val == 0 { return false }
+        sent = sent + wr.val
+    }
+    g_wal_bytes = g_wal_bytes + (total as u64)
+    g_wal_frames = g_wal_frames + 1u64
+    return true
+}
+
+// WalAfterFullCheckpoint compacts/removes state.wal once state.tbs1 is durably committed.
+func WalAfterFullCheckpoint(cluster_dir: str, rev: u64) uses /fs:rw {
+    let db = cluster_dir.as_bytes()
+    if g_wal_fd >= 0 && g_wal_dir_len == db.len && c_eq(g_wal_dir[0..g_wal_dir_len], db) {
+        let _ = fs.truncate(g_wal_fd, 0u64)
+        let _ = fs.fsync(g_wal_fd)
+    } else {
+        WalClose()
+        let wp = wal_file_path(cluster_dir, g_wal_path_b[0..512])
+        if fs.exists(wp) {
+            let rw = fs.open_rw(wp)
+            if rw.err == 0 && rw.val >= 0 {
+                let _ = fs.truncate(rw.val, 0u64)
+                let _ = fs.fsync(rw.val)
+                fs.close(rw.val)
+            } else {
+                fs.unlink(wp)
+            }
+        }
+    }
+    let _ = fs.sync_dir(cluster_dir)
+    g_wal_last_rev = rev
+    g_wal_bytes = 0u64
+    g_wal_frames = 0u64
+    g_wal_pend_del_cnt = 0
+    g_wal_pend_ckpt_cnt = 0
+    g_wal_force_compact = false
+    g_wal_compactions = g_wal_compactions + 1u64
+}
+
+// SaveCheckpoint atomically writes a full TBS1 checkpoint and compacts state.wal.
+func SaveCheckpoint(cluster_dir: str, t: &Tables) -> bool uses /fs:rw {
+    if !Save(cluster_dir) { return false }
+    g_wal_last_rev = t.Revision
+    return true
+}
+
+// SaveIncremental appends only mutated rows/deletes/checkpoints since the last flush
+// to state.wal with fsync durability, compacting to state.tbs1 automatically once the
+// WAL reaches its size/frame threshold.
+func SaveIncremental(cluster_dir: str, t: &Tables) -> bool uses /fs:rw {
+    if !t.Ready { return false }
+    if g_wal_force_compact {
+        return SaveCheckpoint(cluster_dir, t)
+    }
+    let has_dels = g_wal_pend_del_cnt > 0
+    let has_ckpts = g_wal_pend_ckpt_cnt > 0
+    let has_rev = t.Revision > g_wal_last_rev
+    if !has_dels && !has_ckpts && !has_rev {
+        return true
+    }
+    if !wal_ensure_open(cluster_dir) {
+        return SaveCheckpoint(cluster_dir, t)
+    }
+
+    var wrote_any = false
+    // 1. Append pending deletes first so any later re-insert in the same batch wins.
+    for i in 0usize..g_wal_pend_del_cnt {
+        var w = json.JsonInit(1024)
+        json.ObjBegin(&mut w, g_wal_payload[0..1024])
+        json.Key(&mut w, g_wal_payload[0..1024], b"table")
+        json.StrVal(&mut w, g_wal_payload[0..1024], g_wal_pend_dels[i].Table[0..g_wal_pend_dels[i].TableLen])
+        json.Key(&mut w, g_wal_payload[0..1024], b"key")
+        json.StrVal(&mut w, g_wal_payload[0..1024], g_wal_pend_dels[i].Key[0..g_wal_pend_dels[i].KeyLen])
+        json.ObjEnd(&mut w, g_wal_payload[0..1024])
+        if w.overflow || !wal_append_frame(WAL_OP_DELETE, g_wal_pend_dels[i].Rev, g_wal_payload[0..w.pos]) {
+            return SaveCheckpoint(cluster_dir, t)
+        }
+        wrote_any = true
+    }
+
+    // 2. Append pending checkpoint rows (Checkpoints table has no revision column).
+    for i in 0usize..g_wal_pend_ckpt_cnt {
+        var w = json.JsonInit(1024)
+        json.ObjBegin(&mut w, g_wal_payload[0..1024])
+        json.Key(&mut w, g_wal_payload[0..1024], b"digest")
+        json.StrVal(&mut w, g_wal_payload[0..1024], g_wal_pend_ckpts[i].Digest[0..g_wal_pend_ckpts[i].DigestLen])
+        json.Key(&mut w, g_wal_payload[0..1024], b"actor_id")
+        json.StrVal(&mut w, g_wal_payload[0..1024], g_wal_pend_ckpts[i].ActorID[0..g_wal_pend_ckpts[i].ActorIDLen])
+        json.Key(&mut w, g_wal_payload[0..1024], b"kind")
+        json.StrVal(&mut w, g_wal_payload[0..1024], g_wal_pend_ckpts[i].Kind[0..g_wal_pend_ckpts[i].KindLen])
+        json.Key(&mut w, g_wal_payload[0..1024], b"size_bytes")
+        json.I64Val(&mut w, g_wal_payload[0..1024], g_wal_pend_ckpts[i].SizeBytes)
+        json.Key(&mut w, g_wal_payload[0..1024], b"created_ms")
+        json.I64Val(&mut w, g_wal_payload[0..1024], g_wal_pend_ckpts[i].CreatedMs)
+        json.ObjEnd(&mut w, g_wal_payload[0..1024])
+        if w.overflow || !wal_append_frame(WAL_OP_CHECKPOINT_ROW, t.Revision, g_wal_payload[0..w.pos]) {
+            return SaveCheckpoint(cluster_dir, t)
+        }
+        wrote_any = true
+    }
+
+    // 3. Append row deltas with revision > g_wal_last_rev.
+    if has_rev {
+        let dn = ExportChangesSinceRevJSON(t, g_wal_last_rev, g_wal_payload[0..WAL_MAX_PAYLOAD])
+        if dn == 0 {
+            // Delta exceeded WAL frame buffer; compact cleanly to full TBS1 snapshot.
+            return SaveCheckpoint(cluster_dir, t)
+        }
+        if dn > 2 {
+            if !wal_append_frame(WAL_OP_DELTA, t.Revision, g_wal_payload[0..dn]) {
+                return SaveCheckpoint(cluster_dir, t)
+            }
+            wrote_any = true
+        }
+    }
+
+    if wrote_any {
+        let sr = fs.fsync(g_wal_fd)
+        if sr.err != 0 {
+            return SaveCheckpoint(cluster_dir, t)
+        }
+    }
+
+    g_wal_pend_del_cnt = 0
+    g_wal_pend_ckpt_cnt = 0
+    g_wal_last_rev = t.Revision
+
+    if g_wal_bytes >= WAL_COMPACT_BYTES || g_wal_frames >= WAL_COMPACT_FRAMES {
+        return SaveCheckpoint(cluster_dir, t)
+    }
+    return true
+}
+
+func wal_pread_exact(fd: i32, off: u64, mut dst: []mut u8) -> bool uses /fs:ro {
+    var got = 0usize
+    while got < dst.len {
+        let r = fs.pread(fd, off + (got as u64), dst[got..dst.len])
+        if r.err != 0 || r.val == 0 { return false }
+        got = got + r.val
+    }
+    return true
+}
+
+// WalReplay replays all verified CRC-32C WAL frames after state.tbs1 load,
+// skipping frames already covered by the checkpoint revision and truncating
+// any torn/corrupt tail left by an abrupt crash.
+func WalReplay(cluster_dir: str, t: &mut Tables) -> usize uses /fs:rw {
+    let base_rev = t.Revision
+    g_wal_last_rev = base_rev
+    g_wal_replayed = 0u64
+    g_wal_corrupt_tail = 0u64
+    let wp = wal_file_path(cluster_dir, g_wal_path_b[0..512])
+    if !fs.exists(wp) {
+        g_wal_bytes = 0u64
+        g_wal_frames = 0u64
+        return 0
+    }
+    let fd = fs.open_ro(wp) ?? -1i32
+    if fd < 0 { return 0 }
+    let fsize = fs.fsize(fd) ?? 0u64
+    var off = 0u64
+    var valid_off = 0u64
+    var replayed = 0usize
+    var total_valid_frames = 0u64
+    var hdr: [24]u8
+
+    g_wal_replaying = true
+    while off + (WAL_HDR_LEN as u64) <= fsize {
+        if !wal_pread_exact(fd, off, hdr[0..WAL_HDR_LEN]) { break }
+        if hdr[0] != 75u8 || hdr[1] != 56u8 || hdr[2] != 87u8 || hdr[3] != 49u8 { break }
+        let op = hdr[4]
+        if (op != WAL_OP_DELTA && op != WAL_OP_DELETE && op != WAL_OP_CHECKPOINT_ROW) ||
+            hdr[5] != 0u8 || hdr[6] != 0u8 || hdr[7] != 0u8 {
+            break
+        }
+        let target_rev = wire.WireGetU64LE(hdr[0..WAL_HDR_LEN], 8)
+        let plen = wire.WireGetU32LE(hdr[0..WAL_HDR_LEN], 16) as usize
+        let expect_crc = wire.WireGetU32LE(hdr[0..WAL_HDR_LEN], 20)
+        if plen > WAL_MAX_PAYLOAD || off + (WAL_HDR_LEN as u64) + (plen as u64) > fsize {
+            break
+        }
+        if plen > 0 {
+            if !wal_pread_exact(fd, off + (WAL_HDR_LEN as u64), g_wal_payload[0..plen]) {
+                break
+            }
+        }
+        let hcrc = wire.WireCrc(hdr[0..20])
+        let actual_crc = wire.WireCrcExtend(hcrc, g_wal_payload[0..plen])
+        if actual_crc != expect_crc {
+            break
+        }
+        valid_off = off + (WAL_HDR_LEN as u64) + (plen as u64)
+        off = valid_off
+        total_valid_frames = total_valid_frames + 1u64
+
+        if target_rev > 0u64 && target_rev <= base_rev && op != WAL_OP_CHECKPOINT_ROW {
+            continue
+        }
+        let payload = g_wal_payload[0..plen]
+        if op == WAL_OP_DELTA {
+            if ApplyChangesDeltaJSON(t, payload, target_rev) {
+                replayed = replayed + 1
+            }
+        } else if op == WAL_OP_DELETE {
+            var tn_b: [32]u8
+            let tn_n = json_unescape_copy(j_str(payload, b"table"), tn_b[0..32])
+            var ky_b: [256]u8
+            let ky_n = json_unescape_copy(j_str(payload, b"key"), ky_b[0..256])
+            let tid = resolve_table_by_bytes(t, tn_b[0..tn_n])
+            if tid >= 0 && ky_n > 0 {
+                let _ = storage.TblDeleteWhere(tid, 0, ky_b[0..ky_n])
+                if target_rev > t.Revision { t.Revision = target_rev }
+                replayed = replayed + 1
+            }
+        } else if op == WAL_OP_CHECKPOINT_ROW {
+            var dig_b: [64]u8
+            let dig_n = json_unescape_copy(j_str(payload, b"digest"), dig_b[0..64])
+            var aid_b: [128]u8
+            let aid_n = json_unescape_copy(j_str(payload, b"actor_id"), aid_b[0..128])
+            var knd_b: [32]u8
+            let knd_n = json_unescape_copy(j_str(payload, b"kind"), knd_b[0..32])
+            let sz = j_i64(payload, b"size_bytes", 0i64)
+            let cms = j_i64(payload, b"created_ms", 0i64)
+            if dig_n > 0 {
+                let _ = RecordCheckpoint(t, dig_b[0..dig_n], aid_b[0..aid_n], knd_b[0..knd_n], sz, cms)
+                replayed = replayed + 1
+            }
+        }
+    }
+    g_wal_replaying = false
+    fs.close(fd)
+
+    if valid_off < fsize {
+        g_wal_corrupt_tail = g_wal_corrupt_tail + 1u64
+        let rw = fs.open_rw(wp)
+        if rw.err == 0 && rw.val >= 0 {
+            let _ = fs.truncate(rw.val, valid_off)
+            let _ = fs.fsync(rw.val)
+            fs.close(rw.val)
+        }
+    }
+    g_wal_bytes = valid_off
+    g_wal_frames = total_valid_frames
+    g_wal_replayed = replayed as u64
+    g_wal_last_rev = t.Revision
+    if t.Revision > g_store_last_rev {
+        g_store_last_rev = t.Revision
+    }
+    return replayed
+}

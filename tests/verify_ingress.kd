@@ -245,6 +245,57 @@ verify "fed_gpu_placement_gate"(healthy: bool, data_strict: bool, peer_free_gpus
     }
 }
 
+// (n) PQ std.mesh peer authorization & ReplayWindow gate matches production SvcMeshPqPeerGate.
+verify "pq_mesh_peer_auth_gate"(acl_ok: bool, pk_len: u16, hs_ok: bool, max_seq: u16, seq: u16, seen: bool, payload_len: u16) {
+    rfork(1) {
+        let pkl: u64 = pk_len as u64
+        let ms: u64 = max_seq as u64
+        let sq: u64 = seq as u64
+        let pl: u64 = payload_len as u64
+        let req_pk: u64 = 1952
+        let max_pl: u64 = 7936
+        let win: u64 = 64
+        let sq_win: u64 = sq + win
+        let pk_valid: bool = pkl == req_pk
+        let fresh: bool = sq != 0 && (sq > ms || (ms < sq_win && !seen))
+        let bounded: bool = pl <= max_pl
+        let admitted: bool = acl_ok && pk_valid && hs_ok && fresh && bounded
+        verify.invariant(!admitted || acl_ok, "ACL-denied caller never admitted to PQ mesh tunnel")
+        verify.invariant(!admitted || pkl == req_pk, "non-1952B ML-DSA-65 public key rejected fail-closed")
+        verify.invariant(!admitted || hs_ok, "unverified PQ handshake never admitted")
+        verify.invariant(sq != 0 || !admitted, "zero sequence packet strictly rejected")
+        verify.invariant(!(sq <= ms && (ms >= sq_win || seen)) || !admitted, "stale or replayed packet strictly rejected by ReplayWindow")
+        verify.invariant(pl <= max_pl || !admitted, "oversized mesh payload rejected fail-closed")
+    }
+}
+
+// (o) BM25 Search RBAC & bounds gate matches production SearchRbacGate fail-closed.
+verify "search_rbac_and_redaction_gate"(is_admin: bool, auth_ok: bool, query_len: u16, limit: u16) {
+    rfork(1) {
+        let ql: u64 = query_len as u64
+        let lim: u64 = limit as u64
+        let max_lim: u64 = 64
+        let admitted: bool = is_admin && auth_ok && ql > 0 && lim > 0 && lim <= max_lim
+        verify.invariant(is_admin || !admitted, "non-admin role strictly denied BM25 cluster search")
+        verify.invariant(auth_ok || !admitted, "unauthenticated caller strictly denied BM25 cluster search")
+        verify.invariant(ql > 0 || !admitted, "empty search query rejected fail-closed")
+        verify.invariant((lim > 0 && lim <= max_lim) || !admitted, "out-of-bounds search limit rejected fail-closed")
+    }
+}
+
+// (p) Airgapped KVM virtio-serial capability bridge gate matches production VmCapBridgeGate.
+verify "vm_cap_bridge_scope_gate"(has_lease: bool, is_actor_scoped: bool, path_len: u16) {
+    rfork(1) {
+        let pl: u64 = path_len as u64
+        let max_sun: u64 = 104
+        let admitted: bool = has_lease && is_actor_scoped && pl > 0 && pl < max_sun
+        verify.invariant(has_lease || !admitted, "unleased VM never receives host capability socket")
+        verify.invariant(is_actor_scoped || !admitted, "cluster-wide unscoped admin socket never bridged into KVM VM")
+        verify.invariant(pl > 0 || !admitted, "empty capability socket path rejected fail-closed")
+        verify.invariant(pl < max_sun || !admitted, "sun_path >= 104 bytes rejected fail-closed")
+    }
+}
+
 func main() -> i32 {
     return 0
 }

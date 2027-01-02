@@ -1147,6 +1147,9 @@ func FnStartAsync(
         }
         let _ = storage.TblSetCell(arow, 3, b"active")
         let _ = storage.TblSetCell(arow, 4, rnode_id_b[0..rnode_n])
+        var rnb: [32]u8
+        let rrev = next_rev(t)
+        let _ = storage.TblSetCell(arow, 7, fmt_u64(rrev, rnb[0..32]))
         node_adjust_used(t, rnode_id_b[0..rnode_n], 1)
         RecordWatchEvent(t, b"MODIFIED", b"Actor", active_aid[0..active_aid_n], b"woke")
         let _ = EmitClusterEvent(now_ms, b"actor.resumed", active_aid[0..active_aid_n], rnode_id_b[0..rnode_n])
@@ -1567,6 +1570,8 @@ func FnStartStreamAsync(
     }
     var exec_bin_b: [512]u8
     var cbin_b: [512]u8
+    var abs_obnd_b: [1024]u8
+    var ocid_b: [128]u8
     var exec_bin = cell_resolve_bin(str.from_bytes(g_funcs[idx].Revs[ridx].Argv[0][0..g_funcs[idx].Revs[ridx].ArgvLens[0]]), exec_bin_b[0..512])
     var cargs: [16]str
     var cac = 0usize
@@ -1608,6 +1613,38 @@ func FnStartStreamAsync(
                 cac = cac + 1
             }
         }
+    } else if c_eq(iso_s, b"oci") && fs.exists("/usr/bin/crun") {
+        var oaid_b: [128]u8
+        var oap = c_copy(oaid_b[0..128], b"fnstream-")
+        oap = oap + c_copy(oaid_b[oap..128], name)
+        var ows_b: [512]u8
+        let ows = EnsureActorWorkspace(cluster_dir, oaid_b[0..oap], ows_b[0..512])
+        var oargv: [16]str
+        for ai in 0usize..ac {
+            if ai < 16 {
+                oargv[ai] = str.from_bytes(g_funcs[idx].Revs[ridx].Argv[ai][0..g_funcs[idx].Revs[ridx].ArgvLens[ai]])
+            }
+        }
+        var oac = ac
+        if oac > 16 { oac = 16 }
+        var oimg_b: [256]u8
+        let oimg_n = c_copy(oimg_b[0..256], g_funcs[idx].Revs[ridx].Image[0..g_funcs[idx].Revs[ridx].ImageLen])
+        var orf_b: [512]u8
+        let orf_n = ResolveTemplateRootfs(cluster_dir, oimg_b[0..oimg_n], orf_b[0..512])
+        var obnd_b: [512]u8
+        var obnd_n = 0usize
+        var ocid_n = 0usize
+        if !PrepareCrunBundle(cluster_dir, oaid_b[0..oap], ows, orf_b[0..orf_n], oargv[0..oac], env_strs[0..env_n], true, obnd_b[0..512], &mut obnd_n, ocid_b[0..128], &mut ocid_n) {
+            *err_len = c_copy(err_buf, b"failed to prepare oci stream bundle")
+            return -3
+        }
+        let eff_obnd = par_abs_path(str.from_bytes(obnd_b[0..obnd_n]), abs_obnd_b[0..1024])
+        exec_bin = "/usr/bin/crun"
+        cargs[cac] = "--cgroup-manager=disabled"; cac = cac + 1
+        cargs[cac] = "run"; cac = cac + 1
+        cargs[cac] = "-b"; cac = cac + 1
+        cargs[cac] = eff_obnd; cac = cac + 1
+        cargs[cac] = str.from_bytes(ocid_b[0..ocid_n]); cac = cac + 1
     } else {
         for ai in 1usize..ac {
             if cac < 16 {

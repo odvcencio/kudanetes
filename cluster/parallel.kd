@@ -74,7 +74,82 @@ func par_path(base: str, name: str, mut dst: []mut u8) -> str {
     return c_join(base, name, dst)
 }
 
-// TODO(v0.5-phase2): proc.start/proc.wait_nb/proc.kill — replace /bin/sh background wrapper & pidfile polling.
+func par_abs_path(p: str, mut dst: []mut u8) -> str uses /proc:exec {
+    if p.len > 0 && p.as_bytes()[0] == 47u8 {
+        let n = c_copy(dst, p.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    var cwd_b: [512]u8
+    let cwd_s = proc.cell_here(cwd_b[0..512])
+    if cwd_s.len == 0 {
+        let n = c_copy(dst, p.as_bytes())
+        return str.from_bytes(dst[0..n])
+    }
+    var op = c_copy(dst, cwd_s.as_bytes())
+    if op > 0 && dst[op - 1] != 47u8 && op < dst.len {
+        dst[op] = 47u8
+        op = op + 1
+    }
+    op = op + c_copy(dst[op..dst.len], p.as_bytes())
+    return str.from_bytes(dst[0..op])
+}
+
+func par_start_crun_direct(
+    bundle_dir: str,
+    cid: str,
+    ws: str,
+    out_path: str,
+    pid_path: str,
+    cid_path: str,
+    bundle_path: str,
+    ncg_path: str,
+    disable_cgroup: bool,
+) -> bool uses /fs:rw, /proc:exec, /env:ro {
+    var abs_out_b: [1024]u8
+    let eff_out = par_abs_path(out_path, abs_out_b[0..1024])
+    var abs_bnd_b: [1024]u8
+    let eff_bnd = par_abs_path(bundle_dir, abs_bnd_b[0..1024])
+    var cargs: [5]str
+    var ac = 0usize
+    if disable_cgroup {
+        cargs[ac] = "--cgroup-manager=disabled"; ac = ac + 1
+    }
+    cargs[ac] = "run"; ac = ac + 1
+    cargs[ac] = "-b"; ac = ac + 1
+    cargs[ac] = eff_bnd; ac = ac + 1
+    cargs[ac] = cid; ac = ac + 1
+
+    var oenv: [4]str
+    var oec = 0usize
+    oenv[oec] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; oec = oec + 1
+    var home_e: [512]u8
+    let hval = os.env("HOME") ?? ""
+    if hval.len > 0 {
+        var hp = c_copy(home_e[0..512], b"HOME=")
+        hp = hp + c_copy(home_e[hp..512], hval.as_bytes())
+        oenv[oec] = str.from_bytes(home_e[0..hp]); oec = oec + 1
+    }
+    var xdg_e: [512]u8
+    let xval = os.env("XDG_RUNTIME_DIR") ?? ""
+    if xval.len > 0 {
+        var xp = c_copy(xdg_e[0..512], b"XDG_RUNTIME_DIR=")
+        xp = xp + c_copy(xdg_e[xp..512], xval.as_bytes())
+        oenv[oec] = str.from_bytes(xdg_e[0..xp]); oec = oec + 1
+    }
+    let pr = proc.start("/usr/bin/crun", cargs[0..ac], oenv[0..oec], ws, "/dev/null", eff_out, eff_out)
+    if pr.err != 0 || pr.val <= 0 { return false }
+    let _ = fs.write_file(cid_path, cid.as_bytes())
+    let _ = fs.write_file(bundle_path, eff_bnd.as_bytes())
+    if disable_cgroup {
+        let _ = fs.write_file(ncg_path, b"1")
+    }
+    var pb: [32]u8
+    let _ = fs.write_file(pid_path, fmt_u64(pr.val as u64, pb[0..32]))
+    return true
+}
+
+// StartLocalAsync launches detached local/OCI/gVisor/Cells/KVM-VM actors directly via
+// proc.start / cells-zygote with zero /bin/sh background wrappers.
 func StartLocalAsync(
     cluster_dir: str,
     actor_id: []u8,
@@ -93,11 +168,20 @@ func StartLocalAsync(
     let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])
     var zreq_b: [512]u8
     let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
+    var bnd_b: [512]u8
+    let bundle_path = par_path(base, ".job.bundle", bnd_b[0..512])
+    var ncg_b: [512]u8
+    let ncg_path = par_path(base, ".job.ncg", ncg_b[0..512])
+    var rsc_b: [512]u8
+    let runsc_path = par_path(base, ".job.runsc", rsc_b[0..512])
     fs.unlink(rc_path)
     fs.unlink(out_path)
     fs.unlink(pid_path)
     fs.unlink(cid_path)
     fs.unlink(zreq_path)
+    fs.unlink(bundle_path)
+    fs.unlink(ncg_path)
+    fs.unlink(runsc_path)
 
     var ws_b: [512]u8
     let ws = EnsureActorWorkspace(cluster_dir, actor_id, ws_b[0..512])
@@ -112,23 +196,43 @@ func StartLocalAsync(
         if !PrepareCrunBundle(cluster_dir, actor_id, ws, g_par_rf[0..rf_n], argv, extra_env, airgap, g_par_p5[0..512], &mut od_n, g_par_cid[0..128], &mut cid_n) {
             return false
         }
-        let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
+        var abs_out_b: [1024]u8
+        let eff_out = par_abs_path(out_path, abs_out_b[0..1024])
+        var abs_bnd_b: [1024]u8
+        let eff_bnd = par_abs_path(str.from_bytes(g_par_p5[0..od_n]), abs_bnd_b[0..1024])
         var net_flag = "--network=none"
         if !airgap { net_flag = "--network=host" }
-        var launch: [10]str
-        launch[0] = "-c"
-        launch[1] = "(\"$1\" --rootless \"$2\" run -bundle \"$3\" \"$4\" >\"$5\" 2>&1; printf \"%d\" $? >\"$6.tmp\" && (/usr/bin/mv \"$6.tmp\" \"$6\" 2>/dev/null || /bin/mv \"$6.tmp\" \"$6\")) </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$7\""
-        launch[2] = "_"
-        launch[3] = runsc_bin
-        launch[4] = net_flag
-        launch[5] = str.from_bytes(g_par_p5[0..od_n])
-        launch[6] = str.from_bytes(g_par_cid[0..cid_n])
-        launch[7] = out_path
-        launch[8] = rc_path
-        launch[9] = pid_path
-        var n = 0usize
-        let rc = proc.run("/bin/sh", launch[0..10], b"", g_par_out[0..4096], &mut n, 5000) ?? -1i32
-        return rc == 0
+        var rargs: [6]str
+        rargs[0] = "--rootless"
+        rargs[1] = net_flag
+        rargs[2] = "run"
+        rargs[3] = "-bundle"
+        rargs[4] = eff_bnd
+        rargs[5] = str.from_bytes(g_par_cid[0..cid_n])
+        var renv: [4]str
+        var rec = 0usize
+        renv[rec] = "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"; rec = rec + 1
+        var home_e: [512]u8
+        let hval = os.env("HOME") ?? ""
+        if hval.len > 0 {
+            var hp = c_copy(home_e[0..512], b"HOME=")
+            hp = hp + c_copy(home_e[hp..512], hval.as_bytes())
+            renv[rec] = str.from_bytes(home_e[0..hp]); rec = rec + 1
+        }
+        var xdg_e: [512]u8
+        let xval = os.env("XDG_RUNTIME_DIR") ?? ""
+        if xval.len > 0 {
+            var xp = c_copy(xdg_e[0..512], b"XDG_RUNTIME_DIR=")
+            xp = xp + c_copy(xdg_e[xp..512], xval.as_bytes())
+            renv[rec] = str.from_bytes(xdg_e[0..xp]); rec = rec + 1
+        }
+        let pr = proc.start(runsc_bin, rargs[0..6], renv[0..rec], ws, "/dev/null", eff_out, eff_out)
+        if pr.err != 0 || pr.val <= 0 { return false }
+        let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
+        let _ = fs.write_file(runsc_path, runsc_bin.as_bytes())
+        var pb: [32]u8
+        let _ = fs.write_file(pid_path, fmt_u64(pr.val as u64, pb[0..32]))
+        return true
     }
 
     if isolation == "oci" && fs.exists("/usr/bin/crun") {
@@ -138,19 +242,17 @@ func StartLocalAsync(
         if !PrepareCrunBundle(cluster_dir, actor_id, ws, g_par_rf[0..rf_n], argv, extra_env, airgap, g_par_p5[0..512], &mut od_n, g_par_cid[0..128], &mut cid_n) {
             return false
         }
-        let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
-        var launch: [8]str
-        launch[0] = "-c"
-        launch[1] = "(/usr/bin/crun run -b \"$1\" \"$2\" >\"$3\" 2>&1 || /usr/bin/crun --cgroup-manager=disabled run -b \"$1\" \"$2-ncg\" >\"$3\" 2>&1; printf \"%d\" $? >\"$4.tmp\" && (/usr/bin/mv \"$4.tmp\" \"$4\" 2>/dev/null || /bin/mv \"$4.tmp\" \"$4\")) </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$5\""
-        launch[2] = "_"
-        launch[3] = str.from_bytes(g_par_p5[0..od_n])
-        launch[4] = str.from_bytes(g_par_cid[0..cid_n])
-        launch[5] = out_path
-        launch[6] = rc_path
-        launch[7] = pid_path
-        var n = 0usize
-        let rc = proc.run("/bin/sh", launch[0..8], b"", g_par_out[0..4096], &mut n, 5000) ?? -1i32
-        return rc == 0
+        return par_start_crun_direct(
+            str.from_bytes(g_par_p5[0..od_n]),
+            str.from_bytes(g_par_cid[0..cid_n]),
+            ws,
+            out_path,
+            pid_path,
+            cid_path,
+            bundle_path,
+            ncg_path,
+            false,
+        )
     }
 
     if isolation == "vm" || isolation == "tier2" {
@@ -158,51 +260,55 @@ func StartLocalAsync(
         let cbin = FindCellsCliBin(cbin_b[0..512])
         if cbin.len == 0 { return false }
         var abs_out_b: [1024]u8
-        var eff_out = out_path
-        if eff_out.len > 0 && eff_out.as_bytes()[0] != 47u8 {
-            var cwd_b: [512]u8
-            let cwd_s = proc.cell_here(cwd_b[0..512])
-            if cwd_s.len > 0 {
-                var op = c_copy(abs_out_b[0..1024], cwd_s.as_bytes())
-                if op > 0 && abs_out_b[op - 1] != 47u8 && op < 1024 {
-                    abs_out_b[op] = 47u8
-                    op = op + 1
-                }
-                op = op + c_copy(abs_out_b[op..1024], eff_out.as_bytes())
-                eff_out = str.from_bytes(abs_out_b[0..op])
-            }
-        }
+        let eff_out = par_abs_path(out_path, abs_out_b[0..1024])
         if argv.len > 33 { return false }
         var non_empty_envs = 0usize
         for i in 0usize..extra_env.len {
             if extra_env[i].len > 0 { non_empty_envs = non_empty_envs + 1 }
         }
-        if non_empty_envs > 8 { return false }
-        var cargs: [64]str
+        if non_empty_envs > 16 { return false }
+        var abs_ws_b: [1024]u8
+        var abs_fact_b: [640]u8
+        var abs_egr_b: [640]u8
+        var vm_pool_arg_b: [512]u8
+        var cargs: [88]str
         var ac = 0usize
         cargs[ac] = "run"; ac = ac + 1
         cargs[ac] = "--tier=2"; ac = ac + 1
         cargs[ac] = "--min-tier=2"; ac = ac + 1
         if airgap { cargs[ac] = "--network=none"; ac = ac + 1 }
         else { cargs[ac] = "--network=host"; ac = ac + 1 }
-        var abs_ws_b: [1024]u8
-        var eff_ws = ws
-        if eff_ws.len > 0 && eff_ws.as_bytes()[0] != 47u8 {
-            var cwd_b: [512]u8
-            let cwd_s = proc.cell_here(cwd_b[0..512])
-            if cwd_s.len > 0 {
-                var wp = c_copy(abs_ws_b[0..1024], cwd_s.as_bytes())
-                if wp > 0 && abs_ws_b[wp - 1] != 47u8 && wp < 1024 {
-                    abs_ws_b[wp] = 47u8
-                    wp = wp + 1
-                }
-                wp = wp + c_copy(abs_ws_b[wp..1024], eff_ws.as_bytes())
-                eff_ws = str.from_bytes(abs_ws_b[0..wp])
-            }
-        }
-        if eff_ws.len > 0 {
+        if ws.len > 0 {
+            let eff_ws = par_abs_path(ws, abs_ws_b[0..1024])
             cargs[ac] = "--workspace"; ac = ac + 1
             cargs[ac] = eff_ws; ac = ac + 1
+        }
+        // Strictly pass ONLY an actively leased, per-actor scoped Factotum socket
+        // (never the unscoped cluster admin .k8d/factotum.sock).
+        let lease_sock = LeaseSockPath(actor_id)
+        if VmCapBridgeGate(lease_sock.len > 0, true, lease_sock.len) && fs.exists(lease_sock) {
+            let abs_fact = par_abs_path(lease_sock, abs_fact_b[0..640])
+            if VmCapBridgeGate(true, true, abs_fact.len) {
+                cargs[ac] = "--factotum-sock"; ac = ac + 1
+                cargs[ac] = abs_fact; ac = ac + 1
+            }
+        }
+        let egr_sock = ActorEgressSockPath(actor_id)
+        if VmCapBridgeGate(egr_sock.len > 0, true, egr_sock.len) && fs.exists(egr_sock) {
+            let abs_egr = par_abs_path(egr_sock, abs_egr_b[0..640])
+            if VmCapBridgeGate(true, true, abs_egr.len) {
+                cargs[ac] = "--egress-sock"; ac = ac + 1
+                cargs[ac] = abs_egr; ac = ac + 1
+            }
+        }
+        let vm_pool_sock = os.env("CELLS_VM_POOL_SOCK") ?? ""
+        let vm_warm = os.env("CELLS_VM_WARM") ?? ""
+        if vm_pool_sock.len > 0 {
+            let pn = c_copy(vm_pool_arg_b[0..512], vm_pool_sock.as_bytes())
+            cargs[ac] = "--vm-pool-sock"; ac = ac + 1
+            cargs[ac] = str.from_bytes(vm_pool_arg_b[0..pn]); ac = ac + 1
+        } else if vm_warm == "1" {
+            cargs[ac] = "--warm"; ac = ac + 1
         }
         let vm_home = os.env("HOME") ?? ""
         let vm_kuda = os.env("KUDA_BIN") ?? ""
@@ -226,34 +332,60 @@ func StartLocalAsync(
         for i in 0usize..argv.len {
             cargs[ac] = argv[i]; ac = ac + 1
         }
-        var vm_env: [5]str
+        var vm_kb_b: [512]u8
+        var vm_home_b: [512]u8
+        var vm_k_b: [512]u8
+        var vm_i_b: [512]u8
+        var vm_bdir_b: [512]u8
+        var vm_z_b: [512]u8
+        var vm_w_b: [64]u8
+        var vm_ps_b: [512]u8
+        var vm_env: [10]str
         var vm_ec: usize = 0
         vm_env[vm_ec] = "PATH=/usr/local/bin:/usr/bin:/bin"; vm_ec = vm_ec + 1
-        var vm_kb_b: [512]u8
         if vm_kuda.len > 0 {
             var vp = c_copy(vm_kb_b[0..512], b"KUDA_BIN=")
             vp = vp + c_copy(vm_kb_b[vp..512], vm_kuda.as_bytes())
             vm_env[vm_ec] = str.from_bytes(vm_kb_b[0..vp]); vm_ec = vm_ec + 1
         }
-        var vm_home_b: [512]u8
         if vm_home.len > 0 {
             var vp = c_copy(vm_home_b[0..512], b"HOME=")
             vp = vp + c_copy(vm_home_b[vp..512], vm_home.as_bytes())
             vm_env[vm_ec] = str.from_bytes(vm_home_b[0..vp]); vm_ec = vm_ec + 1
         }
-        var vm_k_b: [512]u8
         let vm_k = os.env("CELLS_VM_KERNEL") ?? ""
         if vm_k.len > 0 {
             var vp = c_copy(vm_k_b[0..512], b"CELLS_VM_KERNEL=")
             vp = vp + c_copy(vm_k_b[vp..512], vm_k.as_bytes())
             vm_env[vm_ec] = str.from_bytes(vm_k_b[0..vp]); vm_ec = vm_ec + 1
         }
-        var vm_i_b: [512]u8
         let vm_i = os.env("CELLS_GUEST_INIT_BIN") ?? ""
         if vm_i.len > 0 {
             var vp = c_copy(vm_i_b[0..512], b"CELLS_GUEST_INIT_BIN=")
             vp = vp + c_copy(vm_i_b[vp..512], vm_i.as_bytes())
             vm_env[vm_ec] = str.from_bytes(vm_i_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        let vm_bdir = os.env("CELLS_BIN_DIR") ?? ""
+        if vm_bdir.len > 0 {
+            var vp = c_copy(vm_bdir_b[0..512], b"CELLS_BIN_DIR=")
+            vp = vp + c_copy(vm_bdir_b[vp..512], vm_bdir.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_bdir_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        let vm_z = os.env("CELLS_VM_ZYGOTE_BIN") ?? ""
+        if vm_z.len > 0 {
+            var vp = c_copy(vm_z_b[0..512], b"CELLS_VM_ZYGOTE_BIN=")
+            vp = vp + c_copy(vm_z_b[vp..512], vm_z.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_z_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        if vm_warm.len > 0 {
+            var vp = c_copy(vm_w_b[0..64], b"CELLS_VM_WARM=")
+            vp = vp + c_copy(vm_w_b[vp..64], vm_warm.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_w_b[0..vp]); vm_ec = vm_ec + 1
+        }
+        if vm_pool_sock.len > 0 {
+            var vp = c_copy(vm_ps_b[0..512], b"CELLS_VM_POOL_SOCK=")
+            vp = vp + c_copy(vm_ps_b[vp..512], vm_pool_sock.as_bytes())
+            vm_env[vm_ec] = str.from_bytes(vm_ps_b[0..vp]); vm_ec = vm_ec + 1
         }
         let pr = proc.start(cbin, cargs[0..ac], vm_env[0..vm_ec], ws, "/dev/null", eff_out, eff_out)
         if pr.err == 0 && pr.val > 0 {
@@ -312,19 +444,17 @@ func StartLocalAsync(
             var od_n = 0usize
             var cid_n = 0usize
             if PrepareCrunBundle(cluster_dir, actor_id, ws, g_par_rf[0..rf_n], argv, extra_env, airgap, g_par_p5[0..512], &mut od_n, g_par_cid[0..128], &mut cid_n) {
-                let _ = fs.write_file(cid_path, g_par_cid[0..cid_n])
-                var launch: [8]str
-                launch[0] = "-c"
-                launch[1] = "(/usr/bin/crun run -b \"$1\" \"$2\" >\"$3\" 2>&1 || /usr/bin/crun --cgroup-manager=disabled run -b \"$1\" \"$2-ncg\" >\"$3\" 2>&1; printf \"%d\" $? >\"$4.tmp\" && (/usr/bin/mv \"$4.tmp\" \"$4\" 2>/dev/null || /bin/mv \"$4.tmp\" \"$4\")) </dev/null >/dev/null 2>&1 & printf \"%d\" $! >\"$5\""
-                launch[2] = "_"
-                launch[3] = str.from_bytes(g_par_p5[0..od_n])
-                launch[4] = str.from_bytes(g_par_cid[0..cid_n])
-                launch[5] = out_path
-                launch[6] = rc_path
-                launch[7] = pid_path
-                var n = 0usize
-                let rc = proc.run("/bin/sh", launch[0..8], b"", g_par_out[0..4096], &mut n, 5000) ?? -1i32
-                return rc == 0
+                return par_start_crun_direct(
+                    str.from_bytes(g_par_p5[0..od_n]),
+                    str.from_bytes(g_par_cid[0..cid_n]),
+                    ws,
+                    out_path,
+                    pid_path,
+                    cid_path,
+                    bundle_path,
+                    ncg_path,
+                    false,
+                )
             }
         }
         return false
@@ -401,6 +531,26 @@ func StartLocalAsync(
     return true
 }
 
+// ReadLocalAsyncLiveOut reads in-progress stdout/stderr written by any running
+// proc.start-backed step (local, oci, gvisor, vm, cells CLI) for live SSE log streaming.
+func ReadLocalAsyncLiveOut(
+    cluster_dir: str,
+    actor_id: []u8,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> bool uses /fs:ro {
+    *out_len = 0
+    let base = actor_base_dir(cluster_dir, actor_id, g_par_p6[0..512])
+    let out_path = par_path(base, ".job.out", g_par_p2[0..512])
+    if !fs.exists(out_path) { return false }
+    let on = read_file_bytes(out_path, out_buf)
+    if on > 0 {
+        *out_len = on as usize
+        return true
+    }
+    return false
+}
+
 func PollLocalAsync(
     cluster_dir: str,
     actor_id: []u8,
@@ -408,7 +558,7 @@ func PollLocalAsync(
     mut rc_out: &mut i32,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /clock:ro {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro {
     *done_out = false
     *rc_out = 0
     *out_len = 0
@@ -419,6 +569,10 @@ func PollLocalAsync(
     let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])
     var zreq_b: [512]u8
     let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
+    var bnd_b: [512]u8
+    let bundle_path = par_path(base, ".job.bundle", bnd_b[0..512])
+    var ncg_b: [512]u8
+    let ncg_path = par_path(base, ".job.ncg", ncg_b[0..512])
     if fs.exists(zreq_path) {
         var zb: [32]u8
         let zn = read_file_bytes(zreq_path, zb[0..32])
@@ -431,6 +585,7 @@ func PollLocalAsync(
                     return false
                 }
                 if *done_out {
+                    StopActorEgressSocket(actor_id)
                     fs.unlink(zreq_path)
                     var rb: [32]u8
                     let _ = fs.write_file(rc_path, fmt_i64(*rc_out as i64, rb[0..32]))
@@ -454,7 +609,7 @@ func PollLocalAsync(
         *done_out = true
         return true
     }
-    if !fs.exists(cid_path) && fs.exists(pid_path) {
+    if fs.exists(pid_path) {
         var pb: [32]u8
         let pn = read_file_bytes(pid_path, pb[0..32])
         if pn > 0 {
@@ -463,10 +618,41 @@ func PollLocalAsync(
                 var ec = 0i32
                 let wr = proc.wait_nb(pid, &mut ec)
                 if wr.err != 0 {
-                    // Already reaped or gone; treat as completed error only if no rc file.
                     return false
                 }
                 if wr.val {
+                    // Direct proc.start rootless crun cgroup fallback (zero /bin/sh).
+                    if ec != 0 && fs.exists(bundle_path) && !fs.exists(ncg_path) && fs.exists(out_path) {
+                        let on = read_file_bytes(out_path, g_par_out[0..4096])
+                        if on > 0 && BytesHasSub(g_par_out[0..on as usize], b"cgroup") {
+                            var bd_b: [512]u8
+                            let bd_n = read_file_bytes(bundle_path, bd_b[0..512])
+                            var cd_b: [144]u8
+                            let cd_n = read_file_bytes(cid_path, cd_b[0..128])
+                            if bd_n > 0 && cd_n > 0 {
+                                var cp = cd_n as usize
+                                cp = cp + c_copy(cd_b[cp..144], b"-ncg")
+                                var ws_b: [512]u8
+                                let ws = actor_workspace_path(cluster_dir, actor_id, ws_b[0..512])
+                                fs.unlink(out_path)
+                                if par_start_crun_direct(
+                                    str.from_bytes(bd_b[0..bd_n as usize]),
+                                    str.from_bytes(cd_b[0..cp]),
+                                    ws,
+                                    out_path,
+                                    pid_path,
+                                    cid_path,
+                                    bundle_path,
+                                    ncg_path,
+                                    true,
+                                ) {
+                                    *done_out = false
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    StopActorEgressSocket(actor_id)
                     var rb: [32]u8
                     let _ = fs.write_file(rc_path, fmt_i64(ec as i64, rb[0..32]))
                     fs.unlink(pid_path)
@@ -491,6 +677,12 @@ func KillLocalAsync(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec, /
     let cid_path = par_path(base, ".job.cid", g_par_p4[0..512])
     var zreq_b: [512]u8
     let zreq_path = par_path(base, ".job.zreq", zreq_b[0..512])
+    var bnd_b: [512]u8
+    let bundle_path = par_path(base, ".job.bundle", bnd_b[0..512])
+    var ncg_b: [512]u8
+    let ncg_path = par_path(base, ".job.ncg", ncg_b[0..512])
+    var rsc_b: [512]u8
+    let runsc_path = par_path(base, ".job.runsc", rsc_b[0..512])
 
     if fs.exists(zreq_path) {
         var zb: [32]u8
@@ -509,34 +701,59 @@ func KillLocalAsync(cluster_dir: str, actor_id: []u8) uses /fs:rw, /proc:exec, /
         let cn = read_file_bytes(cid_path, cb[0..128])
         if cn > 0 {
             let cid = str.from_bytes(cb[0..cn as usize])
-            var kargs: [3]str
-            kargs[0] = "kill"
-            kargs[1] = cid
-            kargs[2] = "KILL"
             var n = 0usize
-            let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
-            kargs[0] = "delete"
-            kargs[1] = "-f"
-            kargs[2] = cid
-            let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
-            // Also clean up fallback -ncg cid if used.
-            var cp = cn as usize
-            let _ = c_copy(cb[cp..144], b"-ncg")
-            let cid2 = str.from_bytes(cb[0..cp + 4])
-            kargs[2] = cid2
-            let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
+            if fs.exists(runsc_path) {
+                var rbin_b: [256]u8
+                let rbn = read_file_bytes(runsc_path, rbin_b[0..256])
+                if rbn > 0 {
+                    let rbin = str.from_bytes(rbin_b[0..rbn as usize])
+                    var rk: [4]str
+                    rk[0] = "--rootless"; rk[1] = "kill"; rk[2] = cid; rk[3] = "KILL"
+                    let _ = proc.run(rbin, rk[0..4], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
+                    rk[1] = "delete"; rk[2] = "-f"; rk[3] = cid
+                    let _ = proc.run(rbin, rk[0..4], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
+                }
+            } else {
+                var kargs: [3]str
+                kargs[0] = "kill"
+                kargs[1] = cid
+                kargs[2] = "KILL"
+                let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
+                kargs[0] = "delete"
+                kargs[1] = "-f"
+                kargs[2] = cid
+                let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
+                var cp = cn as usize
+                let _ = c_copy(cb[cp..144], b"-ncg")
+                let cid2 = str.from_bytes(cb[0..cp + 4])
+                kargs[2] = cid2
+                let _ = proc.run("/usr/bin/crun", kargs[0..3], b"", g_par_out[0..4096], &mut n, 3000) ?? -1i32
+            }
         }
         fs.unlink(cid_path)
+        fs.unlink(bundle_path)
+        fs.unlink(ncg_path)
+        fs.unlink(runsc_path)
     }
-    if !fs.exists(cid_path) && fs.exists(pid_path) {
+    if fs.exists(pid_path) {
         var pb: [32]u8
         let pn = read_file_bytes(pid_path, pb[0..32])
         if pn > 0 {
             let pid = parse_i64(pb[0..pn as usize]) as i32
             if pid > 0 {
-                let _ = proc.kill(pid, 9i32)
+                // Graceful SIGTERM first so cells CLI can cleanly terminate child QEMU microVMs.
+                let _ = proc.kill(pid, 15i32)
                 var ec = 0i32
-                let _ = proc.wait_nb(pid, &mut ec)
+                var reaped = false
+                for _ in 0usize..20 {
+                    let wr = proc.wait_nb(pid, &mut ec)
+                    if wr.err != 0 || wr.val { reaped = true; break }
+                    WaitPollMs(10u32)
+                }
+                if !reaped {
+                    let _ = proc.kill(pid, 9i32)
+                    let _ = proc.wait_nb(pid, &mut ec)
+                }
             }
         }
         fs.unlink(pid_path)
@@ -685,6 +902,8 @@ func terminate_branch_actor(cluster_dir: str, t: &mut Tables, actor_id: []u8, no
         else { KillLocalAsync(cluster_dir, actor_id) }
     }
     if !remote {
+        StopActorEgressSocket(actor_id)
+        LeaseRevokeWithTable(t, actor_id, (clock.wall_ns() / 1000000u64) as i64)
         EvictActorWorkspace(cluster_dir, actor_id)
     }
     GpuUnbindStepActor(actor_id)
@@ -709,7 +928,7 @@ func ExecuteClusterRaceWithSecrets(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     *winner_step_idx = -1
     *out_len = 0
     var node_idxs: [16]usize
@@ -767,6 +986,23 @@ func ExecuteClusterRaceWithSecrets(
         if is_rem[b] {
             ok = StartRemoteAsync(cluster_dir, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..cp], eff_iso, b"", true, ckpt[0..64], args[0..ac])
         } else {
+            var lnames: [8]str
+            var lnc = 0usize
+            for li in 0usize..job.SecretCount {
+                if lnc < 8 && job.SecretLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(job.Secrets[li][0..job.SecretLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            for li in 0usize..stp.NsFactotumCount {
+                if lnc < 8 && stp.NsFactotumLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(stp.NsFactotum[li][0..stp.NsFactotumLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            if lnc > 0 {
+                let _ = LeaseCreate(cluster_dir, child_ids[b][0..cp], lnames[0..lnc], 600000i64, now_ms)
+            }
             ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], sec_envs)
         }
         if !ok { done[b] = true }
@@ -781,6 +1017,7 @@ func ExecuteClusterRaceWithSecrets(
             any_alive = true
             if !is_rem[b] {
                 let _ = ServiceActorEgressSpool(cluster_dir, t, child_ids[b][0..child_lens[b]])
+                let _ = LeasePumpAll(t, (clock.wall_ns() / 1000000u64) as i64)
             }
             var b_done = false
             var b_rc = 0i32
@@ -819,7 +1056,10 @@ func ExecuteClusterRaceWithSecrets(
                         let _ = MergeCheckpointIntoActor(cluster_dir, base_actor_id, wdig[0..64])
                         let barow = FindRowByKey(t.Actors, base_actor_id)
                         if barow >= 0 {
+                            var rnb: [32]u8
                             let _ = storage.TblSetCell(barow, 5, wdig[0..64])
+                            let arev = next_rev(t)
+                            let _ = storage.TblSetCell(barow, 7, fmt_u64(arev, rnb[0..32]))
                         }
                     }
                     RecordWatchEvent(t, b"RACE_WON", b"Actor", child_ids[b][0..child_lens[b]], job.Steps[wni].ID[0..job.Steps[wni].IDLen])
@@ -863,7 +1103,7 @@ func ExecuteClusterRace(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var empty_s: [1]str
     return ExecuteClusterRaceWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], now_ms, winner_step_idx, out_buf, out_len, total_cost)
 }
@@ -881,7 +1121,7 @@ func ExecuteClusterWaveWithSecrets(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var bcnt = ready_idxs.len
     if bcnt > 16 { bcnt = 16 }
     var child_ids: [16][128]u8
@@ -927,6 +1167,23 @@ func ExecuteClusterWaveWithSecrets(
         if is_rem[b] {
             ok = StartRemoteAsync(cluster_dir, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..cp], eff_iso, b"", true, ckpt[0..64], args[0..ac])
         } else {
+            var lnames: [8]str
+            var lnc = 0usize
+            for li in 0usize..job.SecretCount {
+                if lnc < 8 && job.SecretLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(job.Secrets[li][0..job.SecretLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            for li in 0usize..stp.NsFactotumCount {
+                if lnc < 8 && stp.NsFactotumLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(stp.NsFactotum[li][0..stp.NsFactotumLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            if lnc > 0 {
+                let _ = LeaseCreate(cluster_dir, child_ids[b][0..cp], lnames[0..lnc], 600000i64, now_ms)
+            }
             ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], sec_envs)
         }
         if !ok { done[b] = true }
@@ -940,6 +1197,7 @@ func ExecuteClusterWaveWithSecrets(
             any_alive = true
             if !is_rem[b] {
                 let _ = ServiceActorEgressSpool(cluster_dir, t, child_ids[b][0..child_lens[b]])
+                let _ = LeasePumpAll(t, (clock.wall_ns() / 1000000u64) as i64)
             }
             var b_done = false
             var b_rc = 0i32
@@ -992,7 +1250,10 @@ func ExecuteClusterWaveWithSecrets(
         if nbn == 64 {
             let barow = FindRowByKey(t.Actors, base_actor_id)
             if barow >= 0 {
+                var rnb: [32]u8
                 let _ = storage.TblSetCell(barow, 5, new_base_dig[0..64])
+                let arev = next_rev(t)
+                let _ = storage.TblSetCell(barow, 7, fmt_u64(arev, rnb[0..32]))
             }
         }
     }
@@ -1022,7 +1283,7 @@ func ExecuteClusterWave(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var empty_s: [1]str
     return ExecuteClusterWaveWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], ready_idxs, now_ms, out_lens, total_cost)
 }

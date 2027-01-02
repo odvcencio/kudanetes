@@ -16,22 +16,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Bootstrap Kuda compiler
+      - name: Install Kuda 0.25.0 compiler
         run: |
-          mkdir -p "$HOME/.local/bin" /tmp/kuda-seed
-          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.23.0/kuda-selfhost-linux-amd64.tar.gz \
-            | tar -xz -C /tmp/kuda-seed
-          SEED="$(find /tmp/kuda-seed -type f -name kuda -perm -u+x | head -n1)"
-          test -n "$SEED"
-          git clone --depth 1 https://github.com/odvcencio/kuda.git /tmp/kuda-src
-          (cd /tmp/kuda-src && KUDA_BIN="$SEED" "$SEED" run build.kd -- build)
-          install -m 0755 /tmp/kuda-src/dist/kuda "$HOME/.local/bin/kuda"
+          mkdir -p "$HOME/.local/bin" /tmp/kuda-bin
+          curl -fsSL https://github.com/odvcencio/kuda/releases/download/v0.25.0/kuda-selfhost-linux-amd64.tar.gz \
+            | tar -xz -C /tmp/kuda-bin
+          BIN="$(find /tmp/kuda-bin -type f -name kuda -perm -u+x | head -n1)"
+          test -n "$BIN"
+          install -m 0755 "$BIN" "$HOME/.local/bin/kuda"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build and install Cells v0.9.0 dataplane
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          git clone --depth 1 --branch v0.9.0 https://github.com/odvcencio/cells.git /tmp/cells-src
+          (cd /tmp/cells-src && KUDA_BIN="$HOME/.local/bin/kuda" "$HOME/.local/bin/kuda" run build.kd -- build)
+          install -m 0755 /tmp/cells-src/dist/cells* "$HOME/.local/bin/"
 
       - name: Fetch Kuda dependencies
         run: |
-          kuda get github.com/odvcencio/deltadb@v0.8.0 --git
-          kuda get github.com/odvcencio/shimu@v0.8.1 --git
+          kuda get github.com/odvcencio/deltadb@v0.9.0 --git
+          kuda get github.com/odvcencio/shimu@v0.11.0 --git
 
       - name: Verify formal invariants, build, test, e2e, release, and check zero Go/sh/py
         run: |

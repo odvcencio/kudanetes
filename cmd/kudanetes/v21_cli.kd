@@ -588,7 +588,7 @@ func v21_cli_vol(argc: usize, cdir: str, server_addr: str, token: str, now_ms: i
     return 2
 }
 
-func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i32 uses /fs:rw, /net:rw, /net/udp:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
     if argc < 3 { eprintln("usage: k8d svc-mesh <register|list|call|rm> ..."); return 2 }
     let op = os.argv(2)
     var dir = cdir
@@ -596,7 +596,10 @@ func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i3
     var tok = token
     var name = ""
     var kind = "http"
+    var kind_set = false
     var target = ""
+    var mesh_peer = ""
+    var peer_pk = ""
     var peer = ""
     var allow_cn = ""
     var data = ""
@@ -610,14 +613,31 @@ func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i3
         if a == "--local" || a == "--no-mtls" { i = i + 1; continue }
         if (a == "--ca" || a == "--cert" || a == "--key") && i + 1 < argc { i = i + 2; continue }
         if a == "--name" && i + 1 < argc { name = os.argv(i + 1); i = i + 2; continue }
-        if a == "--kind" && i + 1 < argc { kind = os.argv(i + 1); i = i + 2; continue }
+        if a == "--kind" && i + 1 < argc { kind = os.argv(i + 1); kind_set = true; i = i + 2; continue }
         if a == "--target" && i + 1 < argc { target = os.argv(i + 1); i = i + 2; continue }
+        if a == "--mesh-peer" && i + 1 < argc { mesh_peer = os.argv(i + 1); i = i + 2; continue }
+        if a == "--peer-pk" && i + 1 < argc { peer_pk = os.argv(i + 1); i = i + 2; continue }
         if a == "--peer" && i + 1 < argc { peer = os.argv(i + 1); i = i + 2; continue }
         if a == "--allow-cn" && i + 1 < argc { allow_cn = os.argv(i + 1); i = i + 2; continue }
         if a == "--data" && i + 1 < argc { data = os.argv(i + 1); i = i + 2; continue }
         if a == "--require-mtls" { req_mtls = true; i = i + 1; continue }
         if name.len == 0 { name = a }
         i = i + 1
+    }
+    if mesh_peer.len > 0 {
+        if target.len == 0 { target = mesh_peer }
+        if !kind_set { kind = "mesh" }
+    }
+    var peer_pk_bytes = peer_pk.as_bytes()
+    if peer_pk.len > 0 && peer_pk.len < 512 && fs.exists(peer_pk) {
+        let pk_rn = v21_read_file_all(peer_pk, g_v21_cli_file[0..g_v21_cli_file.len])
+        if pk_rn > 0 {
+            var s = 0usize
+            var e = pk_rn as usize
+            while s < e && (g_v21_cli_file[s] == 32u8 || g_v21_cli_file[s] == 10u8 || g_v21_cli_file[s] == 13u8 || g_v21_cli_file[s] == 9u8) { s = s + 1 }
+            while e > s && (g_v21_cli_file[e - 1] == 32u8 || g_v21_cli_file[e - 1] == 10u8 || g_v21_cli_file[e - 1] == 13u8 || g_v21_cli_file[e - 1] == 9u8) { e = e - 1 }
+            peer_pk_bytes = g_v21_cli_file[s..e]
+        }
     }
     if srv.len > 0 {
         var st = 0i32
@@ -628,24 +648,32 @@ func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i3
             return 1
         }
         if op == "register" {
-            var bw = json.JsonInit(2048)
-            json.ObjBegin(&mut bw, g_v21_cli_body[0..2048])
-            json.Key(&mut bw, g_v21_cli_body[0..2048], b"name")
-            json.StrVal(&mut bw, g_v21_cli_body[0..2048], name.as_bytes())
-            json.Key(&mut bw, g_v21_cli_body[0..2048], b"kind")
-            json.StrVal(&mut bw, g_v21_cli_body[0..2048], kind.as_bytes())
-            json.Key(&mut bw, g_v21_cli_body[0..2048], b"target")
-            json.StrVal(&mut bw, g_v21_cli_body[0..2048], target.as_bytes())
-            if peer.len > 0 { json.Key(&mut bw, g_v21_cli_body[0..2048], b"peer_id"); json.StrVal(&mut bw, g_v21_cli_body[0..2048], peer.as_bytes()) }
-            json.Key(&mut bw, g_v21_cli_body[0..2048], b"require_mtls")
-            json.BoolVal(&mut bw, g_v21_cli_body[0..2048], req_mtls)
-            if allow_cn.len > 0 {
-                json.Key(&mut bw, g_v21_cli_body[0..2048], b"allowed_callers")
-                json.ArrBegin(&mut bw, g_v21_cli_body[0..2048])
-                json.StrVal(&mut bw, g_v21_cli_body[0..2048], allow_cn.as_bytes())
-                json.ArrEnd(&mut bw, g_v21_cli_body[0..2048])
+            var bw = json.JsonInit(8192)
+            json.ObjBegin(&mut bw, g_v21_cli_body[0..8192])
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"name")
+            json.StrVal(&mut bw, g_v21_cli_body[0..8192], name.as_bytes())
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"kind")
+            json.StrVal(&mut bw, g_v21_cli_body[0..8192], kind.as_bytes())
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"target")
+            json.StrVal(&mut bw, g_v21_cli_body[0..8192], target.as_bytes())
+            if mesh_peer.len > 0 {
+                json.Key(&mut bw, g_v21_cli_body[0..8192], b"mesh_peer")
+                json.StrVal(&mut bw, g_v21_cli_body[0..8192], mesh_peer.as_bytes())
             }
-            json.ObjEnd(&mut bw, g_v21_cli_body[0..2048])
+            if peer_pk_bytes.len > 0 {
+                json.Key(&mut bw, g_v21_cli_body[0..8192], b"peer_pk")
+                json.StrVal(&mut bw, g_v21_cli_body[0..8192], peer_pk_bytes)
+            }
+            if peer.len > 0 { json.Key(&mut bw, g_v21_cli_body[0..8192], b"peer_id"); json.StrVal(&mut bw, g_v21_cli_body[0..8192], peer.as_bytes()) }
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"require_mtls")
+            json.BoolVal(&mut bw, g_v21_cli_body[0..8192], req_mtls)
+            if allow_cn.len > 0 {
+                json.Key(&mut bw, g_v21_cli_body[0..8192], b"allowed_callers")
+                json.ArrBegin(&mut bw, g_v21_cli_body[0..8192])
+                json.StrVal(&mut bw, g_v21_cli_body[0..8192], allow_cn.as_bytes())
+                json.ArrEnd(&mut bw, g_v21_cli_body[0..8192])
+            }
+            json.ObjEnd(&mut bw, g_v21_cli_body[0..8192])
             let rn = cluster.HttpCallFollowRedirect(srv, b"POST", b"/api/v1/mesh/services", tok.as_bytes(), b"application/json", g_v21_cli_body[0..bw.pos], g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
             if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
             if st >= 200 && st < 300 { return 0 }
@@ -682,38 +710,52 @@ func v21_cli_svcmesh(argc: usize, cdir: str, server_addr: str, token: str) -> i3
         return 0
     }
     if op == "register" {
-        var bw = json.JsonInit(2048)
-        json.ObjBegin(&mut bw, g_v21_cli_body[0..2048])
-        json.Key(&mut bw, g_v21_cli_body[0..2048], b"name")
-        json.StrVal(&mut bw, g_v21_cli_body[0..2048], name.as_bytes())
-        json.Key(&mut bw, g_v21_cli_body[0..2048], b"kind")
-        json.StrVal(&mut bw, g_v21_cli_body[0..2048], kind.as_bytes())
-        json.Key(&mut bw, g_v21_cli_body[0..2048], b"target")
-        json.StrVal(&mut bw, g_v21_cli_body[0..2048], target.as_bytes())
-        if peer.len > 0 { json.Key(&mut bw, g_v21_cli_body[0..2048], b"peer_id"); json.StrVal(&mut bw, g_v21_cli_body[0..2048], peer.as_bytes()) }
-        json.Key(&mut bw, g_v21_cli_body[0..2048], b"require_mtls")
-        json.BoolVal(&mut bw, g_v21_cli_body[0..2048], req_mtls)
-        if allow_cn.len > 0 {
-            json.Key(&mut bw, g_v21_cli_body[0..2048], b"allowed_callers")
-            json.ArrBegin(&mut bw, g_v21_cli_body[0..2048])
-            json.StrVal(&mut bw, g_v21_cli_body[0..2048], allow_cn.as_bytes())
-            json.ArrEnd(&mut bw, g_v21_cli_body[0..2048])
+        var bw = json.JsonInit(8192)
+        json.ObjBegin(&mut bw, g_v21_cli_body[0..8192])
+        json.Key(&mut bw, g_v21_cli_body[0..8192], b"name")
+        json.StrVal(&mut bw, g_v21_cli_body[0..8192], name.as_bytes())
+        json.Key(&mut bw, g_v21_cli_body[0..8192], b"kind")
+        json.StrVal(&mut bw, g_v21_cli_body[0..8192], kind.as_bytes())
+        json.Key(&mut bw, g_v21_cli_body[0..8192], b"target")
+        json.StrVal(&mut bw, g_v21_cli_body[0..8192], target.as_bytes())
+        if mesh_peer.len > 0 {
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"mesh_peer")
+            json.StrVal(&mut bw, g_v21_cli_body[0..8192], mesh_peer.as_bytes())
         }
-        json.ObjEnd(&mut bw, g_v21_cli_body[0..2048])
+        if peer_pk_bytes.len > 0 {
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"peer_pk")
+            json.StrVal(&mut bw, g_v21_cli_body[0..8192], peer_pk_bytes)
+        }
+        if peer.len > 0 { json.Key(&mut bw, g_v21_cli_body[0..8192], b"peer_id"); json.StrVal(&mut bw, g_v21_cli_body[0..8192], peer.as_bytes()) }
+        json.Key(&mut bw, g_v21_cli_body[0..8192], b"require_mtls")
+        json.BoolVal(&mut bw, g_v21_cli_body[0..8192], req_mtls)
+        if allow_cn.len > 0 {
+            json.Key(&mut bw, g_v21_cli_body[0..8192], b"allowed_callers")
+            json.ArrBegin(&mut bw, g_v21_cli_body[0..8192])
+            json.StrVal(&mut bw, g_v21_cli_body[0..8192], allow_cn.as_bytes())
+            json.ArrEnd(&mut bw, g_v21_cli_body[0..8192])
+        }
+        json.ObjEnd(&mut bw, g_v21_cli_body[0..8192])
         if !cluster.SvcMeshRegisterJSON(dir, g_v21_cli_body[0..bw.pos]) { eprintln("svc-mesh register failed"); return 1 }
         println("{\"ok\":true}")
         return 0
     }
-    if op == "call" && srv.len > 0 {
-        var pb: [160]u8
-        var pp = 0usize
-        let p1 = b"/api/v1/mesh/call/"
-        for k in 0usize..p1.len { pb[pp] = p1[k]; pp = pp + 1 }
-        for k in 0usize..name.len { pb[pp] = name[k]; pp = pp + 1 }
-        var st = 0i32
-        let rn = cluster.HttpCallFollowRedirect(srv, b"POST", pb[0..pp], tok.as_bytes(), b"application/json", data.as_bytes(), g_v21_cli_out[0..g_v21_cli_out.len], &mut st)
-        if rn > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..rn])) }
-        if st >= 200 && st < 300 { return 0 }
+    if op == "call" {
+        let si_i = cluster.SvcMeshFind(name.as_bytes())
+        if si_i >= 0 {
+            let si = si_i as usize
+            if cluster.g_mesh_svcs[si].TargetKind == cluster.MESH_TARGET_MESH && cluster.g_mesh_svcs[si].PeerPkValid {
+                var olen = 0usize
+                let peer_a = str.from_bytes(cluster.g_mesh_svcs[si].Target[0..cluster.g_mesh_svcs[si].TargetLen])
+                var pk_cp: [1952]u8
+                for k in 0usize..cluster.MESH_PK_LEN { pk_cp[k] = cluster.g_mesh_svcs[si].PeerPk[k] }
+                let mrc = cluster.MeshCallService(dir, peer_a, pk_cp[0..cluster.MESH_PK_LEN], name.as_bytes(), data.as_bytes(), g_v21_cli_out[0..g_v21_cli_out.len], &mut olen)
+                if olen > 0 { println("{}", str.from_bytes(g_v21_cli_out[0..olen])) }
+                if mrc == 0 { return 0 }
+                return 1
+            }
+        }
+        eprintln("k8d svc-mesh call: service '{}' requires --server or kind=mesh", name)
         return 1
     }
     if op == "rm" {
@@ -887,7 +929,7 @@ func v21_cli_import(argc: usize, cdir: str, server_addr: str, token: str, now_ms
     return 0
 }
 
-func cmd_v21_dispatch(sub: str, argc: usize, cdir: str, server_addr: str, token: str, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+func cmd_v21_dispatch(sub: str, argc: usize, cdir: str, server_addr: str, token: str, now_ms: i64) -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     if sub == "fn" { return v21_cli_fn(argc, cdir, server_addr, token, now_ms) }
     if sub == "vol" { return v21_cli_vol(argc, cdir, server_addr, token, now_ms) }
     if sub == "svc-mesh" { return v21_cli_svcmesh(argc, cdir, server_addr, token) }

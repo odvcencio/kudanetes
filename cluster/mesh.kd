@@ -14,7 +14,16 @@ const (
     MESH_SK_LEN: usize = 4032
     MESH_KEY_FILE_LEN: usize = 5984
     MESH_PKT_CAP: usize = 8192
+    MAX_MESH_PEERS: usize = 16
 )
+
+struct MeshPeerSlot {
+    InUse: bool,
+    Pk: [1952]u8,
+    Fp: [64]u8,
+    HasSess: bool,
+    Sess: mesh.Session,
+}
 
 var g_mesh_id: mesh.Identity
 var g_mesh_peer_pk: [1952]u8
@@ -31,26 +40,34 @@ var g_mesh_addr: [128]u8
 var g_mesh_pk_hex: [4096]u8
 var g_mesh_p1: [512]u8
 var g_mesh_p2: [512]u8
+var g_mesh_sender_seq: u32 = 1u32
+
+var g_msrv_fd: i32 = -1i32
+var g_msrv_id: mesh.Identity
+var g_msrv_has_id: bool = false
+var g_msrv_addr: [128]u8
+var g_msrv_addr_len: usize = 0
+var g_msrv_peers: [16]MeshPeerSlot
+var g_msrv_resp_seq: u32 = 100u32
+var g_msrv_calls_ok: u64 = 0u64
+var g_msrv_replays_blocked: u64 = 0u64
+var g_msrv_rejected: u64 = 0u64
+var g_msrv_out: [8192]u8
 
 func mesh_key_dir(base_dir: str, mut dst: []mut u8) -> str {
-    var p = c_copy(dst, base_dir.as_bytes())
-    if p > 0 && dst[p - 1] == 47u8 { p = p - 1 }
-    p = p + c_copy(dst[p..dst.len], b"/.k8d")
-    return str.from_bytes(dst[0..p])
+    return DeriveK8dDir(base_dir, dst)
 }
 
 func mesh_key_path(base_dir: str, mut dst: []mut u8) -> str {
-    var p = c_copy(dst, base_dir.as_bytes())
-    if p > 0 && dst[p - 1] == 47u8 { p = p - 1 }
-    p = p + c_copy(dst[p..dst.len], b"/.k8d/mesh.key")
-    return str.from_bytes(dst[0..p])
+    var kd: [512]u8
+    let kdir = DeriveK8dDir(base_dir, kd[0..512])
+    return c_join(kdir, "mesh.key", dst)
 }
 
 func mesh_pub_path(base_dir: str, mut dst: []mut u8) -> str {
-    var p = c_copy(dst, base_dir.as_bytes())
-    if p > 0 && dst[p - 1] == 47u8 { p = p - 1 }
-    p = p + c_copy(dst[p..dst.len], b"/.k8d/mesh.pub")
-    return str.from_bytes(dst[0..p])
+    var kd: [512]u8
+    let kdir = DeriveK8dDir(base_dir, kd[0..512])
+    return c_join(kdir, "mesh.pub", dst)
 }
 
 func mesh_trim(raw: []u8) -> []u8 {
@@ -146,6 +163,10 @@ func WriteMeshStatusJSON(base_dir: str, mut dst: []mut u8) -> usize uses /fs:ro 
         fp_len = mesh.IdentityFingerprint(g_mesh_peer_pk[0..MESH_PK_LEN], fp[0..64])
         enabled = fp_len == 64
     }
+    var peer_cnt = 0u64
+    for i in 0usize..MAX_MESH_PEERS {
+        if g_msrv_peers[i].InUse { peer_cnt = peer_cnt + 1u64 }
+    }
     var w = json.JsonInit(dst.len)
     json.ObjBegin(&mut w, dst)
     json.Key(&mut w, dst, b"enabled")
@@ -154,9 +175,450 @@ func WriteMeshStatusJSON(base_dir: str, mut dst: []mut u8) -> usize uses /fs:ro 
     json.StrVal(&mut w, dst, fp[0..fp_len])
     json.Key(&mut w, dst, b"proto")
     json.StrVal(&mut w, dst, MESH_PROTO_NAME.as_bytes())
+    if g_msrv_fd >= 0 && g_msrv_addr_len > 0 {
+        json.Key(&mut w, dst, b"listen_addr")
+        json.StrVal(&mut w, dst, g_msrv_addr[0..g_msrv_addr_len])
+    }
+    json.Key(&mut w, dst, b"authorized_peers")
+    json.U64Val(&mut w, dst, peer_cnt)
+    json.Key(&mut w, dst, b"tunnel_calls_ok")
+    json.U64Val(&mut w, dst, g_msrv_calls_ok)
+    json.Key(&mut w, dst, b"replays_blocked")
+    json.U64Val(&mut w, dst, g_msrv_replays_blocked)
+    json.Key(&mut w, dst, b"rejected_packets")
+    json.U64Val(&mut w, dst, g_msrv_rejected)
     json.ObjEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
+}
+
+func SetServerMeshAddr(addr: str) {
+    g_msrv_addr_len = c_copy(g_msrv_addr[0..128], addr.as_bytes())
+}
+
+func ServerMeshAddr() -> str {
+    return str.from_bytes(g_msrv_addr[0..g_msrv_addr_len])
+}
+
+func MeshSrvResetPeers() {
+    for i in 0usize..MAX_MESH_PEERS {
+        g_msrv_peers[i].InUse = false
+        g_msrv_peers[i].HasSess = false
+        g_msrv_peers[i].Sess = mesh.Session.{}
+    }
+}
+
+func MeshSrvAddPeerPk(pk: []u8) -> bool {
+    if pk.len != MESH_PK_LEN { return false }
+    var fp: [64]u8
+    if mesh.IdentityFingerprint(pk, fp[0..64]) != 64 { return false }
+    for i in 0usize..MAX_MESH_PEERS {
+        if g_msrv_peers[i].InUse && c_eq(g_msrv_peers[i].Fp[0..64], fp[0..64]) {
+            return true
+        }
+    }
+    for i in 0usize..MAX_MESH_PEERS {
+        if !g_msrv_peers[i].InUse {
+            g_msrv_peers[i].InUse = true
+            let _ = c_copy(g_msrv_peers[i].Pk[0..MESH_PK_LEN], pk)
+            let _ = c_copy(g_msrv_peers[i].Fp[0..64], fp[0..64])
+            g_msrv_peers[i].HasSess = false
+            g_msrv_peers[i].Sess = mesh.Session.{}
+            return true
+        }
+    }
+    return false
+}
+
+// MeshSrvAddPeerPkHex authorizes a peer ML-DSA-65 public key passed strictly as a
+// 3904-char hex string (zero filesystem access; safe for untrusted HTTP inputs).
+func MeshSrvAddPeerPkHex(raw: str, mut fp_out: []mut u8, mut fp_len: &mut usize) -> bool {
+    *fp_len = 0
+    if raw.len == 0 { return false }
+    var pk: [1952]u8
+    let trimmed = mesh_trim(raw.as_bytes())
+    if trimmed.len != MESH_PK_LEN * 2 { return false }
+    let dr = hex.Decode(trimmed, pk[0..MESH_PK_LEN])
+    if dr.err != 0 || dr.val != MESH_PK_LEN { return false }
+    if !MeshSrvAddPeerPk(pk[0..MESH_PK_LEN]) { return false }
+    if fp_out.len >= 64 {
+        *fp_len = mesh.IdentityFingerprint(pk[0..MESH_PK_LEN], fp_out[0..64])
+    }
+    return true
+}
+
+// MeshSrvAddPeerPkHexOrFile authorizes a peer ML-DSA-65 public key passed either
+// as a 3904-char hex string or as a local CLI filesystem path to a .pub file.
+func MeshSrvAddPeerPkHexOrFile(raw: str, mut fp_out: []mut u8, mut fp_len: &mut usize) -> bool uses /fs:ro {
+    if MeshSrvAddPeerPkHex(raw, fp_out, fp_len) { return true }
+    if raw.len == 0 || !fs.exists(raw) { return false }
+    var pk: [1952]u8
+    if !MeshLoadPeerPub(raw, pk[0..MESH_PK_LEN]) { return false }
+    if !MeshSrvAddPeerPk(pk[0..MESH_PK_LEN]) { return false }
+    if fp_out.len >= 64 {
+        *fp_len = mesh.IdentityFingerprint(pk[0..MESH_PK_LEN], fp_out[0..64])
+    }
+    return true
+}
+
+func MeshSrvStart(cluster_dir: str, addr: str) -> bool uses /fs:rw, /net:rw, /net/udp:rw, /rand:ro {
+    if addr.len == 0 { return false }
+    MeshSrvStop()
+    if !MeshLoadIdentity(cluster_dir, &mut g_msrv_id) {
+        var fp: [64]u8
+        if MeshKeygen(cluster_dir, fp[0..64]) == 0 { return false }
+        if !MeshLoadIdentity(cluster_dir, &mut g_msrv_id) { return false }
+    }
+    let fd_r = mesh.UdpBind(addr)
+    if fd_r.err != 0 || fd_r.val < 0 {
+        zero_slice(g_msrv_id.Sk[0..MESH_SK_LEN])
+        g_msrv_has_id = false
+        return false
+    }
+    g_msrv_fd = fd_r.val
+    g_msrv_has_id = true
+    g_msrv_addr_len = c_copy(g_msrv_addr[0..128], addr.as_bytes())
+    return true
+}
+
+func MeshSrvListenFd() -> i32 {
+    return g_msrv_fd
+}
+
+func MeshSrvStop() uses /net:rw {
+    if g_msrv_fd >= 0 {
+        net.close(g_msrv_fd)
+        g_msrv_fd = -1i32
+    }
+    if g_msrv_has_id {
+        zero_slice(g_msrv_id.Sk[0..MESH_SK_LEN])
+        g_msrv_has_id = false
+    }
+    for i in 0usize..MAX_MESH_PEERS {
+        g_msrv_peers[i].HasSess = false
+        g_msrv_peers[i].Sess = mesh.Session.{}
+    }
+}
+
+func mesh_parse_svc_frame(plain: []u8, mut svc_out: []mut u8, mut svc_len: &mut usize, mut body_off: &mut usize) -> bool {
+    *svc_len = 0
+    *body_off = 0
+    if plain.len < 8 { return false }
+    if !c_eq(plain[0..7], b"K8MSVC\n") { return false }
+    var nl = -1i64
+    for i in 7usize..plain.len {
+        if plain[i] == 10u8 { nl = i as i64; break }
+    }
+    if nl <= 7 { return false }
+    *svc_len = c_copy(svc_out, plain[7..nl as usize])
+    *body_off = (nl as usize) + 1
+    return *svc_len > 0
+}
+
+func mesh_get_u32le(src: []u8, off: usize) -> u32 {
+    return (src[off] as u32) |
+        ((src[off + 1] as u32) << 8u32) |
+        ((src[off + 2] as u32) << 16u32) |
+        ((src[off + 3] as u32) << 24u32)
+}
+
+func mesh_dispatch_local_svc(
+    cluster_dir: str,
+    t: &mut Tables,
+    peer_fp: []u8,
+    svc_name: []u8,
+    body: []u8,
+    now_ms: i64,
+    mut resp_out: []mut u8,
+    mut resp_len: &mut usize,
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    *resp_len = 0
+    if c_eq(svc_name, b"_echo") || c_eq(svc_name, b"_ping") {
+        var p = c_copy(resp_out, b"pong:")
+        p = p + c_copy(resp_out[p..resp_out.len], body)
+        *resp_len = p
+        return true
+    }
+    let si_i = SvcMeshFind(svc_name)
+    if si_i < 0 {
+        *resp_len = c_copy(resp_out, b"mesh service not found")
+        return false
+    }
+    let si = si_i as usize
+    if !SvcMeshAclGate(&g_mesh_svcs[si], peer_fp, true, false) {
+        g_mesh_svcs[si].CallsDenied = g_mesh_svcs[si].CallsDenied + 1u64
+        let _ = SaveSvcMesh(cluster_dir)
+        *resp_len = c_copy(resp_out, b"forbidden: mesh peer fingerprint not authorized")
+        return false
+    }
+    if g_mesh_svcs[si].TargetKind == MESH_TARGET_FN {
+        var tgt_b: [192]u8
+        let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
+        var rev_b: [48]u8
+        var rev_n = 0usize
+        var cold = false
+        var dur_ms = 0i64
+        var olen = 0usize
+        let rc = FnInvoke(cluster_dir, t, tgt_b[0..tgt_n], b"POST", b"/", b"", b"", b"", body, now_ms, rev_b[0..48], &mut rev_n, &mut cold, &mut dur_ms, resp_out, &mut olen)
+        *resp_len = olen
+        if rc == 0 {
+            g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
+            let _ = SaveSvcMesh(cluster_dir)
+            return true
+        }
+        return false
+    }
+    if g_mesh_svcs[si].TargetKind == MESH_TARGET_HTTP {
+        var tgt_b: [192]u8
+        let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
+        let tgt_s = str.from_bytes(tgt_b[0..tgt_n])
+        let is_https = str.starts_with(tgt_s, "https://")
+        let is_http = str.starts_with(tgt_s, "http://")
+        var scheme_len = 0usize
+        if is_https { scheme_len = 8 }
+        else if is_http { scheme_len = 7 }
+        var sl = -1i64
+        for hi in scheme_len..tgt_n { if tgt_b[hi] == 47u8 { sl = hi as i64; break } }
+        var path_s: []u8 = b"/"
+        var auth_end = tgt_n
+        if sl > (scheme_len as i64) {
+            path_s = tgt_b[sl as usize..tgt_n]
+            auth_end = sl as usize
+        }
+        var dial_addr = str.from_bytes(tgt_b[scheme_len..auth_end])
+        if is_https { dial_addr = str.from_bytes(tgt_b[0..auth_end]) }
+        var hst = 0i32
+        let hrn = HttpCallWithHeadersTimeout(dial_addr, b"POST", path_s, b"", b"application/json", b"", body, resp_out, &mut hst, 10000u32)
+        *resp_len = hrn
+        if hst >= 200 && hst < 300 {
+            g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
+            let _ = SaveSvcMesh(cluster_dir)
+            return true
+        }
+        return false
+    }
+    *resp_len = c_copy(resp_out, b"unsupported local mesh target kind")
+    return false
+}
+
+// MeshSrvStep drains up to 8 pending PQ UDP packets non-blockingly inside ServeHTTP's
+// unified net.poll() event loop. Enforces ML-DSA-65 peer authentication and proved
+// 64-packet ReplayWindow protection before dispatching tunneled service calls.
+func MeshSrvStep(cluster_dir: str, t: &mut Tables, now_ms: i64) -> usize uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    if g_msrv_fd < 0 || !g_msrv_has_id { return 0 }
+    var handled = 0usize
+    for _iter in 0usize..8 {
+        let rn = mesh.UdpRecvPacket(g_msrv_fd, g_mesh_rx[0..MESH_PKT_CAP], g_mesh_addr[0..128], 0u32)
+        if rn.err != 0 || rn.val == 0 { break }
+        let pkt = g_mesh_rx[0..rn.val]
+        var addr_len = 0usize
+        while addr_len < g_mesh_addr.len && g_mesh_addr[addr_len] != 0u8 { addr_len = addr_len + 1 }
+        let peer_addr = str.from_bytes(g_mesh_addr[0..addr_len])
+
+        if pkt[0] == mesh.PKT_INIT {
+            var matched = false
+            for p in 0usize..MAX_MESH_PEERS {
+                if !g_msrv_peers[p].InUse { continue }
+                g_mesh_next_sess = mesh.Session.{}
+                g_msrv_resp_seq = g_msrv_resp_seq + 1u32
+                let hr = mesh.RespondHandshake(
+                    &g_msrv_id,
+                    g_msrv_peers[p].Pk[0..MESH_PK_LEN],
+                    pkt,
+                    g_msrv_resp_seq,
+                    &mut g_mesh_next_sess,
+                    g_mesh_resp_pkt[0..MESH_PKT_CAP],
+                )
+                if hr.err == 0 && hr.val > 0 {
+                    g_msrv_peers[p].Sess = g_mesh_next_sess
+                    g_mesh_next_sess = mesh.Session.{}
+                    g_msrv_peers[p].HasSess = true
+                    let _ = mesh.UdpSendPacket(g_msrv_fd, peer_addr, g_mesh_resp_pkt[0..hr.val])
+                    matched = true
+                    handled = handled + 1
+                    break
+                }
+            }
+            if !matched {
+                g_msrv_rejected = g_msrv_rejected + 1u64
+            }
+            continue
+        }
+
+        if pkt[0] == mesh.PKT_DATA && pkt.len >= mesh.MESH_HDR_LEN + mesh.MESH_TAG_LEN {
+            let sid = mesh_get_u32le(pkt, 1)
+            var matched_slot = -1i32
+            for p in 0usize..MAX_MESH_PEERS {
+                if g_msrv_peers[p].InUse && g_msrv_peers[p].HasSess && g_msrv_peers[p].Sess.SessionId == sid {
+                    matched_slot = p as i32
+                    break
+                }
+            }
+            if matched_slot < 0 {
+                g_msrv_rejected = g_msrv_rejected + 1u64
+                continue
+            }
+            let ps = matched_slot as usize
+            let opr = mesh.OpenPacket(&mut g_msrv_peers[ps].Sess, pkt, g_mesh_plain[0..MESH_PKT_CAP])
+            if opr.err != 0 {
+                if opr.err == mesh.MESH_EREPLAY {
+                    g_msrv_replays_blocked = g_msrv_replays_blocked + 1u64
+                } else {
+                    g_msrv_rejected = g_msrv_rejected + 1u64
+                }
+                continue
+            }
+            let plain = g_mesh_plain[0..opr.val]
+            var svc_b: [64]u8
+            var svc_n = 0usize
+            var body_off = 0usize
+            var out_len = 0usize
+            if mesh_parse_svc_frame(plain, svc_b[0..64], &mut svc_n, &mut body_off) {
+                var body: []u8 = b""
+                if body_off < plain.len { body = plain[body_off..plain.len] }
+                var fp_copy: [64]u8
+                let _ = c_copy(fp_copy[0..64], g_msrv_peers[ps].Fp[0..64])
+                var rlen = 0usize
+                let ok = mesh_dispatch_local_svc(cluster_dir, t, fp_copy[0..64], svc_b[0..svc_n], body, now_ms, g_msrv_out[0..MESH_TUNNEL_MAX_PAYLOAD], &mut rlen)
+                if ok {
+                    out_len = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"K8MOK\n")
+                    g_msrv_calls_ok = g_msrv_calls_ok + 1u64
+                } else {
+                    out_len = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"K8MERR\n")
+                }
+                var max_cp = MESH_TUNNEL_MAX_PAYLOAD
+                if out_len + rlen > max_cp {
+                    if max_cp > out_len { rlen = max_cp - out_len } else { rlen = 0 }
+                }
+                out_len = out_len + c_copy(g_mesh_payload[out_len..MESH_PKT_CAP], g_msrv_out[0..rlen])
+            } else {
+                out_len = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"pong:")
+                var cp_n = plain.len
+                if out_len + cp_n > MESH_TUNNEL_MAX_PAYLOAD { cp_n = MESH_TUNNEL_MAX_PAYLOAD - out_len }
+                out_len = out_len + c_copy(g_mesh_payload[out_len..MESH_PKT_CAP], plain[0..cp_n])
+            }
+            let sr = mesh.SealPacket(&mut g_msrv_peers[ps].Sess, g_mesh_payload[0..out_len], g_mesh_tx[0..MESH_PKT_CAP])
+            if sr.err == 0 && sr.val > 0 {
+                let _ = mesh.UdpSendPacket(g_msrv_fd, peer_addr, g_mesh_tx[0..sr.val])
+                handled = handled + 1
+            }
+            continue
+        }
+        g_msrv_rejected = g_msrv_rejected + 1u64
+    }
+    return handled
+}
+
+// MeshCallService tunnels an authenticated service request to peer_addr over Hybrid PQ UDP
+// (X25519 + ML-KEM-768 + ML-DSA-65 + ChaCha20-Poly1305 + proved ReplayWindow), requiring
+// exact ML-DSA-65 peer public key verification and bounded payload framing.
+func MeshCallService(
+    base_dir: str,
+    peer_addr: str,
+    peer_pk: []u8,
+    svc_name: []u8,
+    req_body: []u8,
+    mut resp_out: []mut u8,
+    mut resp_len: &mut usize,
+) -> i32 uses /fs:ro, /net:rw, /net/udp:rw, /clock:ro, /rand:ro {
+    *resp_len = 0
+    if peer_addr.len == 0 || peer_pk.len != MESH_PK_LEN || svc_name.len == 0 {
+        *resp_len = c_copy(resp_out, b"invalid mesh target or peer public key")
+        return -1
+    }
+    let frame_need = 7 + svc_name.len + 1 + req_body.len
+    if frame_need > MESH_TUNNEL_MAX_PAYLOAD {
+        *resp_len = c_copy(resp_out, b"mesh request payload exceeds tunnel MTU")
+        return -2
+    }
+    if !MeshLoadIdentity(base_dir, &mut g_mesh_id) {
+        *resp_len = c_copy(resp_out, b"missing local mesh identity (run `k8d mesh keygen`)")
+        return -3
+    }
+    var bind_addr = "0.0.0.0:0"
+    if str.starts_with(peer_addr, "127.") || str.starts_with(peer_addr, "localhost:") {
+        bind_addr = "127.0.0.1:0"
+    }
+    let fd_r = mesh.UdpBind(bind_addr)
+    if fd_r.err != 0 || fd_r.val < 0 {
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+        *resp_len = c_copy(resp_out, b"mesh UDP bind failed")
+        return -4
+    }
+    let fd = fd_r.val
+    defer {
+        net.close(fd)
+        zero_slice(g_mesh_id.Sk[0..MESH_SK_LEN])
+    }
+
+    g_mesh_hs = mesh.Handshake.{}
+    g_mesh_sess = mesh.Session.{}
+    g_mesh_sender_seq = g_mesh_sender_seq + 1u32
+    let sid = g_mesh_sender_seq ^ ((clock.mono_ns() & 0xffffu64) as u32)
+    var eff_sid = sid
+    if eff_sid == 0u32 { eff_sid = 1u32 }
+
+    let init_r = mesh.BuildHandshakeInit(&g_mesh_id, peer_pk, eff_sid, &mut g_mesh_hs, g_mesh_init_pkt[0..MESH_PKT_CAP])
+    if init_r.err != 0 || init_r.val == 0 {
+        *resp_len = c_copy(resp_out, b"mesh PQ handshake init failed")
+        return -4
+    }
+    let send_init = mesh.UdpSendPacket(fd, peer_addr, g_mesh_init_pkt[0..init_r.val])
+    if send_init.err != 0 {
+        *resp_len = c_copy(resp_out, b"mesh UDP send init failed")
+        return -4
+    }
+    let recv_resp = mesh.UdpRecvPacket(fd, g_mesh_resp_pkt[0..MESH_PKT_CAP], g_mesh_addr[0..128], 5000u32)
+    if recv_resp.err != 0 || recv_resp.val == 0 {
+        *resp_len = c_copy(resp_out, b"mesh handshake timeout or peer unreachable")
+        return -4
+    }
+    let cr = mesh.CompleteHandshake(&mut g_mesh_hs, g_mesh_resp_pkt[0..recv_resp.val], &mut g_mesh_sess)
+    if cr.err != 0 {
+        *resp_len = c_copy(resp_out, b"mesh PQ handshake authentication failed")
+        return -5
+    }
+
+    var fp = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"K8MSVC\n")
+    fp = fp + c_copy(g_mesh_payload[fp..MESH_PKT_CAP], svc_name)
+    g_mesh_payload[fp] = 10u8; fp = fp + 1
+    fp = fp + c_copy(g_mesh_payload[fp..MESH_PKT_CAP], req_body)
+
+    if !SvcMeshPqPeerGate(true, peer_pk.len, g_mesh_sess.Established, g_mesh_sess.RecvWin.MaxSeq, 1u64, false, fp, MESH_TUNNEL_MAX_PAYLOAD) {
+        *resp_len = c_copy(resp_out, b"mesh peer gate rejected request")
+        return -5
+    }
+    let sr = mesh.SealPacket(&mut g_mesh_sess, g_mesh_payload[0..fp], g_mesh_tx[0..MESH_PKT_CAP])
+    if sr.err != 0 || sr.val == 0 {
+        *resp_len = c_copy(resp_out, b"mesh AEAD seal failed")
+        return -4
+    }
+    let sp = mesh.UdpSendPacket(fd, peer_addr, g_mesh_tx[0..sr.val])
+    if sp.err != 0 {
+        *resp_len = c_copy(resp_out, b"mesh UDP send data failed")
+        return -4
+    }
+    let rp = mesh.UdpRecvPacket(fd, g_mesh_rx[0..MESH_PKT_CAP], g_mesh_addr[0..128], 5000u32)
+    if rp.err != 0 || rp.val == 0 {
+        *resp_len = c_copy(resp_out, b"mesh reply timeout")
+        return -4
+    }
+    let opr = mesh.OpenPacket(&mut g_mesh_sess, g_mesh_rx[0..rp.val], g_mesh_plain[0..MESH_PKT_CAP])
+    if opr.err != 0 {
+        *resp_len = c_copy(resp_out, b"mesh reply AEAD/replay verification failed")
+        return -5
+    }
+    let reply = g_mesh_plain[0..opr.val]
+    if reply.len >= 6 && c_eq(reply[0..6], b"K8MOK\n") {
+        *resp_len = c_copy(resp_out, reply[6..reply.len])
+        return 0
+    }
+    if reply.len >= 7 && c_eq(reply[0..7], b"K8MERR\n") {
+        *resp_len = c_copy(resp_out, reply[7..reply.len])
+        return -6
+    }
+    *resp_len = c_copy(resp_out, reply)
+    return 0
 }
 
 // MeshListen binds a UDP socket, authenticates peers with ML-DSA-65, decrypts
@@ -222,8 +684,20 @@ func MeshListen(
         if !has_sess { continue }
         let opr = mesh.OpenPacket(&mut g_mesh_sess, pkt, g_mesh_plain[0..MESH_PKT_CAP])
         if opr.err != 0 { continue }
-        var p = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"pong:")
-        p = p + c_copy(g_mesh_payload[p..MESH_PKT_CAP], g_mesh_plain[0..opr.val])
+        let plain = g_mesh_plain[0..opr.val]
+        var svc_b: [64]u8
+        var svc_n = 0usize
+        var body_off = 0usize
+        var p = 0usize
+        if mesh_parse_svc_frame(plain, svc_b[0..64], &mut svc_n, &mut body_off) {
+            p = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"K8MOK\npong:")
+            if body_off < plain.len {
+                p = p + c_copy(g_mesh_payload[p..MESH_PKT_CAP], plain[body_off..plain.len])
+            }
+        } else {
+            p = c_copy(g_mesh_payload[0..MESH_PKT_CAP], b"pong:")
+            p = p + c_copy(g_mesh_payload[p..MESH_PKT_CAP], plain)
+        }
         let sr = mesh.SealPacket(&mut g_mesh_sess, g_mesh_payload[0..p], g_mesh_tx[0..MESH_PKT_CAP])
         if sr.err == 0 && sr.val > 0 {
             let _ = mesh.UdpSendPacket(fd, peer_addr, g_mesh_tx[0..sr.val])

@@ -18,7 +18,7 @@ var g_ut_hs: mesh.Handshake
 var g_ut_sess_a: mesh.Session
 var g_ut_sess_b: mesh.Session
 
-func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var out: [512]u8
     let crc = cluster.SelfCheck(out[0..512])
     if crc != 0 { return 100 + crc }
@@ -119,7 +119,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let ml = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", 1000i64, mcp_resp[0..32768])
     if ml == 0 || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_submit_job") || !cluster.BytesHasSub(mcp_resp[0..ml], b"k8d_gateway_egress") { return 731 }
     let mc = cluster.HandleMCPRequest("/tmp", &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_status\",\"arguments\":{}}}", 1000i64, mcp_resp[0..32768])
-    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.8.0") { return 732 }
+    if mc == 0 || !cluster.BytesHasSub(mcp_resp[0..mc], b"deltadb-v0.9.0") { return 732 }
 
     // v0.4.0: CronJob manifest apply, Prometheus metrics, cordon/uncordon, 14-tool MCP, HMAC-SHA256 webhooks.
     let cron_yaml = b"---\nkind: CronJob\nname: nightly\ninterval_ms: 5000\ncommand: \"echo tick\"\n"
@@ -128,7 +128,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     var mtxt: [16384]u8
     let mlen = cluster.WritePrometheusMetrics(&t, mtxt[0..16384])
     if mlen == 0 || !cluster.BytesHasSub(mtxt[0..mlen], b"kudanetes_cron_jobs_total 1") { return 803 }
-    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.21.0\"") { return 804 }
+    if !cluster.BytesHasSub(mtxt[0..mlen], b"version=\"0.24.0\"") { return 804 }
     let _ = cluster.UpsertNode(&mut t, b"node-a", b"127.0.0.1", 8, 0, b"local", 1000, b"Ready")
     if !cluster.CordonNode(&mut t, b"node-a") { return 805 }
     if !cluster.UncordonNode(&mut t, b"node-a") { return 806 }
@@ -291,13 +291,13 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     let rgn_len = cluster.RenderClusterShimuPage(reg_req, 27usize, "/ui/registry", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
     if rgn_len < 100 || !cluster.BytesHasSub(html[0..rgn_len], b"gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"k8d run --image gcapp:v1") || !cluster.BytesHasSub(html[0..rgn_len], b"/ui/registry") { return 976 }
     let mcp_ui_n = cluster.RenderClusterShimuPage(m_req, 22usize, "/ui/mcp", &t, html[0..65536], hdr[0..1024], &mut hdr_len)
-    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (30 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_fed_peers") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_fed_dispatch") { return 977 }
+    if !cluster.BytesHasSub(html[0..mcp_ui_n], b"Tool Catalog (31 tools)") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"run_oneshot_job") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"get_cluster_events") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"exec_in_actor") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_secrets") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"list_cron_jobs") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_fed_peers") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_fed_dispatch") || !cluster.BytesHasSub(html[0..mcp_ui_n], b"k8d_search") { return 977 }
 
     // v0.7.0/v0.17.0: 20-tool MCP schema + run_oneshot_job + version 0.17.0.
     let ml3 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", 2000i64, mcp_resp[0..32768])
     if !cluster.BytesHasSub(mcp_resp[0..ml3], b"run_oneshot_job") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"get_cluster_events") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"exec_in_actor") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_secrets") || !cluster.BytesHasSub(mcp_resp[0..ml3], b"list_cron_jobs") { return 978 }
     let mi2 = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}", 2000i64, mcp_resp[0..32768])
-    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.21.0") { return 979 }
+    if !cluster.BytesHasSub(mcp_resp[0..mi2], b"0.24.0") { return 979 }
     let _ = cluster.UpsertNode(&mut t, b"ut-node", b"127.0.0.1", 8, 0, b"local", 2000i64, b"Ready")
     let ro_err = cluster.HandleMCPRequest(gc_dir, &mut t, b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"run_oneshot_job\",\"arguments\":{}}}", 2000i64, mcp_resp[0..32768])
     if ro_err == 0 || !cluster.BytesHasSub(mcp_resp[0..ro_err], b"\"isError\":true") { return 980 }
@@ -573,7 +573,7 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if (p9.ParseHeader(resp_b[0..rn]) ?? p9.P9Header.{}).msg_type != p9.P9_RWALK { return 1094 }
     rl = p9.EncodeTread(req_b[0..4096], 3u16, 2u32, 0u64, 4096u32) ?? 0usize
     rn = cluster.P9DispatchFrame(p9_dir, &mut t_p9, &mut fids, &mut msize, 1000i64, req_b[0..rl], resp_b[0..32768], &mut mut_flag)
-    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.8.0") { return 1095 }
+    if !cluster.BytesHasSub(p9.DecodeRread(resp_b[0..rn]) ?? b"", b"deltadb-v0.9.0") { return 1095 }
 
     // /secrets metadata only (no raw secret leak!)
     var w_sec: [1]str; w_sec[0] = "secrets"
@@ -1994,10 +1994,211 @@ func test_core_cluster() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /cloc
     if uov_n == 0 || !cluster.BytesHasSub(ui_out[0..uov_n], b"cells-zygote:") || !cluster.BytesHasSub(ui_out[0..uov_n], b"Reactor:") {
         return 1623
     }
+
+    // 35. Incremental WAL durability, delete durability, torn-tail recovery, and checkpoint compaction.
+    let wal_dir = "/tmp/k8d_unit_wal_v24"
+    let _ = stdfs.RemoveAll(wal_dir)
+    var tw: cluster.Tables
+    if !cluster.LoadOrInit(wal_dir, &mut tw) { return 1624 }
+    if cluster.UpsertNode(&mut tw, b"wal-node-1", b"127.0.0.1", 8, 0, b"local", 1000i64, b"Ready") < 0 { return 1625 }
+    if !cluster.SaveCheckpoint(wal_dir, &tw) { return 1626 }
+    if cluster.UpsertCronJob(&mut tw, b"wal-cron-keep", 5000, b"echo keep", b"local", b"true", 0, 0, b"") < 0 { return 1627 }
+    if cluster.UpsertCronJob(&mut tw, b"wal-cron-del", 5000, b"echo del", b"local", b"true", 0, 0, b"") < 0 { return 1628 }
+    if !cluster.SaveIncremental(wal_dir, &tw) { return 1629 }
+    if !cluster.DeleteCronJob(&mut tw, b"wal-cron-del") { return 1630 }
+    if cluster.UpsertArtifact(&mut tw, b"wal/art.txt", b"run-wal", b"text/plain", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 12, 2000i64) < 0 { return 1631 }
+    if !cluster.SaveIncremental(wal_dir, &tw) { return 1632 }
+    var wf = 0u64
+    var wb = 0u64
+    var wrp = 0u64
+    var wcp = 0u64
+    var wct = 0u64
+    cluster.WalStats(&mut wf, &mut wb, &mut wrp, &mut wcp, &mut wct)
+    if wf < 2u64 || wb == 0u64 { return 1633 }
+    cluster.WalClose()
+    // Append torn garbage tail to state.wal to simulate an abrupt power-loss crash.
+    let wal_file = "/tmp/k8d_unit_wal_v24/state.wal"
+    let tfd = fs.open_append(wal_file)
+    if tfd.err != 0 || tfd.val < 0 { return 1634 }
+    let _ = fs.append(tfd.val, b"K8W1\x01\x00\x00\x00CORRUPT_TORN_TAIL")
+    fs.close(tfd.val)
+    // Reload in fresh Tables: must replay committed WAL frames, preserve delete, and truncate torn tail!
+    var tw2: cluster.Tables
+    if !cluster.LoadOrInit(wal_dir, &mut tw2) { return 1635 }
+    cluster.WalStats(&mut wf, &mut wb, &mut wrp, &mut wcp, &mut wct)
+    if wrp < 2u64 || wct == 0u64 { return 1636 }
+    if cluster.FindRowByKey(tw2.CronJobs, b"wal-cron-keep") < 0 { return 1637 }
+    if cluster.FindRowByKey(tw2.CronJobs, b"wal-cron-del") >= 0 { return 1638 }
+    if cluster.FindRowByKey(tw2.Artifacts, b"wal/art.txt") < 0 { return 1639 }
+    // Compact via SaveCheckpoint: state.wal truncated to 0 bytes, state survives reload from state.tbs1!
+    if !cluster.SaveCheckpoint(wal_dir, &tw2) { return 1640 }
+    cluster.WalStats(&mut wf, &mut wb, &mut wrp, &mut wcp, &mut wct)
+    if wf != 0u64 || wb != 0u64 { return 1641 }
+    var tw3: cluster.Tables
+    if !cluster.LoadOrInit(wal_dir, &mut tw3) { return 1642 }
+    if cluster.FindRowByKey(tw3.CronJobs, b"wal-cron-keep") < 0 || cluster.FindRowByKey(tw3.Artifacts, b"wal/art.txt") < 0 { return 1643 }
+    cluster.WalClose()
+    let _ = stdfs.RemoveAll(wal_dir)
+
+    // 36. BM25 Search & Recall (deltadb.search) + RBAC gate + strict secret redaction.
+    if cluster.SearchRbacGate(false, true, 5, 10, 64) { return 1644 }
+    if cluster.SearchRbacGate(true, false, 5, 10, 64) { return 1645 }
+    if cluster.SearchRbacGate(true, true, 0, 10, 64) { return 1646 }
+    if cluster.SearchRbacGate(true, true, 5, 65, 64) { return 1647 }
+    if !cluster.SearchRbacGate(true, true, 5, 10, 64) { return 1648 }
+    var ts: cluster.Tables
+    if !cluster.Init(&mut ts) { return 1649 }
+    cluster.ResetClusterEvents()
+    let _ = cluster.UpsertSecret(&mut ts, b"UNIT_SRCH_TOK", b"default", b"TOPSECRET_TOKEN_XYZ987", 1000i64)
+    let _ = cluster.UpsertJobStep(&mut ts, b"run-bm25", b"compile", b"ok", b"act-1", b"node-1", 0, 1, 0, 50, b"", b"kuda_compiler_omega output with TOPSECRET_TOKEN_XYZ987 inside")
+    let _ = cluster.UpsertArtifact(&mut ts, b"reports/zeta_summary.json", b"run-bm25", b"application/json", b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 99, 1200i64)
+    let _ = cluster.EmitClusterEvent(1300i64, b"job.completed", b"run-bm25", b"pipeline_aurora_done TOPSECRET_TOKEN_XYZ987")
+    var sjson: [16384]u8
+    let sn1 = cluster.SearchQueryJSON(&ts, b"kuda_compiler_omega", 10, sjson[0..16384])
+    if sn1 == 0 || !cluster.BytesHasSub(sjson[0..sn1], b"\"kind\":\"job_step\"") || !cluster.BytesHasSub(sjson[0..sn1], b"[REDACTED]") { return 1650 }
+    if cluster.BytesHasSub(sjson[0..sn1], b"TOPSECRET_TOKEN_XYZ987") { return 1651 }
+    // Searching directly for the secret value MUST yield 0 hits!
+    let sn_sec = cluster.SearchQueryJSON(&ts, b"TOPSECRET_TOKEN_XYZ987", 10, sjson[0..16384])
+    if sn_sec == 0 || !cluster.BytesHasSub(sjson[0..sn_sec], b"\"count\":0") { return 1652 }
+    // Artifact recall
+    let sn_art = cluster.SearchQueryJSON(&ts, b"zeta_summary", 10, sjson[0..16384])
+    if sn_art == 0 || !cluster.BytesHasSub(sjson[0..sn_art], b"\"kind\":\"artifact\"") { return 1653 }
+    // Event recall + secret redaction in events
+    let sn_ev = cluster.SearchQueryJSON(&ts, b"pipeline_aurora_done", 10, sjson[0..16384])
+    if sn_ev == 0 || !cluster.BytesHasSub(sjson[0..sn_ev], b"\"kind\":\"event\"") || cluster.BytesHasSub(sjson[0..sn_ev], b"TOPSECRET_TOKEN_XYZ987") { return 1654 }
+    // Retroactive secret registration must purge previously indexed occurrences too!
+    let _ = cluster.UpsertSecret(&mut ts, b"RETRO_SEC", b"default", b"kuda_compiler_omega", 1500i64)
+    let sn_retro = cluster.SearchQueryJSON(&ts, b"kuda_compiler_omega", 10, sjson[0..16384])
+    if sn_retro == 0 || !cluster.BytesHasSub(sjson[0..sn_retro], b"\"count\":0") { return 1655 }
+
+    // 37. PQ std.mesh Service Mesh Target registration + SvcMeshPqPeerGate invariants.
+    if cluster.SvcMeshPqPeerGate(false, 1952, true, 0u64, 1u64, false, 64, 7936) { return 1656 }
+    if cluster.SvcMeshPqPeerGate(true, 100, true, 0u64, 1u64, false, 64, 7936) { return 1657 }
+    if cluster.SvcMeshPqPeerGate(true, 1952, false, 0u64, 1u64, false, 64, 7936) { return 1658 }
+    if cluster.SvcMeshPqPeerGate(true, 1952, true, 5u64, 0u64, false, 64, 7936) { return 1659 }
+    if cluster.SvcMeshPqPeerGate(true, 1952, true, 10u64, 10u64, true, 64, 7936) { return 1660 }
+    if cluster.SvcMeshPqPeerGate(true, 1952, true, 100u64, 36u64, false, 64, 7936) { return 1661 }
+    if cluster.SvcMeshPqPeerGate(true, 1952, true, 0u64, 1u64, false, 8000, 7936) { return 1662 }
+    if !cluster.SvcMeshPqPeerGate(true, 1952, true, 10u64, 11u64, false, 128, 7936) { return 1663 }
+    let pm_dir = "/tmp/k8d_unit_pqmesh_v24"
+    let _ = stdfs.RemoveAll(pm_dir)
+    cluster.SvcMeshResetAll()
+    // Reject invalid/short peer_pk fail-closed.
+    if cluster.SvcMeshRegisterJSON(pm_dir, b"{\"name\":\"bad-pq\",\"kind\":\"mesh\",\"mesh_peer\":\"127.0.0.1:17900\",\"peer_pk\":\"deadbeef\"}") { return 1664 }
+    var fp_u: [64]u8
+    if cluster.MeshKeygen(pm_dir, fp_u[0..64]) != 64 { return 1665 }
+    var pub_hex: [4096]u8
+    let pfd = fs.open_ro("/tmp/k8d_unit_pqmesh_v24/.k8d/mesh.pub") ?? -1i32
+    if pfd < 0 { return 1666 }
+    let pgot = fs.pread(pfd, 0u64, pub_hex[0..4096]) ?? 0usize
+    fs.close(pfd)
+    var ptrim = pgot
+    while ptrim > 0 && (pub_hex[ptrim - 1] == 10u8 || pub_hex[ptrim - 1] == 13u8) { ptrim = ptrim - 1 }
+    var reg_j: [8192]u8
+    var rpos = 0usize
+    let r1 = b"{\"name\":\"good-pq\",\"mesh_peer\":\"127.0.0.1:17900\",\"peer_pk\":\""
+    for k in 0usize..r1.len { reg_j[rpos] = r1[k]; rpos = rpos + 1 }
+    for k in 0usize..ptrim { reg_j[rpos] = pub_hex[k]; rpos = rpos + 1 }
+    let r2 = b"\"}"
+    for k in 0usize..r2.len { reg_j[rpos] = r2[k]; rpos = rpos + 1 }
+    if !cluster.SvcMeshRegisterJSON(pm_dir, reg_j[0..rpos]) { return 1667 }
+    // Verify persistence round-trip of peer_pk + peer_fingerprint via LoadSvcMesh!
+    cluster.SvcMeshResetAll()
+    if cluster.LoadSvcMesh(pm_dir) != 1 { return 1668 }
+    let msi = cluster.SvcMeshFind(b"good-pq")
+    if msi < 0 || cluster.g_mesh_svcs[msi as usize].TargetKind != cluster.MESH_TARGET_MESH || !cluster.g_mesh_svcs[msi as usize].PeerPkValid { return 1669 }
+
+    // Live PQ UDP MeshSrvStep handshake + ReplayWindow replay-attack rejection test!
+    let pm_srv_dir = "/tmp/k8d_unit_pqmesh_srv_v24"
+    let _ = stdfs.RemoveAll(pm_srv_dir)
+    var fp_s: [64]u8
+    if cluster.MeshKeygen(pm_srv_dir, fp_s[0..64]) != 64 { return 1670 }
+    cluster.MeshSrvResetPeers()
+    var cli_id: mesh.Identity
+    if !cluster.MeshLoadIdentity(pm_dir, &mut cli_id) { return 1671 }
+    if !cluster.MeshSrvAddPeerPk(cli_id.Pk[0..cluster.MESH_PK_LEN]) { return 1672 }
+    var srv_pk: [1952]u8
+    if !cluster.MeshLoadPeerPub("/tmp/k8d_unit_pqmesh_srv_v24/.k8d/mesh.pub", srv_pk[0..cluster.MESH_PK_LEN]) { return 1673 }
+    let pm_udp = "127.0.0.1:29771"
+    if !cluster.MeshSrvStart(pm_srv_dir, pm_udp) { return 1674 }
+    let cfd_r = mesh.UdpBind("127.0.0.1:0")
+    if cfd_r.err != 0 || cfd_r.val < 0 { cluster.MeshSrvStop(); return 1675 }
+    let cfd = cfd_r.val
+    g_ut_hs = mesh.Handshake.{}
+    g_ut_sess_a = mesh.Session.{}
+    var init_pkt: [8192]u8
+    var resp_pkt: [8192]u8
+    var data_pkt: [8192]u8
+    var rx_pkt: [8192]u8
+    var rx_plain: [8192]u8
+    var raddr: [128]u8
+    let ir = mesh.BuildHandshakeInit(&cli_id, srv_pk[0..cluster.MESH_PK_LEN], 77u32, &mut g_ut_hs, init_pkt[0..8192])
+    if ir.err != 0 || ir.val == 0 { net.close(cfd); cluster.MeshSrvStop(); return 1676 }
+    let _ = mesh.UdpSendPacket(cfd, pm_udp, init_pkt[0..ir.val])
+    let _ = cluster.MeshSrvStep(pm_srv_dir, &mut ts, 2000i64)
+    let rr = mesh.UdpRecvPacket(cfd, resp_pkt[0..8192], raddr[0..128], 1000u32)
+    if rr.err != 0 || rr.val == 0 { net.close(cfd); cluster.MeshSrvStop(); return 1677 }
+    if mesh.CompleteHandshake(&mut g_ut_hs, resp_pkt[0..rr.val], &mut g_ut_sess_a).err != 0 { net.close(cfd); cluster.MeshSrvStop(); return 1678 }
+    // Seal packet seq=1 and send twice: first MUST succeed, exact replay MUST be blocked!
+    let sr_p = mesh.SealPacket(&mut g_ut_sess_a, b"K8MSVC\n_echo\nreplay-guard", data_pkt[0..8192])
+    if sr_p.err != 0 || sr_p.val == 0 { net.close(cfd); cluster.MeshSrvStop(); return 1679 }
+    let _ = mesh.UdpSendPacket(cfd, pm_udp, data_pkt[0..sr_p.val])
+    let _ = cluster.MeshSrvStep(pm_srv_dir, &mut ts, 2001i64)
+    let r1 = mesh.UdpRecvPacket(cfd, rx_pkt[0..8192], raddr[0..128], 1000u32)
+    if r1.err != 0 || r1.val == 0 { net.close(cfd); cluster.MeshSrvStop(); return 1680 }
+    let o1 = mesh.OpenPacket(&mut g_ut_sess_a, rx_pkt[0..r1.val], rx_plain[0..8192])
+    if o1.err != 0 || !cluster.BytesHasSub(rx_plain[0..o1.val], b"pong:replay-guard") { net.close(cfd); cluster.MeshSrvStop(); return 1681 }
+    // Replay the exact same ciphertext bytes (seq=1): MeshSrvStep MUST block and increment replays_blocked!
+    let _ = mesh.UdpSendPacket(cfd, pm_udp, data_pkt[0..sr_p.val])
+    let _ = cluster.MeshSrvStep(pm_srv_dir, &mut ts, 2002i64)
+    let r2 = mesh.UdpRecvPacket(cfd, rx_pkt[0..8192], raddr[0..128], 100u32)
+    if r2.err == 0 && r2.val > 0 { net.close(cfd); cluster.MeshSrvStop(); return 1682 }
+    var mst_json: [1024]u8
+    let msn = cluster.WriteMeshStatusJSON(pm_srv_dir, mst_json[0..1024])
+    if msn == 0 || !cluster.BytesHasSub(mst_json[0..msn], b"\"replays_blocked\":1") { net.close(cfd); cluster.MeshSrvStop(); return 1683 }
+    net.close(cfd)
+    cluster.MeshSrvStop()
+    cluster.MeshSrvResetPeers()
+    let _ = stdfs.RemoveAll(pm_dir)
+    let _ = stdfs.RemoveAll(pm_srv_dir)
+
+    // 38. Frontier 2: Airgapped KVM capability bridge gate + ActorEgressSockPath lifecycle.
+    if cluster.VmCapBridgeGate(false, true, 48) { return 1684 }
+    if cluster.VmCapBridgeGate(true, false, 48) { return 1685 }
+    if cluster.VmCapBridgeGate(true, true, 0) { return 1686 }
+    if cluster.VmCapBridgeGate(true, true, 104) { return 1687 }
+    if !cluster.VmCapBridgeGate(true, true, 64) { return 1688 }
+    let eg_u_dir = "/tmp/k8d_u_egr"
+    let _ = stdfs.RemoveAll(eg_u_dir)
+    let _ = fs.mkdir_all(eg_u_dir)
+    if !cluster.StartActorEgressSocket(eg_u_dir, b"act-vm-1") { return 1689 }
+    let eg_sp = cluster.ActorEgressSockPath(b"act-vm-1")
+    if eg_sp.len == 0 || !fs.exists(eg_sp) { return 1690 }
+    cluster.StopActorEgressSocket(b"act-vm-1")
+    if cluster.ActorEgressSockPath(b"act-vm-1").len != 0 || fs.exists(eg_sp) { return 1691 }
+    // Security regression: LeaseCreate MUST fail-closed (Restricted=true) even on invalid secret names!
+    var bad_lease_names: [1]str = ["../evil!!"]
+    let bad_ls = cluster.LeaseCreate(eg_u_dir, b"act-bad-lease", bad_lease_names[0..1], 60000i64, 1000i64)
+    if bad_ls.len == 0 { return 1692 }
+    var l_ok_found = false
+    for li in 0usize..cluster.FACT_MAX_LEASES {
+        if cluster.g_fact_leases[li].InUse && cluster.BytesHasSub(cluster.g_fact_leases[li].ActorID[0..cluster.g_fact_leases[li].ActorIDLen], b"act-bad-lease") {
+            if !cluster.g_fact_leases[li].Scope.Restricted || cluster.g_fact_leases[li].Scope.AllowedCount != 0 { return 1693 }
+            if factotum.PolicyAllows(&cluster.g_fact_leases[li].Scope, b"ANY_SECRET", b"sign", 1000i64) { return 1693 }
+            l_ok_found = true
+        }
+    }
+    cluster.LeaseRevoke(b"act-bad-lease")
+    if !l_ok_found { return 1694 }
+    // Security regression: HTTP MeshSrvAddPeerPkHex MUST reject filesystem paths!
+    var fp_rej: [64]u8
+    var fp_rej_n = 0usize
+    if cluster.MeshSrvAddPeerPkHex("/etc/passwd", fp_rej[0..64], &mut fp_rej_n) { return 1695 }
+    let _ = stdfs.RemoveAll(eg_u_dir)
     return 0
 }
 
-func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+func main() -> i32 uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     let rc = test_core_cluster()
     if rc != 0 {
         eprintln("FAIL kudanetes unit test code={}", rc)

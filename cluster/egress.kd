@@ -477,6 +477,7 @@ func StartActorEgressSocket(cluster_dir: str, actor_id: []u8) -> bool uses /fs:r
     ap = ap + c_copy(addr_b[ap..128], spath.as_bytes())
     let lres = net.listen(str.from_bytes(addr_b[0..ap]))
     if lres.err != 0 || lres.val < 0 { return false }
+    let _ = fs.chmod(spath, 0o600u32)
     let idx = slot as usize
     g_egress_unix_fds[idx] = lres.val
     g_egress_unix_id_lens[idx] = c_copy(g_egress_unix_ids[idx][0..128], actor_id)
@@ -498,6 +499,14 @@ func StopActorEgressSocket(actor_id: []u8) uses /fs:rw, /net:rw {
         g_egress_unix_path_lens[idx] = 0
     }
     g_egress_unix_id_lens[idx] = 0
+}
+
+// ActorEgressSockPath returns the active host AF_UNIX egress.sock path for actor_id, or "".
+func ActorEgressSockPath(actor_id: []u8) -> str {
+    let idx_i = egress_unix_find(actor_id)
+    if idx_i < 0 { return "" }
+    let idx = idx_i as usize
+    return str.from_bytes(g_egress_unix_paths[idx][0..g_egress_unix_path_lens[idx]])
 }
 
 func egress_dispatch_json_req(

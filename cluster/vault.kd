@@ -515,7 +515,10 @@ func VaultInit(
             let wn = vault_encrypt_val(g_v_ns[0..nsn], g_v_name[0..nn], 1u32, g_v_tmp[0..vn], g_v_wire[0..4096])
             zero_slice(g_v_tmp[0..vn])
             if wn > 0 {
+                var nb: [32]u8
                 let _ = storage.TblSetCell(row, 2, g_v_wire[0..wn])
+                let rev = next_rev(t)
+                let _ = storage.TblSetCell(row, 5, fmt_u64(rev, nb[0..32]))
                 let _ = sec_ver_put_wire(g_v_name[0..nn], g_v_ns[0..nsn], 1u32, g_v_wire[0..wn], dig[0..64])
                 zero_slice(g_v_wire[0..wn])
             }
@@ -643,6 +646,7 @@ func VaultUnseal(
         g_vault_unsealed = true
         let _ = LoadSecretVersions(cluster_dir)
         let _ = PkiReloadAfterUnseal(cluster_dir)
+        SearchMarkRebuild()
         let _ = EmitClusterEvent(now_ms, b"vault.unsealed", b"vault", b"unsealed")
     }
     *resp_len = WriteVaultStatusJSON(resp_out)
@@ -667,6 +671,7 @@ func VaultAutoUnseal(cluster_dir: str, now_ms: i64) -> bool uses /fs:ro, /env:ro
     g_vault_unsealed = true
     let _ = LoadSecretVersions(cluster_dir)
     let _ = PkiReloadAfterUnseal(cluster_dir)
+    SearchMarkRebuild()
     let _ = EmitClusterEvent(now_ms, b"vault.auto_unsealed", b"vault", b"unsealed")
     return true
 }
@@ -680,5 +685,6 @@ func VaultSeal(now_ms: i64) {
     }
     FactotumClearActiveVault()
     PkiSealVault()
+    SearchResetAll()
     let _ = EmitClusterEvent(now_ms, b"vault.sealed", b"vault", b"sealed")
 }
