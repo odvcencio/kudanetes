@@ -4549,6 +4549,15 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if http_get_st(s37s_ep, b"/api/v1/search?q=bm25_falcon_output", &mut out_n) != 401 {
         kill_all_bg(); eprintln("FAIL: 37b unauth search did not return 401"); return 636
     }
+    // Unauthenticated GET /api/v1/mesh/services MUST also fail with 401 when --token is set!
+    if http_get_st(s37s_ep, b"/api/v1/mesh/services", &mut out_n) != 401 {
+        kill_all_bg(); eprintln("FAIL: 37b unauth GET /api/v1/mesh/services did not return 401"); return 636
+    }
+    var ms_auth_st = 0i32
+    let _ = cluster.HttpCallWithHeaders(s37s_ep, b"GET", b"/api/v1/mesh/services", s37s_tok.as_bytes(), b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut ms_auth_st)
+    if ms_auth_st != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b admin GET /api/v1/mesh/services expected 200 got {}", ms_auth_st); return 636
+    }
     // Worker token MUST fail with 403!
     var wk_tok_b: [384]u8
     let wk_tok_n = cluster.MintScopedToken(s37s_tok.as_bytes(), b"worker", b"worker-srch", 0i64, wk_tok_b[0..384])
@@ -4574,6 +4583,29 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
     if http_post(s37s_ep, b"/mcp", s37s_tok.as_bytes(), b"", b"{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_search\",\"arguments\":{\"query\":\"bm25_falcon_output\",\"limit\":5}}}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"job_step") || b_has(g_e2e_body[0..out_n], b"ULTRA_SECRET_LEAK_GUARD_7741") {
         kill_all_bg(); eprintln("FAIL: 37b MCP k8d_search bad: {}", str.from_bytes(g_e2e_body[0..out_n])); return 641
+    }
+    // Sealed Vault regression: both online GET /api/v1/search (503) AND offline `k8d search --local`
+    // MUST fail closed and NEVER expose unredacted secrets while Vault is sealed!
+    if http_post(s37s_ep, b"/api/v1/vault/init", s37s_tok.as_bytes(), b"", b"{\"shares\":3,\"threshold\":2}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b vault init"); return 641
+    }
+    if http_post(s37s_ep, b"/api/v1/jobs/submit", s37s_tok.as_bytes(), b"", b"{\"name\":\"vleak-job\",\"isolation\":\"local\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/echo\",\"SEALED_MARKER\",\"VAULT_SEAL_SECRET_887766\"]}]}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b vault leak job submit"); return 641
+    }
+    if http_post(s37s_ep, b"/api/v1/secrets", s37s_tok.as_bytes(), b"", b"{\"name\":\"V_SEAL_SEC\",\"namespace\":\"default\",\"value\":\"VAULT_SEAL_SECRET_887766\"}", &mut out_n) < 200 {
+        kill_all_bg(); eprintln("FAIL: 37b set V_SEAL_SEC"); return 641
+    }
+    if http_post(s37s_ep, b"/api/v1/vault/seal", s37s_tok.as_bytes(), b"", b"{}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b vault seal"); return 641
+    }
+    var vsrch_st = 0i32
+    let _ = cluster.HttpCallWithHeaders(s37s_ep, b"GET", b"/api/v1/search?q=SEALED_MARKER", s37s_tok.as_bytes(), b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut vsrch_st)
+    if vsrch_st != 503 {
+        kill_all_bg(); eprintln("FAIL: 37b online search while sealed expected 503 got {}", vsrch_st); return 641
+    }
+    var scli_loc_seal: [6]str = ["search", "VAULT_SEAL_SECRET_887766", "--local", "--dir", s37s_dir, "--json"]
+    if run_bin(k8d, scli_loc_seal[0..6], 10000u32, &mut out_n) == 0 || b_has(g_e2e_out[0..out_n], b"VAULT_SEAL_SECRET_887766") {
+        kill_all_bg(); eprintln("FAIL: 37b local search bypassed sealed vault: {}", str.from_bytes(g_e2e_out[0..out_n])); return 641
     }
 
     // 37c. Direct proc.start OCI + live streaming logs (?follow=1) for OCI steps (and VM when KVM ready).

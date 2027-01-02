@@ -627,6 +627,7 @@ func LeaseCreate(
     up = up + c_copy(uaddr[up..128], sock_p.as_bytes())
     let lr = net.listen(str.from_bytes(uaddr[0..up]))
     if lr.err != 0 || lr.val < 0 { return "" }
+    let _ = fs.chmod(sock_p, 0o600u32)
 
     g_fact_leases[i].InUse = true
     g_fact_leases[i].ActorIDLen = c_copy(g_fact_leases[i].ActorID[0..128], actor_id)

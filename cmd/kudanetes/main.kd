@@ -1601,7 +1601,7 @@ func run_search_cmd(
     pos_args: []str,
     limit: usize,
     as_json: bool,
-) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+) -> i32 uses /fs:rw, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     if pos_args.len == 0 {
         eprintln("usage: k8d search <query> [--limit N] [--json] [--dir <dir>] [--server <addr>] [--local]")
         return 2
@@ -1616,6 +1616,14 @@ func run_search_cmd(
     var eff_lim = limit
     if eff_lim == 0 { eff_lim = cluster.SEARCH_DEFAULT_LIMIT }
     if server_addr.len == 0 {
+        let now_ms = (clock.wall_ns() / 1000000u64) as i64
+        let _ = cluster.LoadVaultConfig(cdir)
+        let _ = cluster.VaultAutoUnseal(cdir, now_ms)
+        if cluster.VaultIsSealed() {
+            eprintln("{\"error\":\"vault is sealed; local search unavailable until unsealed\"}")
+            return 1
+        }
+        let _ = cluster.LoadSecretVersions(cdir)
         var t_srch: cluster.Tables
         if !cluster.LoadOrInit(cdir, &mut t_srch) {
             eprintln("k8d search: failed to open cluster state in {}", cdir)

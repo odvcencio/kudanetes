@@ -1608,6 +1608,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp
             str.starts_with(ps, "/api/v1/secrets/") ||
             ps == "/api/v1/ingress/routes" ||
             ps == "/api/v1/mesh/status" ||
+            ps == "/api/v1/mesh/peers" ||
+            ps == "/api/v1/mesh/services" ||
+            str.starts_with(ps, "/api/v1/mesh/services/") ||
             ps == "/api/v1/fed/peers" ||
             str.starts_with(ps, "/api/v1/fed/peers/") ||
             ps == "/api/v1/fed/probe" ||

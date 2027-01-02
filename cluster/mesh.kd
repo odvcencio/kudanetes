@@ -269,12 +269,6 @@ func MeshSrvStart(cluster_dir: str, addr: str) -> bool uses /fs:rw, /net:rw, /ne
         if MeshKeygen(cluster_dir, fp[0..64]) == 0 { return false }
         if !MeshLoadIdentity(cluster_dir, &mut g_msrv_id) { return false }
     }
-    // Authorize any peer public keys already registered in svcmesh.json.
-    for i in 0usize..MAX_MESH_SERVICES {
-        if g_mesh_svcs[i].InUse && g_mesh_svcs[i].TargetKind == MESH_TARGET_MESH && g_mesh_svcs[i].PeerPkValid {
-            let _ = MeshSrvAddPeerPk(g_mesh_svcs[i].PeerPk[0..MESH_PK_LEN])
-        }
-    }
     let fd_r = mesh.UdpBind(addr)
     if fd_r.err != 0 || fd_r.val < 0 {
         zero_slice(g_msrv_id.Sk[0..MESH_SK_LEN])

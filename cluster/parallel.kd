@@ -928,7 +928,7 @@ func ExecuteClusterRaceWithSecrets(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     *winner_step_idx = -1
     *out_len = 0
     var node_idxs: [16]usize
@@ -986,6 +986,23 @@ func ExecuteClusterRaceWithSecrets(
         if is_rem[b] {
             ok = StartRemoteAsync(cluster_dir, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..cp], eff_iso, b"", true, ckpt[0..64], args[0..ac])
         } else {
+            var lnames: [8]str
+            var lnc = 0usize
+            for li in 0usize..job.SecretCount {
+                if lnc < 8 && job.SecretLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(job.Secrets[li][0..job.SecretLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            for li in 0usize..stp.NsFactotumCount {
+                if lnc < 8 && stp.NsFactotumLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(stp.NsFactotum[li][0..stp.NsFactotumLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            if lnc > 0 {
+                let _ = LeaseCreate(cluster_dir, child_ids[b][0..cp], lnames[0..lnc], 600000i64, now_ms)
+            }
             ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], sec_envs)
         }
         if !ok { done[b] = true }
@@ -1086,7 +1103,7 @@ func ExecuteClusterRace(
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var empty_s: [1]str
     return ExecuteClusterRaceWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], now_ms, winner_step_idx, out_buf, out_len, total_cost)
 }
@@ -1104,7 +1121,7 @@ func ExecuteClusterWaveWithSecrets(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var bcnt = ready_idxs.len
     if bcnt > 16 { bcnt = 16 }
     var child_ids: [16][128]u8
@@ -1150,6 +1167,23 @@ func ExecuteClusterWaveWithSecrets(
         if is_rem[b] {
             ok = StartRemoteAsync(cluster_dir, str.from_bytes(node_addrs[b][0..node_addr_lens[b]]), child_ids[b][0..cp], eff_iso, b"", true, ckpt[0..64], args[0..ac])
         } else {
+            var lnames: [8]str
+            var lnc = 0usize
+            for li in 0usize..job.SecretCount {
+                if lnc < 8 && job.SecretLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(job.Secrets[li][0..job.SecretLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            for li in 0usize..stp.NsFactotumCount {
+                if lnc < 8 && stp.NsFactotumLens[li] > 0 {
+                    lnames[lnc] = str.from_bytes(stp.NsFactotum[li][0..stp.NsFactotumLens[li]])
+                    lnc = lnc + 1
+                }
+            }
+            if lnc > 0 {
+                let _ = LeaseCreate(cluster_dir, child_ids[b][0..cp], lnames[0..lnc], 600000i64, now_ms)
+            }
             ok = StartLocalAsync(cluster_dir, child_ids[b][0..cp], eff_iso, b"", true, args[0..ac], sec_envs)
         }
         if !ok { done[b] = true }
@@ -1249,7 +1283,7 @@ func ExecuteClusterWave(
     now_ms: i64,
     mut out_lens: []mut usize,
     mut total_cost: &mut i64,
-) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+) -> i32 uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     var empty_s: [1]str
     return ExecuteClusterWaveWithSecrets(cluster_dir, t, base_actor_id, job, empty_s[0..0], empty_s[0..0], ready_idxs, now_ms, out_lens, total_cost)
 }

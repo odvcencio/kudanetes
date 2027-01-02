@@ -328,7 +328,6 @@ func SvcMeshRegisterJSON(cluster_dir: str, raw_json: []u8) -> bool uses /fs:rw {
     if pk_ok {
         let _ = c_copy(g_mesh_svcs[idx].PeerPk[0..MESH_PK_LEN], tmp_pk[0..MESH_PK_LEN])
         let _ = c_copy(g_mesh_svcs[idx].PeerFp[0..64], tmp_fp[0..tmp_fp_len])
-        let _ = MeshSrvAddPeerPk(tmp_pk[0..MESH_PK_LEN])
     }
     g_mesh_svcs[idx].RequireMtls = c_eq(j_str(raw_json, b"require_mtls"), b"true")
     g_mesh_svcs[idx].AllowedCount = 0
