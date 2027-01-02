@@ -13,7 +13,7 @@ import (
     std.url
 )
 
-const K8D_VERSION: str = "0.21.0"
+const K8D_VERSION: str = "0.24.0"
 const MAX_DOC: usize = 2097152
 
 var g_doc: [2097152]u8
@@ -93,6 +93,48 @@ func run_egress_call(argc: usize) -> i32 uses /fs:rw, /env:ro, /net:rw, /clock:r
             net.close(sfd)
             if total > 0 {
                 // First line is HTTP status code; remaining bytes are body.
+                var nl = -1i64
+                for k in 0usize..total {
+                    if g_out[k] == 10u8 { nl = k as i64; break }
+                }
+                if nl >= 0 {
+                    let st = text.ParseInt(g_out[0..nl as usize]) ?? 500i64
+                    let bstart = (nl as usize) + 1
+                    if bstart < total {
+                        print("{}", str.from_bytes(g_out[bstart..total]))
+                    }
+                    if st >= 200 && st < 300 { return 0 }
+                    if st == 403 { return 43 }
+                    if st == 402 { return 42 }
+                    return 1
+                }
+            }
+        }
+    }
+    // Airgapped KVM virtio-serial fast path when CELLS_EGRESS_DEV (/dev/vport0p3) is present.
+    let egress_dev = env.GetOr("CELLS_EGRESS_DEV", "")
+    if egress_dev.len > 0 && fs.exists(egress_dev) {
+        let dfd_r = fs.open_rw(egress_dev)
+        if dfd_r.err == 0 && dfd_r.val >= 0 {
+            let dfd = dfd_r.val
+            if w.pos < g_req_buf.len {
+                g_req_buf[w.pos] = 10u8
+                var sent = 0usize
+                let need = w.pos + 1
+                while sent < need {
+                    let wr = fs.write_fd(dfd, g_req_buf[sent..need])
+                    if wr.err != 0 || wr.val == 0 { break }
+                    sent = sent + wr.val
+                }
+            }
+            var total = 0usize
+            while total < g_out.len {
+                let rr = fs.read_fd(dfd, g_out[total..g_out.len])
+                if rr.err != 0 || rr.val == 0 { break }
+                total = total + rr.val
+            }
+            fs.close(dfd)
+            if total > 0 {
                 var nl = -1i64
                 for k in 0usize..total {
                     if g_out[k] == 10u8 { nl = k as i64; break }
@@ -406,7 +448,7 @@ func try_discover_local_endpoint(dir: str, mut dst: []mut u8) -> usize uses /fs:
 func is_autodiscover_cmd(sub: str) -> bool {
     return sub == "ps" || sub == "top" || sub == "run" || sub == "cpu" || sub == "image" || sub == "status" ||
         sub == "get" || sub == "logs" || sub == "approve" || sub == "cancel" ||
-        sub == "events" || sub == "metrics" || sub == "reconcile" ||
+        sub == "events" || sub == "search" || sub == "metrics" || sub == "reconcile" ||
         sub == "cordon" || sub == "uncordon" || sub == "drain" ||
         sub == "backup" || sub == "restore" || sub == "exec" ||
         sub == "cron" || sub == "artifacts" || sub == "secret" ||
@@ -770,12 +812,22 @@ func run_backup_cmd(cdir: str, server_addr: str, token: str, out_path: str) -> i
     } else {
         var spath_b: [512]u8
         let spath = join_dir(cdir, b"state.tbs1", spath_b[0..512])
-        let rn = read_all(spath, g_doc[0..MAX_DOC])
-        if rn < 0 {
+        var wpath_b: [512]u8
+        let wpath = join_dir(cdir, b"state.wal", wpath_b[0..512])
+        if !fs.exists(spath) && !fs.exists(wpath) {
             eprintln("k8d backup: cannot read {}", spath)
             return 1
         }
-        n = rn as usize
+        var t_bk: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_bk) {
+            eprintln("k8d backup: failed to load cluster state in {}", cdir)
+            return 1
+        }
+        n = cluster.EncodeSnapshotBytes(g_doc[0..MAX_DOC])
+        if n == 0 {
+            eprintln("k8d backup: snapshot encode failed")
+            return 1
+        }
     }
     if !cluster.HasTBS1Magic(g_doc[0..n]) {
         eprintln("k8d backup: invalid TBS1 snapshot magic")
@@ -1488,6 +1540,120 @@ func print_events_human(doc: []u8) -> u64 uses /io/stdout:wo {
         pos = json.SkipWs(doc, rv.val.end)
     }
     return last_id
+}
+
+func print_search_human(doc: []u8) uses /io/stdout:wo {
+    let hf = json.Field(doc, b"hits")
+    if hf.err != 0 || hf.val.start >= doc.len || doc[hf.val.start] != 91u8 {
+        println("(no matches)")
+        return
+    }
+    var pos = json.SkipWs(doc, hf.val.start + 1)
+    var shown = 0usize
+    while pos < hf.val.end && doc[pos] != 93u8 {
+        if doc[pos] == 44u8 {
+            pos = json.SkipWs(doc, pos + 1)
+            continue
+        }
+        let rv = json.ReadValue(doc, pos)
+        if rv.err != 0 { break }
+        let obj = doc[rv.val.start..rv.val.end]
+        let kf = json.Field(obj, b"kind")
+        let keyf = json.Field(obj, b"key")
+        let scf = json.Field(obj, b"score")
+        let snf = json.Field(obj, b"snippet")
+        var ks: []u8 = b"-"
+        var keys: []u8 = b"-"
+        var scs: []u8 = b"0"
+        var sns: []u8 = b""
+        if kf.err == 0 && kf.val.end - kf.val.start >= 2 { ks = obj[kf.val.start + 1..kf.val.end - 1] }
+        if keyf.err == 0 && keyf.val.end - keyf.val.start >= 2 { keys = obj[keyf.val.start + 1..keyf.val.end - 1] }
+        if scf.err == 0 { scs = obj[scf.val.start..scf.val.end] }
+        if snf.err == 0 && snf.val.end - snf.val.start >= 2 { sns = obj[snf.val.start + 1..snf.val.end - 1] }
+        var un_n = 0usize
+        var si = 0usize
+        while si < sns.len && un_n < g_log_unesc.len {
+            if sns[si] == 92u8 && si + 1 < sns.len {
+                let nx = sns[si + 1]
+                if nx == 110u8 || nx == 114u8 || nx == 116u8 { g_log_unesc[un_n] = 32u8 }
+                else { g_log_unesc[un_n] = nx }
+                un_n = un_n + 1
+                si = si + 2
+            } else {
+                g_log_unesc[un_n] = sns[si]
+                un_n = un_n + 1
+                si = si + 1
+            }
+        }
+        println("[{}] {} (score={}): {}", str.from_bytes(ks), str.from_bytes(keys), str.from_bytes(scs), str.from_bytes(g_log_unesc[0..un_n]))
+        shown = shown + 1
+        pos = json.SkipWs(doc, rv.val.end)
+    }
+    if shown == 0 {
+        println("(no matches)")
+    }
+}
+
+func run_search_cmd(
+    cdir: str,
+    server_addr: str,
+    token: str,
+    pos_args: []str,
+    limit: usize,
+    as_json: bool,
+) -> i32 uses /fs:rw, /net:rw, /clock:ro, /rand:ro, /io/stdout:wo, /io/stderr:wo {
+    if pos_args.len == 0 {
+        eprintln("usage: k8d search <query> [--limit N] [--json] [--dir <dir>] [--server <addr>] [--local]")
+        return 2
+    }
+    var qbuf: [512]u8
+    var qp = 0usize
+    for k in 0usize..pos_args.len {
+        if k > 0 && qp < qbuf.len { qbuf[qp] = 32u8; qp = qp + 1 }
+        qp = qp + b_copy(qbuf[qp..qbuf.len], pos_args[k].as_bytes())
+    }
+    let query = qbuf[0..qp]
+    var eff_lim = limit
+    if eff_lim == 0 { eff_lim = cluster.SEARCH_DEFAULT_LIMIT }
+    if server_addr.len == 0 {
+        var t_srch: cluster.Tables
+        if !cluster.LoadOrInit(cdir, &mut t_srch) {
+            eprintln("k8d search: failed to open cluster state in {}", cdir)
+            return 1
+        }
+        let sn = cluster.SearchQueryJSON(&t_srch, query, eff_lim, g_out[0..g_out.len])
+        if as_json {
+            println("{}", str.from_bytes(g_out[0..sn]))
+        } else {
+            print_search_human(g_out[0..sn])
+        }
+        return 0
+    }
+    var enc_b: [1536]u8
+    let er = url.PercentEncode(query, enc_b[0..1536])
+    if er.err != 0 {
+        eprintln("k8d search: query too long")
+        return 1
+    }
+    var nb: [32]u8
+    var path_b: [2048]u8
+    var pp = b_copy(path_b[0..2048], b"/api/v1/search?q=")
+    pp = pp + b_copy(path_b[pp..2048], enc_b[0..er.val])
+    pp = pp + b_copy(path_b[pp..2048], b"&limit=")
+    pp = pp + b_copy(path_b[pp..2048], text.FormatU64(eff_lim as u64, nb[0..32]) ?? b"10")
+    var st = 0i32
+    let rn = cluster.HttpCallFollowRedirect(server_addr, b"GET", path_b[0..pp], token.as_bytes(), b"", b"", g_out[0..g_out.len], &mut st)
+    if st < 200 || st >= 300 {
+        if rn > 0 { eprintln("{}", str.from_bytes(g_out[0..rn])) }
+        else { eprintln("k8d search: request failed status={}", st) }
+        return 1
+    }
+    if as_json {
+        println("{}", str.from_bytes(g_out[0..rn]))
+    } else {
+        print_search_human(g_out[0..rn])
+    }
+    return 0
 }
 
 func run_events_cmd(
@@ -3069,7 +3235,7 @@ func run_9p_cmd(
 func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /io/stdin:ro, /io/stdout:wo, /io/stderr:wo {
     let argc = os.argc()
     if argc < 2 {
-        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|vault|rollout|ingress|mesh|image|9p|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
+        eprintln("usage: kudanetes <up|down|backup|restore|init|ps|top|run|cpu|cron|secret|vault|rollout|ingress|mesh|image|9p|search|fn|vol|svc-mesh|gpu|import|version|doctor|self-check|status|metrics|server|agent|token-mint|egress-call|apply|submit|logs|cancel|approve|get|events|snapshot|images|reconcile|claim|fork|session|exec|call|suspend|resume|cordon|uncordon|drain|artifacts|route> [options]")
         return 2
     }
     let sub = os.argv(1)
@@ -3141,7 +3307,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         if v21_rc >= 0 { return v21_rc }
     }
     if sub == "version" || sub == "--version" || sub == "-v" {
-        println("kudanetes v{} (k8d, pure-kuda 0.21.0, deltadb v0.8.0)", K8D_VERSION)
+        println("kudanetes v{} (k8d, pure-kuda 0.25.0, deltadb v0.9.0)", K8D_VERSION)
         return 0
     }
     if sub == "egress-call" {
@@ -3158,7 +3324,7 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             eprintln("kudanetes self-check failed (code {})", rc)
             return 1
         }
-        println("kudanetes self-check ok (deltadb-v0.8.0, 16 tables, TBS1 snapshot, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
+        println("kudanetes self-check ok (deltadb-v0.9.0, 16 tables, TBS1 snapshot, WAL, BM25 search, indexes, gateway policy, QJL routing, RaftBallotTerm, webhooks, registry_manifests, secrets, cert_revocations verified)")
         return 0
     }
 
@@ -3222,6 +3388,8 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
     var peer_pub_arg = ""
     var mesh_peer_arg = ""
     var mesh_addr_arg = "127.0.0.1:7900"
+    var mesh_listen_arg = ""
+    var mesh_peer_pk_arg = ""
     var msg_arg = "ping"
     var count_arg = 0i64
     var mtls_only_flag = false
@@ -3466,6 +3634,20 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
             i = i + 1
             if i >= argc { return 2 }
             mesh_addr_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--mesh-listen" {
+            i = i + 1
+            if i >= argc { return 2 }
+            mesh_listen_arg = os.argv(i)
+            i = i + 1
+            continue
+        }
+        if flags && arg == "--mesh-peer-pk" {
+            i = i + 1
+            if i >= argc { return 2 }
+            mesh_peer_pk_arg = os.argv(i)
             i = i + 1
             continue
         }
@@ -4026,6 +4208,10 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
 
     if sub == "events" {
         return run_events_cmd(cdir, server_addr, token, since_rev, limit_arg, follow_logs, format == "json")
+    }
+
+    if sub == "search" {
+        return run_search_cmd(cdir, server_addr, token, pos_args[0..pos_cnt], limit_arg, format == "json")
     }
 
     if sub == "exec" && server_addr.len > 0 {
@@ -4725,6 +4911,17 @@ func main() -> i32 uses /net:rw, /net/udp:rw, /factotum:ctl, /fs:rw, /proc:exec,
         let eff_listen = expand_listen_pod_ip(listen, use_pod_ip)
         if p9_addr_arg.len > 0 {
             cluster.SetServerP9Addr(p9_addr_arg)
+        }
+        if mesh_listen_arg.len > 0 {
+            cluster.SetServerMeshAddr(mesh_listen_arg)
+        }
+        if mesh_peer_pk_arg.len > 0 {
+            var mfp: [64]u8
+            var mfpl = 0usize
+            if !cluster.MeshSrvAddPeerPkHexOrFile(mesh_peer_pk_arg, mfp[0..64], &mut mfpl) {
+                eprintln("kudanetes server: invalid --mesh-peer-pk")
+                return 2
+            }
         }
         var srv_abs_b: [512]u8
         let srv_abs = absolutize_path(dir, srv_abs_b[0..512])

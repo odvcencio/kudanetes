@@ -500,6 +500,14 @@ func StopActorEgressSocket(actor_id: []u8) uses /fs:rw, /net:rw {
     g_egress_unix_id_lens[idx] = 0
 }
 
+// ActorEgressSockPath returns the active host AF_UNIX egress.sock path for actor_id, or "".
+func ActorEgressSockPath(actor_id: []u8) -> str {
+    let idx_i = egress_unix_find(actor_id)
+    if idx_i < 0 { return "" }
+    let idx = idx_i as usize
+    return str.from_bytes(g_egress_unix_paths[idx][0..g_egress_unix_path_lens[idx]])
+}
+
 func egress_dispatch_json_req(
     t: &mut Tables,
     actor_id: []u8,

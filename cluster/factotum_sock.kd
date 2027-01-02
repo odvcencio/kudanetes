@@ -636,6 +636,9 @@ func LeaseCreate(
     g_fact_leases[i].RxLen = 0
     factotum.ServerInit(&mut g_fact_leases[i].State)
     factotum.PolicyInit(&mut g_fact_leases[i].Scope)
+    // Fail-closed: every per-actor lease is ALWAYS restricted so invalid or empty
+    // secret names can never fall open to cluster-wide vault access.
+    g_fact_leases[i].Scope.Restricted = true
     for k in 0usize..allowed_names.len {
         if allowed_names[k].len > 0 {
             let _ = factotum.PolicyAllowName(&mut g_fact_leases[i].Scope, allowed_names[k].as_bytes())
@@ -669,7 +672,7 @@ func LeaseCreate(
             if pr.err == 0 {
                 g_fact_leases[i].SvidCertPemLen = spem_n
                 g_fact_leases[i].SvidSha256Len = 64
-                if allowed_names.len > 0 {
+                if g_fact_leases[i].Scope.AllowedCount > 0 {
                     let _ = factotum.PolicyAllowName(&mut g_fact_leases[i].Scope, b"svid")
                 }
             }

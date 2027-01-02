@@ -530,7 +530,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     var out_n = 0usize
     var a1: [1]str
     a1[0] = "version"
-    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.21.0") {
+    if run_bin(k8d, a1[0..1], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"kudanetes v0.24.0") {
         eprintln("FAIL: version check")
         return 10
     }
@@ -875,7 +875,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
 
     // Prometheus /metrics + Shimu SSR/partial UI + SSE watch stream
-    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.21.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
+    if http_get_st(a_srv, b"/metrics", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"version=\"0.24.0\"") || !b_has(g_e2e_body[0..out_n], b"kudanetes_webhooks_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_events_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_registry_images_total") || !b_has(g_e2e_body[0..out_n], b"kudanetes_secrets_total") {
         kill_all_bg()
         eprintln("FAIL: /metrics check")
         return 82
@@ -2236,8 +2236,8 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     if http_get_st(a_cp, b"/ui", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Secrets (metadata only):") || !b_has(g_e2e_body[0..out_n], b"Cron Schedules:") {
         kill_all_bg(); eprintln("FAIL: /ui overview missing secrets/cron counts"); return 296
     }
-    if http_get_st(a_cp, b"/ui/mcp", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Tool Catalog (30 tools)") {
-        kill_all_bg(); eprintln("FAIL: /ui/mcp missing 30 tools heading"); return 297
+    if http_get_st(a_cp, b"/ui/mcp", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"Tool Catalog (31 tools)") {
+        kill_all_bg(); eprintln("FAIL: /ui/mcp missing 31 tools heading"); return 297
     }
     var ms_del_args: [7]str
     ms_del_args[0] = "secret"; ms_del_args[1] = "delete"; ms_del_args[2] = "MCP_E2E_SEC"
@@ -2299,7 +2299,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     // k8d 9p cat /status, /events, /secrets (metadata only, NO raw secret leak!)
     var p9_cat: [5]str
     p9_cat[0] = "9p"; p9_cat[1] = "cat"; p9_cat[2] = "/status"; p9_cat[3] = "--p9"; p9_cat[4] = p9_addr
-    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"deltadb-v0.8.0") {
+    if run_bin(k8d, p9_cat[0..5], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"deltadb-v0.9.0") {
         kill_all_bg(); eprintln("FAIL: k8d 9p cat /status"); return 306
     }
     p9_cat[2] = "/events"
@@ -2979,7 +2979,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     }
     tls.Close(&mut g_e2e_tls, fd_adm.val)
     net.close(fd_adm.val)
-    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.21.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
+    if !b_has(g_e2e_body[0..m_tot], b"\"version\":\"0.24.0\"") || !b_has(g_e2e_body[0..m_tot], b"\"mtls\":true") || !b_has(g_e2e_body[0..m_tot], b"\"peer_cn\":\"k8d-admin\"") {
         kill_all_bg(); eprintln("FAIL: mTLS /healthz body={}", str.from_bytes(g_e2e_body[0..m_tot])); return 406
     }
     // Auto-mTLS CLI: `k8d ps --dir`, `k8d ca status --dir`, `k8d ca cert --dir`, `k8d ca issue`!
@@ -3695,7 +3695,7 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
     let _ = hex.Decode(vt_hx[0..vt_hn], g_e2e_cli_key[0..32])
     var vt_st = 0i32
     let vt_hn2 = cluster.HttpCallMtlsCustom(v21_tls_ep, b"GET", b"/healthz", b"", b"", g_e2e_ca_pem[0..vt_ca_n], g_e2e_cli_der[0..vt_cc_dn], g_e2e_cli_key[0..32], g_e2e_body[0..g_e2e_body.len], &mut vt_st, 5000u32)
-    if vt_st != 200 || !b_has(g_e2e_body[0..vt_hn2], b"\"pq_group\":\"X25519MLKEM768\"") || !b_has(g_e2e_body[0..vt_hn2], b"\"version\":\"0.21.0\"") {
+    if vt_st != 200 || !b_has(g_e2e_body[0..vt_hn2], b"\"pq_group\":\"X25519MLKEM768\"") || !b_has(g_e2e_body[0..vt_hn2], b"\"version\":\"0.24.0\"") {
         kill_all_bg(); eprintln("FAIL: v21 mTLS healthz: st={} body={}", vt_st, str.from_bytes(g_e2e_body[0..vt_hn2])); return 504
     }
 
@@ -4462,6 +4462,353 @@ func main() -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:r
 
     if run_bin(k8d, s36_dn[0..3], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"gracefully") {
         kill_all_bg(); eprintln("FAIL: 36 graceful down failed"); return 611
+    }
+
+    // 37a. Frontier 4: Incremental WAL crash-recovery (SIGKILL) & checkpoint compaction.
+    let s37w_dir = "/tmp/k8d_e2e_v24_wal"
+    let s37w_ep = "127.0.0.1:19595"
+    let s37w_pf = "/tmp/k8d_e2e_v24_wal/srv.pid"
+    let _ = stdfs.RemoveAll(s37w_dir)
+    let _ = fs.mkdir_all(s37w_dir)
+    var s37w_args: [8]str = [k8d, "server", "--dir", s37w_dir, "--listen", s37w_ep, "--no-mtls", "--no-auth"]
+    if !spawn_bg(s37w_pf, s37w_args[0..8]) || !wait_http(s37w_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 37a wal server start"); return 620
+    }
+    if http_post(s37w_ep, b"/api/v1/cron", b"", b"", b"{\"name\":\"wal-crash-cron\",\"every_seconds\":60,\"command\":\"echo wal-ok\"}", &mut out_n) < 200 {
+        kill_all_bg(); eprintln("FAIL: 37a cron create"); return 621
+    }
+    if http_post(s37w_ep, b"/api/v1/artifacts?key=wal%2Fsurvive.txt&run_id=walrun1&content_type=text%2Fplain", b"", b"", b"wal_durable_payload", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37a artifact create"); return 622
+    }
+    // Verify state.wal exists and has non-zero frames BEFORE compaction.
+    let s37w_wal_path = "/tmp/k8d_e2e_v24_wal/.eusocia/cluster/state.wal"
+    if !fs.exists(s37w_wal_path) {
+        kill_all_bg(); eprintln("FAIL: 37a state.wal missing after mutations"); return 623
+    }
+    let wfd = fs.open_ro(s37w_wal_path) ?? -1i32
+    var wal_sz = 0u64
+    if wfd >= 0 { wal_sz = fs.fsize(wfd) ?? 0u64; fs.close(wfd) }
+    if wal_sz == 0u64 {
+        kill_all_bg(); eprintln("FAIL: 37a state.wal is empty after mutations"); return 624
+    }
+    // Abrupt SIGKILL crash (no graceful shutdown!).
+    var s37w_pb: [32]u8
+    let s37w_pn = read_file_all(s37w_pf, s37w_pb[0..32])
+    if s37w_pn > 0 { kill_pid((text.ParseInt(s37w_pb[0..s37w_pn as usize]) ?? 0i64) as i32) }
+    cluster.WaitPollMs(100u32)
+    // Restart server on same dir and verify WAL replayed every committed mutation!
+    if !spawn_bg(s37w_pf, s37w_args[0..8]) || !wait_http(s37w_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 37a wal server restart"); return 625
+    }
+    if http_get_st(s37w_ep, b"/api/v1/status", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"\"wal\":") || b_has(g_e2e_body[0..out_n], b"\"replayed\":0") {
+        kill_all_bg(); eprintln("FAIL: 37a wal replay status bad: {}", str.from_bytes(g_e2e_body[0..out_n])); return 626
+    }
+    if http_get_st(s37w_ep, b"/api/v1/crons", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"wal-crash-cron") {
+        kill_all_bg(); eprintln("FAIL: 37a cron lost after SIGKILL WAL replay"); return 627
+    }
+    if http_get_st(s37w_ep, b"/api/v1/artifacts", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"wal/survive.txt") {
+        kill_all_bg(); eprintln("FAIL: 37a artifact lost after SIGKILL WAL replay"); return 628
+    }
+    // Compact via GET /api/v1/snapshot and verify state.wal truncated cleanly to 0 bytes!
+    if http_get_st(s37w_ep, b"/api/v1/snapshot", &mut out_n) != 200 || !cluster.HasTBS1Magic(g_e2e_body[0..out_n]) {
+        kill_all_bg(); eprintln("FAIL: 37a snapshot compaction failed"); return 629
+    }
+    let wfd2 = fs.open_ro(s37w_wal_path) ?? -1i32
+    var wal_sz2 = 0u64
+    if wfd2 >= 0 { wal_sz2 = fs.fsize(wfd2) ?? 0u64; fs.close(wfd2) }
+    if wal_sz2 != 0u64 {
+        kill_all_bg(); eprintln("FAIL: 37a state.wal not compacted after snapshot (size={})", wal_sz2); return 630
+    }
+    kill_all_bg()
+
+    // 37b. Frontier 4: BM25 Search & Recall (/api/v1/search, k8d search, MCP k8d_search,
+    // RBAC 401/403 enforcement, and zero secret leakage in BM25 index or snippets).
+    let s37s_dir = "/tmp/k8d_e2e_v24_search"
+    let s37s_ep = "127.0.0.1:19596"
+    let s37s_pf = "/tmp/k8d_e2e_v24_search/srv.pid"
+    let s37s_tok = "e2e-search-admin-secret-tok"
+    let _ = stdfs.RemoveAll(s37s_dir)
+    let _ = fs.mkdir_all(s37s_dir)
+    var s37s_args: [9]str = [k8d, "server", "--dir", s37s_dir, "--listen", s37s_ep, "--no-mtls", "--token", s37s_tok]
+    if !spawn_bg(s37s_pf, s37s_args[0..9]) || !wait_http(s37s_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 37b search server start"); return 631
+    }
+    if http_post(s37s_ep, b"/api/v1/nodes/register", s37s_tok.as_bytes(), b"", b"{\"node_id\":\"srch-local\",\"addr\":\"127.0.0.1\",\"capacity\":8,\"isolation\":\"local\"}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b node register"); return 632
+    }
+    if http_post(s37s_ep, b"/api/v1/secrets", s37s_tok.as_bytes(), b"", b"{\"name\":\"BM25_E2E_KEY\",\"namespace\":\"default\",\"value\":\"ULTRA_SECRET_LEAK_GUARD_7741\"}", &mut out_n) < 200 {
+        kill_all_bg(); eprintln("FAIL: 37b secret set"); return 633
+    }
+    if http_post(s37s_ep, b"/api/v1/jobs/submit", s37s_tok.as_bytes(), b"", b"{\"name\":\"bm25-job\",\"isolation\":\"local\",\"secrets\":[\"BM25_E2E_KEY\"],\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo bm25_falcon_output $BM25_E2E_KEY\"]}]}", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b job submit"); return 634
+    }
+    if http_post(s37s_ep, b"/api/v1/artifacts?key=docs%2Fbm25_quartz_report.md&run_id=r-bm25&content_type=text%2Fmarkdown", s37s_tok.as_bytes(), b"", b"quartz body", &mut out_n) != 200 {
+        kill_all_bg(); eprintln("FAIL: 37b artifact put"); return 635
+    }
+    // Unauthenticated search MUST fail with 401!
+    if http_get_st(s37s_ep, b"/api/v1/search?q=bm25_falcon_output", &mut out_n) != 401 {
+        kill_all_bg(); eprintln("FAIL: 37b unauth search did not return 401"); return 636
+    }
+    // Worker token MUST fail with 403!
+    var wk_tok_b: [384]u8
+    let wk_tok_n = cluster.MintScopedToken(s37s_tok.as_bytes(), b"worker", b"worker-srch", 0i64, wk_tok_b[0..384])
+    var wsrch_st = 0i32
+    let _ = cluster.HttpCallWithHeaders(s37s_ep, b"GET", b"/api/v1/search?q=bm25_falcon_output", wk_tok_b[0..wk_tok_n], b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut wsrch_st)
+    if wsrch_st != 403 {
+        kill_all_bg(); eprintln("FAIL: 37b worker search did not return 403 (got {})", wsrch_st); return 637
+    }
+    // Admin CLI `k8d search` finds job step, redacts secret, and never leaks secret value!
+    var scli: [9]str = ["search", "bm25_falcon_output", "--limit", "5", "--json", "--server", s37s_ep, "--token", s37s_tok]
+    if run_bin(k8d, scli[0..9], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"kind\":\"job_step\"") || !b_has(g_e2e_out[0..out_n], b"[REDACTED]") || b_has(g_e2e_out[0..out_n], b"ULTRA_SECRET_LEAK_GUARD_7741") {
+        kill_all_bg(); eprintln("FAIL: 37b k8d search step recall/redaction bad: {}", str.from_bytes(g_e2e_out[0..out_n])); return 638
+    }
+    // Querying for the raw secret value MUST yield count=0!
+    var scli_sec: [8]str = ["search", "ULTRA_SECRET_LEAK_GUARD_7741", "--json", "--server", s37s_ep, "--token", s37s_tok, "--no-mtls"]
+    if run_bin(k8d, scli_sec[0..8], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"count\":0") {
+        kill_all_bg(); eprintln("FAIL: 37b secret leaked into BM25 index: {}", str.from_bytes(g_e2e_out[0..out_n])); return 639
+    }
+    // Artifact recall + MCP `k8d_search` tool!
+    var scli_art: [7]str = ["search", "bm25_quartz_report", "--json", "--server", s37s_ep, "--token", s37s_tok]
+    if run_bin(k8d, scli_art[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"\"kind\":\"artifact\"") {
+        kill_all_bg(); eprintln("FAIL: 37b artifact BM25 recall failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 640
+    }
+    if http_post(s37s_ep, b"/mcp", s37s_tok.as_bytes(), b"", b"{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"k8d_search\",\"arguments\":{\"query\":\"bm25_falcon_output\",\"limit\":5}}}", &mut out_n) != 200 || !b_has(g_e2e_body[0..out_n], b"job_step") || b_has(g_e2e_body[0..out_n], b"ULTRA_SECRET_LEAK_GUARD_7741") {
+        kill_all_bg(); eprintln("FAIL: 37b MCP k8d_search bad: {}", str.from_bytes(g_e2e_body[0..out_n])); return 641
+    }
+
+    // 37c. Direct proc.start OCI + live streaming logs (?follow=1) for OCI steps (and VM when KVM ready).
+    if fs.exists("/usr/bin/crun") {
+        let oci_st = http_post(s37s_ep, b"/api/v1/jobs/submit?async=1", s37s_tok.as_bytes(), b"", b"{\"name\":\"oci-stream-e2e\",\"isolation\":\"oci\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo OCI_LIVE_CHUNK1; sleep 0.2; echo OCI_LIVE_CHUNK2\"]}]}", &mut out_n)
+        if oci_st != 202 {
+            kill_all_bg(); eprintln("FAIL: 37c oci async submit got {}", oci_st); return 642
+        }
+        var orid_b: [64]u8
+        let orid_n = b_copy(orid_b[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+        let ofd = net.dial_timeout(s37s_ep, 2000u32) ?? -1i32
+        var oreq: [384]u8
+        var op = b_copy(oreq[0..384], b"GET /api/v1/jobs/logs?follow=1&run_id=")
+        op = op + b_copy(oreq[op..384], orid_b[0..orid_n])
+        op = op + b_copy(oreq[op..384], b" HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ")
+        op = op + b_copy(oreq[op..384], s37s_tok.as_bytes())
+        op = op + b_copy(oreq[op..384], b"\r\nConnection: close\r\n\r\n")
+        let _ = net.write_timeout(ofd, oreq[0..op], 3000u32)
+        var obuf: [16384]u8
+        var ogot: usize = 0
+        while ogot < obuf.len {
+            let rr = net.read_timeout(ofd, obuf[ogot..obuf.len], 8000u32)
+            if rr.err != 0 || rr.val == 0 { break }
+            ogot = ogot + rr.val
+        }
+        net.close(ofd)
+        if !b_has(obuf[0..ogot], b"event: log") || !b_has(obuf[0..ogot], b"OCI_LIVE_CHUNK1") || !b_has(obuf[0..ogot], b"OCI_LIVE_CHUNK2") || !b_has(obuf[0..ogot], b"event: done") {
+            kill_all_bg(); eprintln("FAIL: 37c oci log follow bad: {}", str.from_bytes(obuf[0..ogot])); return 643
+        }
+    }
+    if has_t2_kvm {
+        let vm_ast = http_post(s37s_ep, b"/api/v1/jobs/submit?async=1", s37s_tok.as_bytes(), b"", b"{\"name\":\"vm-stream-e2e\",\"isolation\":\"vm\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"echo VM_LIVE_STREAM_OK\"]}]}", &mut out_n)
+        if vm_ast != 202 {
+            kill_all_bg(); eprintln("FAIL: 37c vm async submit got {}", vm_ast); return 644
+        }
+        var vrid_b: [64]u8
+        let vrid_n = b_copy(vrid_b[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+        let vfd = net.dial_timeout(s37s_ep, 2000u32) ?? -1i32
+        var vreq: [384]u8
+        var vp = b_copy(vreq[0..384], b"GET /api/v1/jobs/logs?follow=1&run_id=")
+        vp = vp + b_copy(vreq[vp..384], vrid_b[0..vrid_n])
+        vp = vp + b_copy(vreq[vp..384], b" HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ")
+        vp = vp + b_copy(vreq[vp..384], s37s_tok.as_bytes())
+        vp = vp + b_copy(vreq[vp..384], b"\r\nConnection: close\r\n\r\n")
+        let _ = net.write_timeout(vfd, vreq[0..vp], 3000u32)
+        var vbuf: [16384]u8
+        var vgot: usize = 0
+        while vgot < vbuf.len {
+            let rr = net.read_timeout(vfd, vbuf[vgot..vbuf.len], 15000u32)
+            if rr.err != 0 || rr.val == 0 { break }
+            vgot = vgot + rr.val
+        }
+        net.close(vfd)
+        if !b_has(vbuf[0..vgot], b"event: log") || !b_has(vbuf[0..vgot], b"VM_LIVE_STREAM_OK") || !b_has(vbuf[0..vgot], b"event: done") {
+            kill_all_bg(); eprintln("FAIL: 37c vm log follow bad: {}", str.from_bytes(vbuf[0..vgot])); return 645
+        }
+    }
+    kill_all_bg()
+
+    // 37d. Frontier 4: Transparent PQ std.mesh Service Mesh Tunneling (zero CNI / zero iptables).
+    let s37ma_dir = "/tmp/k8d_e2e_v24_mesh_a"
+    let s37mb_dir = "/tmp/k8d_e2e_v24_mesh_b"
+    let s37mc_dir = "/tmp/k8d_e2e_v24_mesh_rogue"
+    let s37ma_ep = "127.0.0.1:19597"
+    let s37mb_ep = "127.0.0.1:19598"
+    let s37mb_udp = "127.0.0.1:19599"
+    let _ = stdfs.RemoveAll(s37ma_dir)
+    let _ = stdfs.RemoveAll(s37mb_dir)
+    let _ = stdfs.RemoveAll(s37mc_dir)
+    let _ = fs.mkdir_all(s37ma_dir)
+    let _ = fs.mkdir_all(s37mb_dir)
+    let _ = fs.mkdir_all(s37mc_dir)
+    var mka: [4]str = ["mesh", "keygen", "--dir", s37ma_dir]
+    var mkb: [4]str = ["mesh", "keygen", "--dir", s37mb_dir]
+    var mkc: [4]str = ["mesh", "keygen", "--dir", s37mc_dir]
+    if run_bin(k8d, mka[0..4], 10000u32, &mut out_n) != 0 || run_bin(k8d, mkb[0..4], 10000u32, &mut out_n) != 0 || run_bin(k8d, mkc[0..4], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 37d mesh keygen"); return 646
+    }
+    let pub_a_path = "/tmp/k8d_e2e_v24_mesh_a/.k8d/mesh.pub"
+    let pub_b_path = "/tmp/k8d_e2e_v24_mesh_b/.k8d/mesh.pub"
+    var pub_b_hex: [4096]u8
+    let pbn = read_file_all(pub_b_path, pub_b_hex[0..4096])
+    if pbn <= 0 { kill_all_bg(); eprintln("FAIL: 37d read pub_b"); return 647 }
+    var pbt = pbn as usize
+    while pbt > 0 && (pub_b_hex[pbt - 1] == 10u8 || pub_b_hex[pbt - 1] == 13u8) { pbt = pbt - 1 }
+    let pub_b_str = str.from_bytes(pub_b_hex[0..pbt])
+
+    // Start Node B with PQ UDP mesh listener authorizing Node A (NOT Rogue C!).
+    var s37mb_args: [12]str = [k8d, "server", "--dir", s37mb_dir, "--listen", s37mb_ep, "--no-mtls", "--no-auth", "--mesh-listen", s37mb_udp, "--mesh-peer-pk", pub_a_path]
+    if !spawn_bg("/tmp/k8d_e2e_v24_mesh_b/srv.pid", s37mb_args[0..12]) || !wait_http(s37mb_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 37d mesh server B start"); return 648
+    }
+    // Register local Cloud Function + svc-mesh service `pq-svc` on Node B.
+    let _ = http_post(s37mb_ep, b"/api/v1/nodes/register", b"", b"", b"{\"node_id\":\"mb-local\",\"addr\":\"127.0.0.1\",\"capacity\":8,\"isolation\":\"local\"}", &mut out_n)
+    if http_post(s37mb_ep, b"/api/v1/functions", b"", b"", b"{\"name\":\"pq-fn\",\"isolation\":\"local\",\"argv\":[\"/bin/sh\",\"-c\",\"printf PQ_TUNNEL_OK:%s \\\"$K8D_FN_BODY\\\"\"]}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: 37d deploy pq-fn on B"); return 649
+    }
+    if http_post(s37mb_ep, b"/api/v1/mesh/services", b"", b"", b"{\"name\":\"pq-svc\",\"kind\":\"function\",\"target\":\"pq-fn\"}", &mut out_n) != 201 {
+        kill_all_bg(); eprintln("FAIL: 37d register pq-svc on B"); return 650
+    }
+
+    // Start Node A and register remote PQ UDP mesh service pointing at Node B!
+    var s37ma_args: [8]str = [k8d, "server", "--dir", s37ma_dir, "--listen", s37ma_ep, "--no-mtls", "--no-auth"]
+    if !spawn_bg("/tmp/k8d_e2e_v24_mesh_a/srv.pid", s37ma_args[0..8]) || !wait_http(s37ma_ep, b"/healthz", 5000u32, &mut out_n) {
+        kill_all_bg(); eprintln("FAIL: 37d mesh server A start"); return 651
+    }
+    // Bad peer_pk must fail closed!
+    var mreg_bad: [9]str = ["svc-mesh", "register", "bad-pq", "--mesh-peer", s37mb_udp, "--peer-pk", "deadbeef", "--server", s37ma_ep]
+    if run_bin(k8d, mreg_bad[0..9], 10000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: 37d invalid peer-pk accepted!"); return 652
+    }
+    var mreg_ok: [9]str = ["svc-mesh", "register", "pq-svc", "--mesh-peer", s37mb_udp, "--peer-pk", pub_b_str, "--server", s37ma_ep]
+    if run_bin(k8d, mreg_ok[0..9], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 37d register pq-svc on A: {}", str.from_bytes(g_e2e_out[0..out_n])); return 653
+    }
+    var mcall_ok: [7]str = ["svc-mesh", "call", "pq-svc", "--data", "quantum-payload", "--server", s37ma_ep]
+    if run_bin(k8d, mcall_ok[0..7], 10000u32, &mut out_n) != 0 || !b_has(g_e2e_out[0..out_n], b"PQ_TUNNEL_OK:quantum-payload") {
+        kill_all_bg(); eprintln("FAIL: 37d PQ UDP svc-mesh call failed: {}", str.from_bytes(g_e2e_out[0..out_n])); return 654
+    }
+    // Rogue Node C (not in Node B's authorized peers) MUST be rejected fail-closed!
+    var mreg_c: [9]str = ["svc-mesh", "register", "pq-svc", "--mesh-peer", s37mb_udp, "--peer-pk", pub_b_str, "--dir", s37mc_dir]
+    if run_bin(k8d, mreg_c[0..9], 10000u32, &mut out_n) != 0 {
+        kill_all_bg(); eprintln("FAIL: 37d register pq-svc on rogue C"); return 655
+    }
+    var mcall_c: [8]str = ["svc-mesh", "call", "pq-svc", "--data", "rogue", "--dir", s37mc_dir, "--local"]
+    if run_bin(k8d, mcall_c[0..8], 8000u32, &mut out_n) == 0 {
+        kill_all_bg(); eprintln("FAIL: 37d rogue peer C was NOT rejected!"); return 656
+    }
+    kill_all_bg()
+    let _ = stdfs.RemoveAll(s37w_dir)
+    let _ = stdfs.RemoveAll(s37s_dir)
+    let _ = stdfs.RemoveAll(s37ma_dir)
+    let _ = stdfs.RemoveAll(s37mb_dir)
+    let _ = stdfs.RemoveAll(s37mc_dir)
+
+    // 37e. Frontier 2: Airgapped (-nic none) Tier-2 KVM MicroVM Scoped Factotum (9P2000.L)
+    //      + L7 Egress Bridge over virtio-serial (/dev/vport0p2 & /dev/vport0p3).
+    if has_t2_kvm {
+        let vm_dir = "/tmp/k8d_vmc"
+        let vm_tgt_dir = "/tmp/k8d_vmc_tgt"
+        let vm_ep = "127.0.0.1:18570"
+        let vm_tgt_ep = "127.0.0.1:18571"
+        let vm_tok = "e2e-vmcap-admin-tok"
+        let _ = stdfs.RemoveAll(vm_dir)
+        let _ = stdfs.RemoveAll(vm_tgt_dir)
+        let _ = fs.mkdir_all(vm_dir)
+        let _ = fs.mkdir_all(vm_tgt_dir)
+
+        // Independent host HTTP target for allowlisted L7 egress from inside -nic none KVM.
+        var tgt_args: [8]str = [k8d, "server", "--dir", vm_tgt_dir, "--listen", vm_tgt_ep, "--no-mtls", "--no-auth"]
+        if !spawn_bg("/tmp/k8d_vmc_tgt/srv.pid", tgt_args[0..8]) || !wait_http(vm_tgt_ep, b"/healthz", 5000u32, &mut out_n) {
+            kill_all_bg(); eprintln("FAIL: 37e target HTTP server start"); return 657
+        }
+        var vm_srv_args: [9]str = [k8d, "server", "--dir", vm_dir, "--listen", vm_ep, "--no-mtls", "--token", vm_tok]
+        if !spawn_bg("/tmp/k8d_vmc/srv.pid", vm_srv_args[0..9]) || !wait_http(vm_ep, b"/healthz", 5000u32, &mut out_n) {
+            kill_all_bg(); eprintln("FAIL: 37e vm cap server start"); return 658
+        }
+        if http_post(vm_ep, b"/api/v1/nodes/register", vm_tok.as_bytes(), b"", b"{\"node_id\":\"vm-node\",\"addr\":\"127.0.0.1\",\"capacity\":8,\"isolation\":\"vm\"}", &mut out_n) != 200 {
+            kill_all_bg(); eprintln("FAIL: 37e register vm node"); return 659
+        }
+        // Store two secrets: only VM_ALLOWED_KEY is granted to Job 1 via step namespace.factotum.
+        if http_post(vm_ep, b"/api/v1/secrets", vm_tok.as_bytes(), b"", b"{\"name\":\"VM_ALLOWED_KEY\",\"namespace\":\"default\",\"value\":\"vm-secret-alpha-999\"}", &mut out_n) < 200 {
+            kill_all_bg(); eprintln("FAIL: 37e set VM_ALLOWED_KEY"); return 660
+        }
+        if http_post(vm_ep, b"/api/v1/secrets", vm_tok.as_bytes(), b"", b"{\"name\":\"VM_DENIED_KEY\",\"namespace\":\"default\",\"value\":\"vm-secret-beta-888\"}", &mut out_n) < 200 {
+            kill_all_bg(); eprintln("FAIL: 37e set VM_DENIED_KEY"); return 661
+        }
+        var exp_vm_sig: [64]u8
+        let _ = cluster.HmacSha256Hex(b"vm-secret-alpha-999", b"hello-airgapped-kvm", exp_vm_sig[0..64])
+
+        // Upload a pure-Kuda 9P2000.L Factotum probe into a read-only CoW volume for the guest.
+        if http_post(vm_ep, b"/api/v1/volumes", vm_tok.as_bytes(), b"", b"{\"name\":\"probevol\"}", &mut out_n) != 201 {
+            kill_all_bg(); eprintln("FAIL: 37e create probevol"); return 662
+        }
+        let vm_probe_src = b"pkg main\nimport (\n    std.plan9 as p9\n)\nfunc has_sub(hay: []u8, ndl: []u8) -> bool {\n    if ndl.len == 0 || hay.len < ndl.len { return false }\n    for i in 0usize..(hay.len - ndl.len + 1) {\n        var ok = true\n        for j in 0usize..ndl.len {\n            if hay[i + j] != ndl[j] { ok = false; break }\n        }\n        if ok { return true }\n    }\n    return false\n}\nfunc xchg(fd: i32, req: []u8, mut resp: []mut u8) -> usize uses /fs:rw {\n    var sent: usize = 0\n    while sent < req.len {\n        let w = fs.write_fd(fd, req[sent..req.len])\n        if w.err != 0 || w.val == 0 { return 0 }\n        sent = sent + w.val\n    }\n    var got: usize = 0\n    while got < 4 {\n        let r = fs.read_fd(fd, resp[got..4])\n        if r.err != 0 || r.val == 0 { return 0 }\n        got = got + r.val\n    }\n    var pos: usize = 0\n    let tot = (p9.GetU32(resp[0..4], 0, &mut pos) ?? 0u32) as usize\n    if tot < 7 || tot > resp.len { return 0 }\n    while got < tot {\n        let r = fs.read_fd(fd, resp[got..tot])\n        if r.err != 0 || r.val == 0 { return 0 }\n        got = got + r.val\n    }\n    return tot\n}\nfunc egress_call(dev: str, req: []u8, mut out: []mut u8) -> usize uses /fs:rw, /clock:ro {\n    for _ in 0usize..10 {\n        let fd = fs.open_rw(dev) ?? -1i32\n        if fd < 0 { clock.sleep_ms(30u32); continue }\n        var sent: usize = 0\n        var wok = true\n        while sent < req.len {\n            let w = fs.write_fd(fd, req[sent..req.len])\n            if w.err != 0 || w.val == 0 { wok = false; break }\n            sent = sent + w.val\n        }\n        if !wok { fs.close(fd); clock.sleep_ms(50u32); continue }\n        var tot: usize = 0\n        while tot < out.len {\n            let r = fs.read_fd(fd, out[tot..out.len])\n            if r.err != 0 || r.val == 0 { break }\n            tot = tot + r.val\n        }\n        fs.close(fd)\n        if tot > 0 { return tot }\n        clock.sleep_ms(50u32)\n    }\n    return 0\n}\nfunc main() -> i32 uses /fs:rw, /env:ro, /clock:ro, /io/stdout:wo {\n    var nd: [2048]u8\n    let nfd = fs.open_ro(\"/proc/net/dev\") ?? -1i32\n    var ndn: usize = 0\n    if nfd >= 0 {\n        ndn = fs.read_fd(nfd, nd[0..2048]) ?? 0usize\n        fs.close(nfd)\n    }\n    if has_sub(nd[0..ndn], b\"eth0\") { println(\"HAS_NIC\"); return 10 }\n    println(\"AIRGAP_ZERO_NIC\")\n    let fdev = os.env(\"CELLS_FACTOTUM_DEV\") ?? \"\"\n    let edev = os.env(\"CELLS_EGRESS_DEV\") ?? \"\"\n    println(\"FDEV={} EDEV={}\", fdev, edev)\n    let sa = os.env(\"VM_ALLOWED_KEY\") ?? \"\"\n    let sb = os.env(\"VM_DENIED_KEY\") ?? \"\"\n    if sa.len > 0 || sb.len > 0 { println(\"ENV_LEAK\"); return 11 }\n    println(\"ENV_NO_RAW_SECRET\")\n    var eb: [2048]u8\n    let e1 = egress_call(edev, b\"{\\\"method\\\":\\\"GET\\\",\\\"url\\\":\\\"http://127.0.0.1:18571/healthz\\\",\\\"cost_micros\\\":10,\\\"body\\\":\\\"\\\"}\\n\", eb[0..2048])\n    println(\"EGRESS1={}\", str.from_bytes(eb[0..e1]))\n    clock.sleep_ms(120u32)\n    let e2 = egress_call(edev, b\"{\\\"method\\\":\\\"GET\\\",\\\"url\\\":\\\"http://evil.example/pwn\\\",\\\"cost_micros\\\":10,\\\"body\\\":\\\"\\\"}\\n\", eb[0..2048])\n    println(\"EGRESS2={}\", str.from_bytes(eb[0..e2]))\n    let fd = fs.open_rw(fdev) ?? -1i32\n    if fd < 0 { println(\"FACT_OPEN_FAIL\"); return 1 }\n    var req: [256]u8\n    var rsp: [512]u8\n    let vn = p9.EncodeTversion(req[0..256], p9.P9_NOTAG, p9.P9_DEFAULT_MSIZE, b\"9P2000.L\") ?? 0\n    if xchg(fd, req[0..vn], rsp[0..512]) == 0 { return 2 }\n    let an = p9.EncodeTattach(req[0..256], 1u16, 1u32, p9.P9_NOFID, b\"agent\", b\"\", 0u32) ?? 0\n    if xchg(fd, req[0..an], rsp[0..512]) == 0 { return 3 }\n    var w1: [2]str = [\"sign\", \"VM_ALLOWED_KEY\"]\n    let wn1 = p9.EncodeTwalk(req[0..256], 2u16, 1u32, 2u32, w1[0..2]) ?? 0\n    if xchg(fd, req[0..wn1], rsp[0..512]) == 0 { return 4 }\n    let on1 = p9.EncodeTlopen(req[0..256], 3u16, 2u32, p9.P9_DOTL_RDWR) ?? 0\n    if xchg(fd, req[0..on1], rsp[0..512]) == 0 { return 5 }\n    let tn1 = p9.EncodeTwrite(req[0..256], 4u16, 2u32, 0u64, b\"hello-airgapped-kvm\") ?? 0\n    if xchg(fd, req[0..tn1], rsp[0..512]) == 0 { return 6 }\n    let rdn = p9.EncodeTread(req[0..256], 5u16, 2u32, 0u64, 128u32) ?? 0\n    let rdr = xchg(fd, req[0..rdn], rsp[0..512])\n    let sig = p9.DecodeRread(rsp[0..rdr]) ?? b\"\"\n    println(\"FACT_ALLOWED_SIG={}\", str.from_bytes(sig))\n    var w2: [2]str = [\"sign\", \"VM_DENIED_KEY\"]\n    let wn2 = p9.EncodeTwalk(req[0..256], 6u16, 1u32, 3u32, w2[0..2]) ?? 0\n    let rn2 = xchg(fd, req[0..wn2], rsp[0..512])\n    let h2 = p9.ParseHeader(rsp[0..rn2])\n    if h2.err == 0 && h2.val.msg_type == p9.P9_RLERROR {\n        let ec = p9.DecodeRlerror(rsp[0..rn2]) ?? 0u32\n        println(\"FACT_DENIED_EACCES={}\", ec)\n    } else {\n        println(\"FACT_DENIED_UNEXPECTED\")\n        return 7\n    }\n    fs.close(fd)\n    return 0\n}\n"
+        if http_post(vm_ep, b"/api/v1/volumes/probevol/files/vm_probe.kd", vm_tok.as_bytes(), b"", vm_probe_src, &mut out_n) != 200 {
+            kill_all_bg(); eprintln("FAIL: 37e upload vm_probe.kd"); return 663
+        }
+
+        // Job 1 (Sync -nic none KVM): zero NIC + allowlisted egress (200) + blocked egress (403 EUS5102)
+        // + scoped 9P2000.L Factotum signing (VM_ALLOWED_KEY OK, VM_DENIED_KEY EACCES=13).
+        let vm_cap_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"vmcap1\",\"isolation\":\"vm\",\"allowlist\":\"127.0.0.1\",\"budget_micros\":1000,\"volumes\":[{\"name\":\"probevol\",\"mount\":\"probe\",\"readonly\":true}],\"steps\":[{\"id\":\"s1\",\"namespace\":{\"factotum\":[\"VM_ALLOWED_KEY\"]},\"argv\":[\"/toolchain/kuda\",\"run\",\"/workspace/probe/vm_probe.kd\"]}]}"
+        let vm_j1_st = http_post(vm_ep, b"/api/v1/jobs/submit", vm_tok.as_bytes(), b"", vm_cap_job, &mut out_n)
+        if vm_j1_st != 200 {
+            kill_all_bg(); eprintln("FAIL: 37e sync vm cap job submit got {}: {}", vm_j1_st, str.from_bytes(g_e2e_body[0..out_n])); return 664
+        }
+        let j1_out = g_e2e_body[0..out_n]
+        if !b_has(j1_out, b"AIRGAP_ZERO_NIC") || !b_has(j1_out, b"FDEV=/dev/vport0p2 EDEV=/dev/vport0p3") || !b_has(j1_out, b"ENV_NO_RAW_SECRET") {
+            kill_all_bg(); eprintln("FAIL: 37e vm airgap/dev/env check bad: {}", str.from_bytes(j1_out)); return 665
+        }
+        if !b_has(j1_out, b"EGRESS1=200") || !b_has(j1_out, b"\\\"ok\\\":true") || !b_has(j1_out, b"EGRESS2=403") || !b_has(j1_out, b"EUS5102") {
+            kill_all_bg(); eprintln("FAIL: 37e vm egress bridge allow/deny bad: {}", str.from_bytes(j1_out)); return 666
+        }
+        if !b_has(j1_out, b"FACT_ALLOWED_SIG=") || !b_has(j1_out, exp_vm_sig[0..64]) || !b_has(j1_out, b"FACT_DENIED_EACCES=13") {
+            kill_all_bg(); eprintln("FAIL: 37e vm scoped factotum 9P bridge bad: {}", str.from_bytes(j1_out)); return 667
+        }
+        if b_has(j1_out, b"vm-secret-alpha-999") || b_has(j1_out, b"vm-secret-beta-888") {
+            kill_all_bg(); eprintln("FAIL: 37e raw secret leaked in vm job output!"); return 668
+        }
+
+        // Job 2 (Async -nic none KVM): proves TickAsyncJobs + LeaseCreate + LeasePumpAll + ServiceActorEgressSpool.
+        let vm_async_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"vmcap2\",\"isolation\":\"vm\",\"allowlist\":\"127.0.0.1\",\"budget_micros\":1000,\"volumes\":[{\"name\":\"probevol\",\"mount\":\"probe\",\"readonly\":true}],\"steps\":[{\"id\":\"s1\",\"namespace\":{\"factotum\":[\"VM_ALLOWED_KEY\"]},\"argv\":[\"/toolchain/kuda\",\"run\",\"/workspace/probe/vm_probe.kd\"]}]}"
+        let vm_j2_st = http_post(vm_ep, b"/api/v1/jobs/submit?async=1", vm_tok.as_bytes(), b"", vm_async_job, &mut out_n)
+        if vm_j2_st != 202 {
+            kill_all_bg(); eprintln("FAIL: 37e async vm cap job submit got {}", vm_j2_st); return 669
+        }
+        var j2_rid: [64]u8
+        let j2_rid_n = b_copy(j2_rid[0..64], jstr_val(g_e2e_body[0..out_n], b"run_id"))
+        var j2_lp: [128]u8
+        var j2_p = b_copy(j2_lp[0..128], b"/api/v1/jobs/logs?run_id=")
+        j2_p = j2_p + b_copy(j2_lp[j2_p..128], j2_rid[0..j2_rid_n])
+        var j2_ok = false
+        for _ in 0usize..200 {
+            var lst = 0i32
+            out_n = cluster.HttpCallWithHeaders(vm_ep, b"GET", j2_lp[0..j2_p], vm_tok.as_bytes(), b"", b"", b"", g_e2e_body[0..g_e2e_body.len], &mut lst)
+            if lst == 200 && b_has(g_e2e_body[0..out_n], b"FACT_ALLOWED_SIG=") && b_has(g_e2e_body[0..out_n], exp_vm_sig[0..64]) && b_has(g_e2e_body[0..out_n], b"FACT_DENIED_EACCES=13") && b_has(g_e2e_body[0..out_n], b"EGRESS1=200") && b_has(g_e2e_body[0..out_n], b"EGRESS2=403") {
+                j2_ok = true
+                break
+            }
+            clock.sleep_ms(100u32)
+        }
+        if !j2_ok {
+            kill_all_bg(); eprintln("FAIL: 37e async vm cap job logs bad: {}", str.from_bytes(g_e2e_body[0..out_n])); return 670
+        }
+
+        // Job 3 (Unleased -nic none KVM): no namespace.factotum -> CELLS_FACTOTUM_DEV unset & /dev/vport0p2 blocked!
+        let vm_nolease_job = b"{\"apiVersion\":\"kudanetes.io/v1alpha1\",\"kind\":\"Job\",\"name\":\"vmcap3\",\"isolation\":\"vm\",\"allowlist\":\"127.0.0.1\",\"steps\":[{\"id\":\"s1\",\"argv\":[\"/bin/sh\",\"-c\",\"test -z \\\"$CELLS_FACTOTUM_DEV\\\" && echo NO_FACT_ENV || echo HAS_FACT_ENV; (echo p > /dev/vport0p2 2>/dev/null && echo VP2_LEAK || echo VP2_BLOCKED)\"]}]}"
+        let vm_j3_st = http_post(vm_ep, b"/api/v1/jobs/submit", vm_tok.as_bytes(), b"", vm_nolease_job, &mut out_n)
+        if vm_j3_st != 200 || !b_has(g_e2e_body[0..out_n], b"NO_FACT_ENV") || !b_has(g_e2e_body[0..out_n], b"VP2_BLOCKED") || b_has(g_e2e_body[0..out_n], b"VP2_LEAK") {
+            kill_all_bg(); eprintln("FAIL: 37e unleased vm isolation bad (st={}): {}", vm_j3_st, str.from_bytes(g_e2e_body[0..out_n])); return 671
+        }
+
+        kill_all_bg()
+        let _ = stdfs.RemoveAll(vm_dir)
+        let _ = stdfs.RemoveAll(vm_tgt_dir)
     }
 
     kill_all_bg()

@@ -167,10 +167,9 @@ func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /n
     let lsn = raft.ReplAppend(clock.wall_ns(), rev)
     let _ = raft.ReplFlushDurable(lsn)
 
-    var pbuf: [512]u8
-    let spath = c_join(cluster_dir, "state.tbs1", pbuf[0..512])
-    let sn = read_file_bytes(spath, g_raft_snap_buf[0..2097152])
-    if sn <= 0 {
+    let _ = cluster_dir
+    let sn = EncodeSnapshotBytes(g_raft_snap_buf[0..2097152])
+    if sn == 0 {
         return 0u32
     }
     var acks = 0u32
@@ -183,7 +182,7 @@ func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /n
             b"/api/v1/raft/replicate",
             g_raft.Token[0..g_raft.TokenLen],
             b"application/octet-stream",
-            g_raft_snap_buf[0..sn as usize],
+            g_raft_snap_buf[0..sn],
             g_raft_resp[0..4096],
             &mut status,
         )
@@ -199,10 +198,9 @@ func ReplicateSnapshotToPeers(cluster_dir: str, rev: u64) -> u32 uses /fs:ro, /n
 }
 
 func replicate_snapshot_to_peer(cluster_dir: str, peer_idx: usize, rev: u64) -> bool uses /fs:ro, /net:rw, /clock:ro, /rand:ro {
-    var pbuf: [512]u8
-    let spath = c_join(cluster_dir, "state.tbs1", pbuf[0..512])
-    let sn = read_file_bytes(spath, g_raft_snap_buf[0..2097152])
-    if sn <= 0 { return false }
+    let _ = cluster_dir
+    let sn = EncodeSnapshotBytes(g_raft_snap_buf[0..2097152])
+    if sn == 0 { return false }
     let addr = str.from_bytes(g_raft.Peers[peer_idx][0..g_raft.PeerLens[peer_idx]])
     var status = 0i32
     let _ = HttpCall(
@@ -211,7 +209,7 @@ func replicate_snapshot_to_peer(cluster_dir: str, peer_idx: usize, rev: u64) -> 
         b"/api/v1/raft/replicate",
         g_raft.Token[0..g_raft.TokenLen],
         b"application/octet-stream",
-        g_raft_snap_buf[0..sn as usize],
+        g_raft_snap_buf[0..sn],
         g_raft_resp[0..4096],
         &mut status,
     )
@@ -371,7 +369,7 @@ func HandleRaftAppend(
         return c_copy(resp_out, b"{\"ok\":false,\"need_snapshot\":true}")
     }
     g_raft.LastLogTerm = term
-    let _ = Save(cluster_dir)
+    let _ = SaveIncremental(cluster_dir, t)
     *status_out = 200
     var w = json.JsonInit(resp_out.len)
     json.ObjBegin(&mut w, resp_out)

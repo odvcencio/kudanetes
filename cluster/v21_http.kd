@@ -56,7 +56,7 @@ func v21_handle_functions(
             if BytesHasSub(req.body, b"\"cells\"") {
                 let _ = CellsZygoteWarmup()
             }
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             let _ = gw_send_json(conn, 201, b"", g_http_resp[0..plen])
         } else if rc == -3 {
             let _ = gw_send_json(conn, 500, b"", g_http_resp[0..plen])
@@ -73,7 +73,7 @@ func v21_handle_functions(
         v21_split_after_prefix(ps, "/api/v1/functions/", name_b[0..64], &mut name_n, rest_b[0..128], &mut rest_n)
         if rest_n == 0 && req.method == http.Method.Delete {
             if FnDelete(cluster_dir, t, name_b[0..name_n], now_ms) {
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, t)
                 let _ = gw_write_no_content(conn)
             } else {
                 let _ = gw_send_json(conn, 404, b"", b"{\"error\":\"function not found\"}")
@@ -204,7 +204,7 @@ func v21_handle_functions(
             rev_b[0..48], &mut rev_n, &mut cold, &mut dur_ms,
             g_v21_out[0..g_v21_out.len], &mut out_len,
         )
-        let _ = Save(cluster_dir)
+        let _ = SaveIncremental(cluster_dir, t)
         var nb: [32]u8
         var hp = c_copy(g_v21_hdr[0..512], b"X-K8d-Function: ")
         hp = hp + c_copy(g_v21_hdr[hp..512], name_b[0..name_n])
@@ -408,7 +408,29 @@ func v21_handle_mesh_gpu_import(
     ps: str,
     now_ms: i64,
     is_admin: bool,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+    if ps == "/api/v1/mesh/peers" && req.method == http.Method.Post {
+        if !is_admin {
+            let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: admin role required\"}")
+            return true
+        }
+        var fp: [64]u8
+        var fpl = 0usize
+        let pk_s = str.from_bytes(j_str(req.body, b"peer_pk"))
+        if !MeshSrvAddPeerPkHex(pk_s, fp[0..64], &mut fpl) {
+            let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"invalid ML-DSA-65 peer_pk hex\"}")
+        } else {
+            var w = json.JsonInit(256)
+            json.ObjBegin(&mut w, g_http_resp[0..256])
+            json.Key(&mut w, g_http_resp[0..256], b"ok")
+            json.BoolVal(&mut w, g_http_resp[0..256], true)
+            json.Key(&mut w, g_http_resp[0..256], b"fingerprint")
+            json.StrVal(&mut w, g_http_resp[0..256], fp[0..fpl])
+            json.ObjEnd(&mut w, g_http_resp[0..256])
+            let _ = gw_send_json(conn, 201, b"", g_http_resp[0..w.pos])
+        }
+        return true
+    }
     if ps == "/api/v1/mesh/services" && req.method == http.Method.Get {
         let n = SvcMeshWriteListJSON(g_http_resp[0..g_http_resp.len])
         let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
@@ -483,6 +505,38 @@ func v21_handle_mesh_gpu_import(
             }
             if fst <= 0 { fst = 502i32 }
             let _ = gw_send_bytes(conn, fst as usize, b"application/octet-stream", b"", g_v21_out[0..fn_rn])
+            return true
+        }
+        if g_mesh_svcs[si].TargetKind == MESH_TARGET_MESH {
+            if !g_mesh_svcs[si].PeerPkValid {
+                let _ = gw_send_json(conn, 502, b"", b"{\"error\":\"mesh service missing valid peer_pk\"}")
+                return true
+            }
+            var tgt_b: [192]u8
+            let tgt_n = c_copy(tgt_b[0..192], g_mesh_svcs[si].Target[0..g_mesh_svcs[si].TargetLen])
+            var pk_copy: [1952]u8
+            let _ = c_copy(pk_copy[0..MESH_PK_LEN], g_mesh_svcs[si].PeerPk[0..MESH_PK_LEN])
+            var olen = 0usize
+            let mrc = MeshCallService(
+                cluster_dir,
+                str.from_bytes(tgt_b[0..tgt_n]),
+                pk_copy[0..MESH_PK_LEN],
+                nm,
+                req.body,
+                g_v21_out[0..g_v21_out.len],
+                &mut olen,
+            )
+            if mrc == 0 {
+                g_mesh_svcs[si].CallsOk = g_mesh_svcs[si].CallsOk + 1u64
+                let _ = SaveSvcMesh(cluster_dir)
+                let _ = gw_send_bytes(conn, 200, b"text/plain; charset=utf-8", b"", g_v21_out[0..olen])
+            } else if mrc == -5 {
+                g_mesh_svcs[si].CallsDenied = g_mesh_svcs[si].CallsDenied + 1u64
+                let _ = SaveSvcMesh(cluster_dir)
+                let _ = gw_send_bytes(conn, 403, b"text/plain; charset=utf-8", b"", g_v21_out[0..olen])
+            } else {
+                let _ = gw_send_bytes(conn, 502, b"text/plain; charset=utf-8", b"", g_v21_out[0..olen])
+            }
             return true
         }
         // MESH_TARGET_HTTP: forward POST body directly to registered target URL/host:port.
@@ -577,7 +631,7 @@ func gw_handle_v21_routes(
     now_ms: i64,
     is_admin: bool,
     mut parked_out: &mut bool,
-) -> bool uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
+) -> bool uses /fs:rw, /proc:exec, /net:rw, /net/udp:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     *parked_out = false
     if v21_handle_functions(conn, cluster_dir, t, req_buf, req, ps, now_ms, parked_out) { return true }
     if v21_handle_volumes(conn, cluster_dir, req, ps, now_ms, is_admin) { return true }

@@ -104,6 +104,7 @@ func WriteMCPToolsJSON(mut dst: []mut u8) -> usize {
     mcp_add_tool_desc(&mut w, dst, b"k8d_svc_mesh_list", b"List identity-routed PQ service mesh definitions and ACL counters.", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_gpu_list", b"List discovered local/simulated GPU devices and active exclusive actor leases.", b"{\"type\":\"object\",\"properties\":{}}")
     mcp_add_tool_desc(&mut w, dst, b"k8d_import_k8s", b"Purely translate multi-document Kubernetes YAML into native Kudanetes JSON specs.", b"{\"type\":\"object\",\"properties\":{\"yaml\":{\"type\":\"string\"}},\"required\":[\"yaml\"]}")
+    mcp_add_tool_desc(&mut w, dst, b"k8d_search", b"BM25 ranked full-text recall over scrubbed job step logs, cluster events, and artifact metadata.", b"{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}")
     json.ArrEnd(&mut w, dst)
     if w.overflow { return 0 }
     return w.pos
@@ -161,7 +162,7 @@ func HandleMCPRequest(
         json.Key(&mut w, resp_out, b"name")
         json.StrVal(&mut w, resp_out, b"kudanetes")
         json.Key(&mut w, resp_out, b"version")
-        json.StrVal(&mut w, resp_out, b"0.21.0")
+        json.StrVal(&mut w, resp_out, b"0.24.0")
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
         json.ObjEnd(&mut w, resp_out)
@@ -595,6 +596,25 @@ func HandleMCPRequest(
             let yn = json_unescape_copy(j_str(args, b"yaml"), ybuf[0..16384])
             let kn = K8sImportYAML(ybuf[0..yn], g_mcp_inner[0..g_mcp_inner.len])
             mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..kn], kn == 0)
+            return w.pos
+        }
+        if c_eq(tname, b"k8d_search") {
+            if VaultIsSealed() {
+                mcp_write_tool_result(&mut w, resp_out, id_raw, b"{\"error\":\"vault is sealed; search unavailable until unsealed\"}", true)
+                return w.pos
+            }
+            var qbuf: [512]u8
+            let qn = json_unescape_copy(j_str(args, b"query"), qbuf[0..512])
+            let lim_i = j_i64(args, b"limit", SEARCH_DEFAULT_LIMIT as i64)
+            var lim = SEARCH_DEFAULT_LIMIT
+            if lim_i > 0 && lim_i <= (SEARCH_MAX_LIMIT as i64) { lim = lim_i as usize }
+            else { lim = 0 }
+            if !SearchRbacGate(true, true, qn, lim, SEARCH_MAX_LIMIT) {
+                mcp_write_tool_result(&mut w, resp_out, id_raw, b"{\"error\":\"query and limit (1..64) are required\"}", true)
+                return w.pos
+            }
+            let sn = SearchQueryJSON(t, qbuf[0..qn], lim, g_mcp_inner[0..g_mcp_inner.len])
+            mcp_write_tool_result(&mut w, resp_out, id_raw, g_mcp_inner[0..sn], sn == 0)
             return w.pos
         }
 

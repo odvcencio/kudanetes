@@ -24,7 +24,7 @@ func met_u64(mut dst: []mut u8, pos: usize, v: u64) -> usize {
 
 func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     var p = 0usize
-    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.21.0\",backend=\"deltadb-v0.8.0\"} 1\n")
+    p = met_put(dst, p, b"# HELP kudanetes_info Kudanetes version and backend info.\n# TYPE kudanetes_info gauge\nkudanetes_info{version=\"0.24.0\",backend=\"deltadb-v0.9.0\"} 1\n")
 
     p = met_put(dst, p, b"# HELP kudanetes_revision Monotonic DeltaDB state revision.\n# TYPE kudanetes_revision counter\nkudanetes_revision ")
     p = met_u64(dst, p, t.Revision)
@@ -206,6 +206,18 @@ func WritePrometheusMetrics(t: &Tables, mut dst: []mut u8) -> usize {
     p = met_u64(dst, p, zg_execs)
     p = met_put(dst, p, b"\n# TYPE kudanetes_cells_zygote_last_duration_ns gauge\nkudanetes_cells_zygote_last_duration_ns ")
     p = met_u64(dst, p, zg_last_ns)
+    var wf = 0u64
+    var wb = 0u64
+    var wrp = 0u64
+    var wcp = 0u64
+    var wct = 0u64
+    WalStats(&mut wf, &mut wb, &mut wrp, &mut wcp, &mut wct)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_wal_frames gauge\nkudanetes_wal_frames ")
+    p = met_u64(dst, p, wf)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_wal_bytes gauge\nkudanetes_wal_bytes ")
+    p = met_u64(dst, p, wb)
+    p = met_put(dst, p, b"\n# TYPE kudanetes_wal_compactions_total counter\nkudanetes_wal_compactions_total ")
+    p = met_u64(dst, p, wcp)
     p = met_put(dst, p, b"\n")
     return p
 }

@@ -1,0 +1,405 @@
+// BM25 Full-Text Search & Recall backed by deltadb.search (deltadb v0.9.0).
+// Indexes JobSteps (stdout/status/step_id), ClusterEvents (kind/subject/detail),
+// and Artifacts (key/run_id/content_type/digest) while enforcing strict secret
+// redaction (zero secret values ever enter the BM25 index or search results) and
+// fail-closed admin RBAC.
+pkg cluster
+
+import (
+    deltadb.search
+    deltadb.storage
+    std.json
+)
+
+const (
+    SEARCH_MAX_DOCS: usize = 2048
+    SEARCH_MAX_LIMIT: usize = 64
+    SEARCH_DEFAULT_LIMIT: usize = 10
+
+    SEARCH_KIND_STEP: u8 = 1
+    SEARCH_KIND_EVENT: u8 = 2
+    SEARCH_KIND_ARTIFACT: u8 = 3
+)
+
+struct SearchDocMeta {
+    InUse: bool,
+    ExtID: u64,
+    Kind: u8,
+    Key: [160]u8,
+    KeyLen: usize,
+    RunID: [64]u8,
+    RunIDLen: usize,
+    Subject: [128]u8,
+    SubjectLen: usize,
+    TsMs: i64,
+}
+
+var g_sdocs: [2048]SearchDocMeta
+var g_sdoc_next_slot: usize = 0
+var g_sdoc_next_ext: u64 = 1u64
+var g_srch_init: bool = false
+var g_srch_need_rebuild: bool = false
+var g_srch_last_rev: u64 = 0u64
+var g_srch_last_ev_id: u64 = 0u64
+var g_srch_doc_buf: [20480]u8
+var g_srch_snip_buf: [512]u8
+var g_srch_field_buf: [256]u8
+var g_srch_scan: [256]u32
+var g_srch_sec_scan: [256]u32
+var g_srch_sec_plain: [4096]u8
+var g_srch_sec_raw: [4096]u8
+var g_srch_sec_name: [128]u8
+var g_srch_sec_ns: [128]u8
+var g_srch_cell_tmp: [16384]u8
+
+// SearchRbacGate enforces fail-closed authorization and query bounds for BM25 recall.
+// Matches the formal `search_rbac_and_redaction_gate` proof in tests/verify_ingress.kd.
+func SearchRbacGate(is_admin: bool, auth_ok: bool, query_len: usize, limit: usize, max_limit: usize) -> bool {
+    return is_admin && auth_ok && query_len > 0 && limit > 0 && limit <= max_limit
+}
+
+func SearchResetAll() {
+    search.SearchReset()
+    search.SearchSetCodeMode(true)
+    for i in 0usize..SEARCH_MAX_DOCS {
+        g_sdocs[i].InUse = false
+        g_sdocs[i].ExtID = 0u64
+        g_sdocs[i].KeyLen = 0
+        g_sdocs[i].RunIDLen = 0
+        g_sdocs[i].SubjectLen = 0
+    }
+    g_sdoc_next_slot = 0
+    g_sdoc_next_ext = 1u64
+    g_srch_init = true
+    g_srch_need_rebuild = false
+    g_srch_last_rev = 0u64
+    g_srch_last_ev_id = 0u64
+}
+
+func SearchMarkRebuild() {
+    g_srch_need_rebuild = true
+}
+
+func search_kind_bytes(k: u8) -> []u8 {
+    if k == SEARCH_KIND_STEP { return b"job_step" }
+    if k == SEARCH_KIND_EVENT { return b"event" }
+    if k == SEARCH_KIND_ARTIFACT { return b"artifact" }
+    return b"unknown"
+}
+
+// ScrubAllClusterSecrets replaces every active and retained-version cluster secret
+// value (length >= 4) in buf[0..cur_len] with `[REDACTED]` and immediately zeroes
+// all plaintext secret scratch buffers.
+func ScrubAllClusterSecrets(t: &Tables, mut buf: []mut u8, cur_len: usize) -> usize {
+    var len = cur_len
+    if len > buf.len { len = buf.len }
+    if !t.Ready || len == 0 || VaultIsSealed() {
+        return len
+    }
+    var single: [1]str
+    let n = storage.TblScan(t.Secrets, g_srch_sec_scan[0..256])
+    for i in 0usize..n {
+        let row = g_srch_sec_scan[i] as i32
+        let nn = storage.TblGetCell(row, 0, g_srch_sec_name[0..128])
+        if nn == 0 { continue }
+        var nsn = storage.TblGetCell(row, 1, g_srch_sec_ns[0..128])
+        if nsn == 0 { nsn = c_copy(g_srch_sec_ns[0..128], b"default") }
+        let rn = storage.TblGetCell(row, 2, g_srch_sec_raw[0..4096])
+        if rn == 0 { continue }
+        var dv = 1u32
+        let pn = vault_decrypt_val(
+            g_srch_sec_ns[0..nsn],
+            g_srch_sec_name[0..nn],
+            g_srch_sec_raw[0..rn],
+            g_srch_sec_plain[0..4096],
+            &mut dv,
+        )
+        zero_slice(g_srch_sec_raw[0..rn])
+        if pn >= 4 {
+            single[0] = str.from_bytes(g_srch_sec_plain[0..pn])
+            len = ScrubSecretsInPlace(buf, len, single[0..1])
+        }
+        zero_slice(g_srch_sec_plain[0..pn])
+    }
+    for vi in 0usize..128 {
+        if !g_sec_vers[vi].InUse || g_sec_vers[vi].WireLen == 0 { continue }
+        var dv = g_sec_vers[vi].Version
+        let pn = vault_decrypt_val(
+            g_sec_vers[vi].Namespace[0..g_sec_vers[vi].NsLen],
+            g_sec_vers[vi].Name[0..g_sec_vers[vi].NameLen],
+            g_sec_vers[vi].Wire[0..g_sec_vers[vi].WireLen],
+            g_srch_sec_plain[0..4096],
+            &mut dv,
+        )
+        if pn >= 4 {
+            single[0] = str.from_bytes(g_srch_sec_plain[0..pn])
+            len = ScrubSecretsInPlace(buf, len, single[0..1])
+        }
+        zero_slice(g_srch_sec_plain[0..pn])
+    }
+    return len
+}
+
+func srch_find_slot(kind: u8, key: []u8) -> i32 {
+    for i in 0usize..SEARCH_MAX_DOCS {
+        if g_sdocs[i].InUse && g_sdocs[i].Kind == kind &&
+            c_eq(g_sdocs[i].Key[0..g_sdocs[i].KeyLen], key) {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func srch_find_by_ext(ext_id: u64) -> i32 {
+    for i in 0usize..SEARCH_MAX_DOCS {
+        if g_sdocs[i].InUse && g_sdocs[i].ExtID == ext_id {
+            return i as i32
+        }
+    }
+    return -1
+}
+
+func srch_upsert_doc(
+    t: &Tables,
+    kind: u8,
+    key: []u8,
+    run_id: []u8,
+    subject: []u8,
+    ts_ms: i64,
+    doc_len: usize,
+) {
+    if key.len == 0 || doc_len == 0 { return }
+    let scrubbed_len = ScrubAllClusterSecrets(t, g_srch_doc_buf[0..g_srch_doc_buf.len], doc_len)
+    if scrubbed_len == 0 { return }
+
+    var slot_i = srch_find_slot(kind, key)
+    var slot: usize = 0
+    var ext_id: u64 = 0u64
+    if slot_i >= 0 {
+        slot = slot_i as usize
+        ext_id = g_sdocs[slot].ExtID
+    } else {
+        slot = g_sdoc_next_slot
+        g_sdoc_next_slot = (g_sdoc_next_slot + 1usize) % SEARCH_MAX_DOCS
+        if g_sdocs[slot].InUse && g_sdocs[slot].ExtID > 0u64 {
+            let _ = search.SearchDeleteDoc(g_sdocs[slot].ExtID)
+        }
+        ext_id = g_sdoc_next_ext
+        g_sdoc_next_ext = g_sdoc_next_ext + 1u64
+        g_sdocs[slot].InUse = true
+        g_sdocs[slot].ExtID = ext_id
+        g_sdocs[slot].Kind = kind
+        g_sdocs[slot].KeyLen = c_copy(g_sdocs[slot].Key[0..160], key)
+    }
+    g_sdocs[slot].RunIDLen = c_copy(g_sdocs[slot].RunID[0..64], run_id)
+    g_sdocs[slot].SubjectLen = c_copy(g_sdocs[slot].Subject[0..128], subject)
+    g_sdocs[slot].TsMs = ts_ms
+    let _ = search.SearchIndexDocMem(ext_id, g_srch_doc_buf[0..scrubbed_len])
+}
+
+func srch_append_tok(pos: usize, src: []u8) -> usize {
+    if src.len == 0 || pos >= g_srch_doc_buf.len { return pos }
+    var p = pos
+    if p > 0 && p < g_srch_doc_buf.len {
+        g_srch_doc_buf[p] = 32u8
+        p = p + 1
+    }
+    return p + c_copy(g_srch_doc_buf[p..g_srch_doc_buf.len], src)
+}
+
+func SearchSync(t: &Tables) {
+    if !t.Ready || VaultIsSealed() { return }
+    let need_full = !g_srch_init || g_srch_need_rebuild || t.Revision < g_srch_last_rev || LatestClusterEventID() < g_srch_last_ev_id
+    if need_full {
+        SearchResetAll()
+    }
+    let since_rev = g_srch_last_rev
+
+    // 1. Sync JobSteps (outputs, step IDs, statuses, actors, nodes).
+    if need_full || t.Revision > since_rev {
+        let scnt = storage.TblScan(t.JobSteps, g_srch_scan[0..256])
+        for i in 0usize..scnt {
+            let row = g_srch_scan[i] as i32
+            let rv = GetCellInt(row, 12) as u64
+            if !need_full && rv <= since_rev { continue }
+            var key_b: [160]u8
+            let key_n = storage.TblGetCell(row, 0, key_b[0..160])
+            var rid_b: [64]u8
+            let rid_n = storage.TblGetCell(row, 1, rid_b[0..64])
+            var sid_b: [128]u8
+            let sid_n = storage.TblGetCell(row, 2, sid_b[0..128])
+            var st_b: [32]u8
+            let st_n = storage.TblGetCell(row, 3, st_b[0..32])
+            var aid_b: [128]u8
+            let aid_n = storage.TblGetCell(row, 4, aid_b[0..128])
+            var nid_b: [128]u8
+            let nid_n = storage.TblGetCell(row, 5, nid_b[0..128])
+            let out_n = storage.TblGetCell(row, 11, g_srch_cell_tmp[0..g_srch_cell_tmp.len])
+            var p = 0usize
+            p = srch_append_tok(p, key_b[0..key_n])
+            p = srch_append_tok(p, rid_b[0..rid_n])
+            p = srch_append_tok(p, sid_b[0..sid_n])
+            p = srch_append_tok(p, st_b[0..st_n])
+            p = srch_append_tok(p, aid_b[0..aid_n])
+            p = srch_append_tok(p, nid_b[0..nid_n])
+            p = srch_append_tok(p, g_srch_cell_tmp[0..out_n])
+            srch_upsert_doc(t, SEARCH_KIND_STEP, key_b[0..key_n], rid_b[0..rid_n], sid_b[0..sid_n], 0i64, p)
+        }
+
+        // 2. Sync Artifacts (key, run_id, content_type, digest).
+        let acnt = storage.TblScan(t.Artifacts, g_srch_scan[0..256])
+        for i in 0usize..acnt {
+            let row = g_srch_scan[i] as i32
+            let rv = GetCellInt(row, 6) as u64
+            if !need_full && rv <= since_rev { continue }
+            var key_b: [160]u8
+            let key_n = storage.TblGetCell(row, 0, key_b[0..160])
+            var rid_b: [64]u8
+            let rid_n = storage.TblGetCell(row, 1, rid_b[0..64])
+            var ct_b: [128]u8
+            let ct_n = storage.TblGetCell(row, 2, ct_b[0..128])
+            var dig_b: [80]u8
+            let dig_n = storage.TblGetCell(row, 3, dig_b[0..80])
+            let cms = GetCellInt(row, 5)
+            var p = 0usize
+            p = srch_append_tok(p, key_b[0..key_n])
+            p = srch_append_tok(p, rid_b[0..rid_n])
+            p = srch_append_tok(p, ct_b[0..ct_n])
+            p = srch_append_tok(p, dig_b[0..dig_n])
+            srch_upsert_doc(t, SEARCH_KIND_ARTIFACT, key_b[0..key_n], rid_b[0..rid_n], ct_b[0..ct_n], cms, p)
+        }
+        g_srch_last_rev = t.Revision
+    }
+
+    // 3. Sync live ClusterEvents ring buffer.
+    let latest_ev = LatestClusterEventID()
+    if need_full || latest_ev > g_srch_last_ev_id {
+        var ring_start = 0usize
+        if g_events_count == CLUSTER_EVENT_CAP { ring_start = g_events_head }
+        var nb: [32]u8
+        for i in 0usize..g_events_count {
+            let idx = (ring_start + i) % CLUSTER_EVENT_CAP
+            if !need_full && g_events[idx].ID <= g_srch_last_ev_id { continue }
+            var ek_b: [64]u8
+            var ep = c_copy(ek_b[0..64], b"event:")
+            ep = ep + c_copy(ek_b[ep..64], fmt_u64(g_events[idx].ID, nb[0..32]))
+            let kind_s = g_events[idx].Kind[0..g_events[idx].KindLen]
+            let subj_s = g_events[idx].Subject[0..g_events[idx].SubjectLen]
+            let det_s = g_events[idx].Detail[0..g_events[idx].DetailLen]
+            var p = 0usize
+            p = srch_append_tok(p, kind_s)
+            p = srch_append_tok(p, subj_s)
+            p = srch_append_tok(p, det_s)
+            var rid_s: []u8 = b""
+            if str.starts_with(str.from_bytes(kind_s), "job.") {
+                rid_s = subj_s
+            }
+            srch_upsert_doc(t, SEARCH_KIND_EVENT, ek_b[0..ep], rid_s, kind_s, g_events[idx].TsMs, p)
+        }
+        g_srch_last_ev_id = latest_ev
+    }
+}
+
+func srch_is_bare_token(q: []u8) -> bool {
+    if q.len < 3 { return false }
+    for i in 0usize..q.len {
+        let c = q[i]
+        if c == 32u8 || c == 9u8 || c == 34u8 || c == 42u8 || c == 45u8 {
+            return false
+        }
+    }
+    return true
+}
+
+// SearchQueryJSON executes a BM25 ranked recall query over indexed job steps,
+// cluster events, and artifact metadata, writing JSON into dst.
+func SearchQueryJSON(t: &Tables, query: []u8, limit: usize, mut dst: []mut u8) -> usize {
+    if VaultIsSealed() {
+        var w = json.JsonInit(dst.len)
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"query")
+        json.StrVal(&mut w, dst, query)
+        json.Key(&mut w, dst, b"sealed")
+        json.BoolVal(&mut w, dst, true)
+        json.Key(&mut w, dst, b"indexed_docs")
+        json.U64Val(&mut w, dst, 0u64)
+        json.Key(&mut w, dst, b"count")
+        json.U64Val(&mut w, dst, 0u64)
+        json.Key(&mut w, dst, b"hits")
+        json.ArrBegin(&mut w, dst)
+        json.ArrEnd(&mut w, dst)
+        json.ObjEnd(&mut w, dst)
+        if w.overflow { return 0 }
+        return w.pos
+    }
+    SearchSync(t)
+    var eff_lim = limit
+    if eff_lim == 0 { eff_lim = SEARCH_DEFAULT_LIMIT }
+    if eff_lim > SEARCH_MAX_LIMIT { eff_lim = SEARCH_MAX_LIMIT }
+
+    var hit_ids: [64]u64
+    var hit_scores: [64]f32
+    var hit_n: usize = 0
+    if query.len > 0 {
+        hit_n = search.SearchQuery(query, eff_lim, hit_ids[0..eff_lim], hit_scores[0..eff_lim])
+        if hit_n == 0 && srch_is_bare_token(query) {
+            hit_n = search.SearchSubstring(query, false, eff_lim, hit_ids[0..eff_lim], hit_scores[0..eff_lim])
+        }
+    }
+
+    var w = json.JsonInit(dst.len)
+    json.ObjBegin(&mut w, dst)
+    json.Key(&mut w, dst, b"query")
+    json.StrVal(&mut w, dst, query)
+    json.Key(&mut w, dst, b"indexed_docs")
+    json.U64Val(&mut w, dst, search.SearchLiveDocs() as u64)
+    json.Key(&mut w, dst, b"count")
+    json.U64Val(&mut w, dst, hit_n as u64)
+    json.Key(&mut w, dst, b"hits")
+    json.ArrBegin(&mut w, dst)
+    for i in 0usize..hit_n {
+        let slot_i = srch_find_by_ext(hit_ids[i])
+        if slot_i < 0 { continue }
+        let slot = slot_i as usize
+        let m = &g_sdocs[slot]
+        var sn_len = search.SearchHighlight(hit_ids[i], query, b"", b"", 240, g_srch_snip_buf[0..512])
+        if sn_len == 0 {
+            sn_len = search.SearchGetDocText(hit_ids[i], g_srch_snip_buf[0..240])
+        }
+        // Defense-in-depth redaction on every returned field before JSON serialization.
+        sn_len = ScrubAllClusterSecrets(t, g_srch_snip_buf[0..512], sn_len)
+        var kn = c_copy(g_srch_field_buf[0..256], m.Key[0..m.KeyLen])
+        kn = ScrubAllClusterSecrets(t, g_srch_field_buf[0..256], kn)
+
+        json.ObjBegin(&mut w, dst)
+        json.Key(&mut w, dst, b"kind")
+        json.StrVal(&mut w, dst, search_kind_bytes(m.Kind))
+        json.Key(&mut w, dst, b"key")
+        json.StrVal(&mut w, dst, g_srch_field_buf[0..kn])
+        if m.RunIDLen > 0 {
+            var rn = c_copy(g_srch_field_buf[0..256], m.RunID[0..m.RunIDLen])
+            rn = ScrubAllClusterSecrets(t, g_srch_field_buf[0..256], rn)
+            json.Key(&mut w, dst, b"run_id")
+            json.StrVal(&mut w, dst, g_srch_field_buf[0..rn])
+        }
+        if m.SubjectLen > 0 {
+            var subn = c_copy(g_srch_field_buf[0..256], m.Subject[0..m.SubjectLen])
+            subn = ScrubAllClusterSecrets(t, g_srch_field_buf[0..256], subn)
+            json.Key(&mut w, dst, b"subject")
+            json.StrVal(&mut w, dst, g_srch_field_buf[0..subn])
+        }
+        json.Key(&mut w, dst, b"score")
+        json.F64Val(&mut w, dst, hit_scores[i] as f64)
+        if m.TsMs > 0i64 {
+            json.Key(&mut w, dst, b"ts_ms")
+            json.I64Val(&mut w, dst, m.TsMs)
+        }
+        json.Key(&mut w, dst, b"snippet")
+        json.StrVal(&mut w, dst, g_srch_snip_buf[0..sn_len])
+        json.ObjEnd(&mut w, dst)
+    }
+    json.ArrEnd(&mut w, dst)
+    json.ObjEnd(&mut w, dst)
+    if w.overflow { return 0 }
+    return w.pos
+}

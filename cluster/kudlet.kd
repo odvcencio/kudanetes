@@ -1096,6 +1096,7 @@ func ExecInActorWithSecrets(
                 WaitPollMs(10u32)
                 attempts = attempts + 1
             }
+            StopActorEgressSocket(actor_id)
             if !finished {
                 KillLocalAsync(cluster_dir, actor_id)
                 *out_len = c_copy(out_buf, b"gvisor exec timeout")
@@ -1124,6 +1125,7 @@ func ExecInActorWithSecrets(
                 WaitPollMs(10u32)
                 attempts = attempts + 1
             }
+            StopActorEgressSocket(actor_id)
             if !finished {
                 KillLocalAsync(cluster_dir, actor_id)
                 *out_len = c_copy(out_buf, b"oci exec timeout")
@@ -1142,7 +1144,34 @@ func ExecInActorWithSecrets(
         eff_rc = ExecViaNativeCell(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
     } else if eff_iso == "vm" || eff_iso == "tier2" {
         ran_special = true
-        eff_rc = ExecViaCellsVM(ws, argv, extra_env[0..ec], airgap, out_buf, out_len)
+        if StartLocalAsync(cluster_dir, actor_id, eff_iso, img_name[0..img_len], airgap, argv, extra_env[0..ec]) {
+            var done = false
+            var rc = 1i32
+            var attempts = 0usize
+            var finished = false
+            while attempts < 6000 {
+                let _ = ServiceActorEgressSpool(cluster_dir, t, actor_id)
+                let _ = LeasePumpAll(t, (clock.wall_ns() / 1000000u64) as i64)
+                if PollLocalAsync(cluster_dir, actor_id, &mut done, &mut rc, out_buf, out_len) && done {
+                    eff_rc = rc
+                    finished = true
+                    break
+                }
+                WaitPollMs(10u32)
+                attempts = attempts + 1
+            }
+            StopActorEgressSocket(actor_id)
+            if !finished {
+                KillLocalAsync(cluster_dir, actor_id)
+                *out_len = c_copy(out_buf, b"vm exec timeout")
+                return 124
+            }
+        } else {
+            let lsock = LeaseSockPath(actor_id)
+            let esock = ActorEgressSockPath(actor_id)
+            eff_rc = ExecViaCellsVMWithCaps(ws, argv, extra_env[0..ec], airgap, lsock, esock, out_buf, out_len)
+            StopActorEgressSocket(actor_id)
+        }
     } else if eff_iso == "cells" {
         ran_special = true
         eff_rc = exec_via_cells(cluster_dir, actor_id, ws, argv, extra_env[0..ec], airgap, out_buf, out_len)

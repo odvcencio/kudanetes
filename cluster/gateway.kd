@@ -39,7 +39,7 @@ func MarkServerDirty(db: bool, fns: bool) {
     if fns { g_srv_dirty_fns = true }
 }
 
-func FlushServerDirty(cluster_dir: str, force: bool, now_ms: i64) uses /fs:rw {
+func FlushServerDirty(cluster_dir: str, t: &Tables, force: bool, now_ms: i64) uses /fs:rw {
     if !g_srv_dirty_db && !g_srv_dirty_fns { return }
     if !force && g_srv_last_flush_ms > 0i64 && (now_ms - g_srv_last_flush_ms) < 250i64 {
         return
@@ -49,7 +49,11 @@ func FlushServerDirty(cluster_dir: str, force: bool, now_ms: i64) uses /fs:rw {
         g_srv_dirty_fns = false
     }
     if g_srv_dirty_db {
-        let _ = Save(cluster_dir)
+        if force {
+            let _ = SaveCheckpoint(cluster_dir, t)
+        } else {
+            let _ = SaveIncremental(cluster_dir, t)
+        }
         g_srv_dirty_db = false
     }
     g_srv_last_flush_ms = now_ms
@@ -348,7 +352,10 @@ func ForkActor(
         if paddr_n > 0 && is_remote_node_addr(paddr_b[0..paddr_n]) {
             dig_n = pull_remote_checkpoint(cluster_dir, t, str.from_bytes(paddr_b[0..paddr_n]), parent_id, now_ms, dig_b[0..64])
             if dig_n == 64 {
+                var rnb: [32]u8
                 let _ = storage.TblSetCell(prow, 5, dig_b[0..dig_n])
+                let arev = next_rev(t)
+                let _ = storage.TblSetCell(prow, 7, fmt_u64(arev, rnb[0..32]))
             }
         } else {
             dig_n = CheckpointActorWorkspace(cluster_dir, t, parent_id, now_ms, dig_b[0..64])
@@ -524,7 +531,10 @@ func ReleaseJobActor(cluster_dir: str, t: &mut Tables, actor_id: []u8, claim_id:
     if claim_id.len > 0 {
         let crow = FindRowByKey(t.Claims, claim_id)
         if crow >= 0 {
+            var cnb: [32]u8
             let _ = storage.TblSetCell(crow, 4, b"released")
+            let crev = next_rev(t)
+            let _ = storage.TblSetCell(crow, 6, fmt_u64(crev, cnb[0..32]))
         }
     }
 }
@@ -575,7 +585,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     if actor_id_n == 0 {
         let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
         let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"no ready node capacity")
-        let _ = Save(cluster_dir)
+        let _ = SaveIncremental(cluster_dir, t)
         var ew = json.JsonInit(out_json.len)
         json.ObjBegin(&mut ew, out_json)
         json.Key(&mut ew, out_json, b"run_id")
@@ -601,7 +611,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             ReleaseJobActor(cluster_dir, t, actor_id_b[0..actor_id_n], claim_id_b[0..cp], now_ms)
             let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
             let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"p9_mount pull failed")
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             var ew = json.JsonInit(out_json.len)
             json.ObjBegin(&mut ew, out_json)
             json.Key(&mut ew, out_json, b"run_id")
@@ -644,7 +654,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             ReleaseJobActor(cluster_dir, t, actor_id_b[0..actor_id_n], claim_id_b[0..cp], now_ms)
             let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
             let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"no free GPU available")
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             let n = c_copy(out_json, b"{\"status\":\"domain_failed\",\"error\":\"no free GPU available\"}")
             if n < out_json.len { out_json[n] = 0u8 }
             return 1
@@ -663,7 +673,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             ReleaseJobActor(cluster_dir, t, actor_id_b[0..actor_id_n], claim_id_b[0..cp], now_ms)
             let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
             let _ = EmitClusterEvent(now_ms, b"job.failed", run_id_b[0..rp], b"volume attach failed")
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             let n = c_copy(out_json, b"{\"status\":\"domain_failed\",\"error\":\"volume attach failed\"}")
             if n < out_json.len { out_json[n] = 0u8 }
             return 1
@@ -678,7 +688,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
             if job.GpuCount > 0 { let _ = GpuRelease(actor_id_b[0..actor_id_n]) }
             ReleaseJobActor(cluster_dir, t, actor_id_b[0..actor_id_n], claim_id_b[0..cp], now_ms)
             let _ = UpsertWorkflowRun(t, run_id_b[0..rp], pipe, phash, b"domain_failed", 0)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, t)
             let n = c_copy(out_json, b"{\"status\":\"domain_failed\",\"error\":\"service mesh bind denied\"}")
             if n < out_json.len { out_json[n] = 0u8 }
             return 1
@@ -848,7 +858,7 @@ func SubmitJob(cluster_dir: str, t: &mut Tables, job: &JobSpec, now_ms: i64, mut
     } else {
         let _ = EmitClusterEvent(now_ms, b"job.completed", run_id_b[0..rp], pipe)
     }
-    let _ = Save(cluster_dir)
+    let _ = SaveIncremental(cluster_dir, t)
 
     var w = json.JsonInit(out_json.len)
     json.ObjBegin(&mut w, out_json)
@@ -972,6 +982,9 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/factotum/transit/rewrap" ||
         ps == "/api/v1/ingress/routes" ||
         ps == "/api/v1/mesh/status" ||
+        ps == "/api/v1/mesh/peers" ||
+        ps == "/api/v1/mesh/services" ||
+        str.starts_with(ps, "/api/v1/mesh/services/") ||
         ps == "/api/v1/ca/issue" ||
         ps == "/api/v1/ca/revoke" ||
         ps == "/api/v1/ca/rotate" ||
@@ -982,6 +995,7 @@ func is_admin_route(ps: str) -> bool {
         ps == "/api/v1/fed/artifact-pull" ||
         ps == "/api/v1/snapshot" ||
         ps == "/api/v1/snapshot/restore" ||
+        ps == "/api/v1/search" ||
         ps == "/api/v1/shutdown"
 }
 
@@ -1021,7 +1035,7 @@ func verify_request_token(req_buf: []u8, hdr_off: usize) -> bool {
     return verify_request_token_role(req_buf, hdr_off, 0i64, role_b[0..32], &mut role_n)
 }
 
-func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro {
+func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /proc:exec, /net:rw, /env:ro, /clock:ro, /rand:ro, /factotum:ctl {
     let prev_rev = t.Revision
     var dirty = TickAsyncJobs(cluster_dir, t, now_ms)
     if TickFunctions(cluster_dir, t, now_ms) {
@@ -1044,7 +1058,7 @@ func ServerTick(cluster_dir: str, t: &mut Tables, now_ms: i64) uses /fs:rw, /pro
     }
     let _ = LeasePumpAll(t, now_ms)
     if dirty {
-        let _ = Save(cluster_dir)
+        let _ = SaveIncremental(cluster_dir, t)
         if RaftIsLeader() {
             let _ = ReplicateToPeers(cluster_dir, t, prev_rev, t.Revision)
         }
@@ -1304,7 +1318,7 @@ func srv_read_multiplexed_request(conn: i32, mut buf: []mut u8, timeout_ms: u32)
     return http.Parse(conn, buf[0..total])
 }
 
-func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
+func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /net/udp:rw, /fs:rw, /proc:exec, /env:ro, /clock:ro, /rand:ro, /factotum:ctl, /io/stdout:wo, /io/stderr:wo {
     let ln = http.Bind(listen_addr)
     if ln.err != 0 {
         eprintln("kudanetes server: bind failed on {}", listen_addr)
@@ -1366,6 +1380,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
     if fact_enabled {
         println("kudanetes factotum: unix:{}", eff_fact_sock)
     }
+    let mesh_listen_addr = ServerMeshAddr()
+    let mesh_enabled = mesh_listen_addr.len > 0 && MeshSrvStart(cluster_dir, mesh_listen_addr)
+    if mesh_enabled {
+        println("kudanetes pq-mesh: udp://{} ({})", mesh_listen_addr, MESH_PROTO_NAME)
+    }
     println("kudanetes control plane: http://{}", listen_addr)
     g_srv_shutdown = false
     g_srv_dirty_db = false
@@ -1381,8 +1400,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         if fact_enabled {
             let _ = FactotumServerStep(&t)
         }
+        if mesh_enabled {
+            let _ = MeshSrvStep(cluster_dir, &mut t, tick_ms)
+        }
         let _ = LeasePumpAll(&t, tick_ms)
-        FlushServerDirty(cluster_dir, false, tick_ms)
+        FlushServerDirty(cluster_dir, &t, false, tick_ms)
 
         // Unified single-net.poll() event loop: wakes instantly on HTTP accept,
         // cells-zygote CELLRSP1, 9P, Factotum, or streaming function stdout pipes.
@@ -1406,6 +1428,12 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             fac_slot = nfds as i32
             g_srv_pfds[nfds] = facfd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
         }
+        var mesh_slot: i32 = -1i32
+        let meshfd = MeshSrvListenFd()
+        if mesh_enabled && meshfd >= 0 && nfds < 48 {
+            mesh_slot = nfds as i32
+            g_srv_pfds[nfds] = meshfd; g_srv_pev[nfds] = 1u16; g_srv_pout[nfds] = 0u16; nfds = nfds + 1
+        }
         let stream_start = nfds
         ReactorCollectPollFds(g_srv_pfds[0..48], g_srv_pev[0..48], &mut nfds)
         for pi in stream_start..nfds { g_srv_pout[pi] = 0u16 }
@@ -1424,13 +1452,16 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         }
         if wake_pump {
             let _ = ReactorPump(cluster_dir, &mut t, post_ms)
-            FlushServerDirty(cluster_dir, false, post_ms)
+            FlushServerDirty(cluster_dir, &t, false, post_ms)
         }
         if p9_slot >= 0 && (g_srv_pout[p9_slot as usize] & 1u16) != 0u16 {
             let _ = P9ServerStep(cluster_dir, &mut t, post_ms)
         }
         if fac_slot >= 0 && (g_srv_pout[fac_slot as usize] & 1u16) != 0u16 {
             let _ = FactotumServerStep(&t)
+        }
+        if mesh_slot >= 0 && (g_srv_pout[mesh_slot as usize] & 1u16) != 0u16 {
+            let _ = MeshSrvStep(cluster_dir, &mut t, post_ms)
         }
         if (g_srv_pout[0] & 1u16) == 0u16 { continue }
         let conn = net.accept_timeout(listener.fd, 0u32) ?? -1i32
@@ -1456,11 +1487,11 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             json.Key(&mut hw, g_http_resp[0..1024], b"ok")
             json.BoolVal(&mut hw, g_http_resp[0..1024], true)
             json.Key(&mut hw, g_http_resp[0..1024], b"backend")
-            json.StrVal(&mut hw, g_http_resp[0..1024], b"deltadb-v0.8.0")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"deltadb-v0.9.0")
             json.Key(&mut hw, g_http_resp[0..1024], b"runtime")
             json.StrVal(&mut hw, g_http_resp[0..1024], b"kudanetes")
             json.Key(&mut hw, g_http_resp[0..1024], b"version")
-            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.21.0")
+            json.StrVal(&mut hw, g_http_resp[0..1024], b"0.24.0")
             json.Key(&mut hw, g_http_resp[0..1024], b"cluster_id")
             json.StrVal(&mut hw, g_http_resp[0..1024], ClusterIdentityID())
             json.Key(&mut hw, g_http_resp[0..1024], b"region")
@@ -1538,7 +1569,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let prev_reg_rev = t.Revision
             let _ = HandleRegistryHTTP(cluster_dir, &mut t, conn, &req, g_srv_req[0..g_srv_req.len], now_ms)
             if t.Revision != prev_reg_rev {
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_reg_rev, t.Revision)
             }
             gw_close_conn(conn)
@@ -1583,7 +1614,8 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             ps == "/api/v1/fed/execute" ||
             ps == "/api/v1/fed/artifact-pull" ||
             ps == "/api/v1/snapshot" ||
-            ps == "/api/v1/snapshot/restore"
+            ps == "/api/v1/snapshot/restore" ||
+            ps == "/api/v1/search"
         let has_mtls = g_srv_is_tls && g_srv_peer_cn_len > 0
         if has_mtls && !has_tok {
             let pcn = g_srv_peer_cn[0..g_srv_peer_cn_len]
@@ -1911,7 +1943,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if !RevokeCert(&mut t, rsha, rcn, rsn, now_ms) {
                 let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"cert_sha256 required\"}")
             } else {
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
                 let _ = EmitClusterEvent(now_ms, b"ca.cert_revoked", rcn, rsha)
                 let _ = gw_send_json(conn, 200, b"", b"{\"revoked\":true}")
@@ -1935,7 +1967,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             } else {
                 if revoke_old {
                     let _ = RevokeCert(&mut t, old_s[0..64], PKI_SRV_CN.as_bytes(), b"rotated", now_ms)
-                    let _ = Save(cluster_dir)
+                    let _ = SaveIncremental(cluster_dir, &t)
                     let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
                 }
                 let _ = EmitClusterEvent(now_ms, b"ca.cert_rotated", PKI_SRV_CN.as_bytes(), new_s[0..64])
@@ -2022,7 +2054,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = UpsertNode(&mut t, jnid, eaddr, jcap, 0, jiso, now_ms, b"Ready")
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let _ = EmitClusterEvent(now_ms, b"node.joined", jnid, jmesh)
             var jw = json.JsonInit(g_http_resp.len)
@@ -2591,7 +2623,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             if t.Revision != prev_rot_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rot_rev, t.Revision)
             }
@@ -2658,7 +2690,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = SaveSecretVersions(cluster_dir)
             var sdig: [64]u8
             let _ = sha256_hex(sval_b[0..sval_n], sdig[0..64])
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             if t.Revision != prev_sec_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_sec_rev, t.Revision)
             }
@@ -2694,7 +2726,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = SaveSecretVersions(cluster_dir)
             if t.Revision != prev_sdel_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_sdel_rev, t.Revision)
@@ -2722,7 +2754,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             if t.Revision != prev_cron_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_cron_rev, t.Revision)
             }
@@ -2754,7 +2786,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             if t.Revision != prev_cdel_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_cdel_rev, t.Revision)
             }
@@ -2824,7 +2856,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var slen = 0usize
             let rc = ExecInActor(cluster_dir, &mut t, aid, exec_argv_s[0..ac], 0i64, b"", g_gw_out[0..g_gw_out.len], &mut slen)
             if t.Revision != prev_exec_rev {
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_exec_rev, t.Revision)
             }
             var w = json.JsonInit(g_http_resp.len)
@@ -2863,7 +2895,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 gw_close_conn(conn)
                 continue
             }
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_ro_rev, t.Revision)
             var w = json.JsonInit(512)
             json.ObjBegin(&mut w, g_http_resp[0..512])
@@ -2926,7 +2958,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/mcp" && req.method == http.Method.Post {
             let mn = HandleMCPRequest(cluster_dir, &mut t, req.body, now_ms, g_http_resp[0..g_http_resp.len])
             if t.Revision != prev_rev {
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             }
             let _ = gw_write_json(conn, 200, g_http_resp[0..mn])
@@ -2950,6 +2982,28 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             }
             let n = WriteJobLogsJSON(&t, rid, sid, g_http_resp[0..g_http_resp.len])
             let _ = gw_send_json(conn, 200, b"", g_http_resp[0..n])
+        } else if ps == "/api/v1/search" && req.method == http.Method.Get {
+            let q_raw = query_param(req.target, b"q")
+            var q_dec: [512]u8
+            let q_n = URLDecodeCopy(q_raw, q_dec[0..512])
+            let lim_raw = query_param(req.target, b"limit")
+            var lim = SEARCH_DEFAULT_LIMIT
+            if lim_raw.len > 0 {
+                let lv = parse_i64(lim_raw)
+                if lv > 0 && lv <= (SEARCH_MAX_LIMIT as i64) { lim = lv as usize }
+                else { lim = 0 }
+            }
+            let search_is_admin = req_role_n == 0 || c_eq(req_role_b[0..req_role_n], b"admin")
+            if !search_is_admin {
+                let _ = gw_send_json(conn, 403, b"", b"{\"error\":\"forbidden: admin role required for search\"}")
+            } else if VaultIsSealed() {
+                let _ = gw_send_json(conn, 503, b"", b"{\"error\":\"vault is sealed; search unavailable until unsealed\"}")
+            } else if !SearchRbacGate(search_is_admin, true, q_n, lim, SEARCH_MAX_LIMIT) {
+                let _ = gw_send_json(conn, 400, b"", b"{\"error\":\"query parameter q and limit (1..64) are required\"}")
+            } else {
+                let sn = SearchQueryJSON(&t, q_dec[0..q_n], lim, g_http_resp[0..g_http_resp.len])
+                let _ = gw_send_json(conn, 200, b"", g_http_resp[0..sn])
+            }
         } else if ps == "/api/v1/artifacts" && req.method == http.Method.Get {
             let rid = query_param(req.target, b"run_id")
             let an = WriteArtifactsJSON(&t, rid, g_http_resp[0..g_http_resp.len])
@@ -2995,7 +3049,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             }
             var wst = 500i32
             let wn = TriggerWebhookHTTP(cluster_dir, &mut t, wname.as_bytes(), sig, req.body, now_ms, g_http_resp[0..g_http_resp.len], &mut wst)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             if t.Revision != prev_rev {
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             }
@@ -3057,7 +3111,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = UpsertNode(&mut t, nid, addr, cap_v, 0, iso, now_ms, b"Ready")
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let _ = gw_send_json(conn, 200, b"", b"{\"registered\":true}")
         } else if ps == "/api/v1/nodes/heartbeat" && req.method == http.Method.Post {
@@ -3066,13 +3120,13 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let iso = j_str(req.body, b"isolation")
             let cap_v = j_i64(req.body, b"capacity", 8i64)
             let _ = RefreshNodeHeartbeat(&mut t, nid, addr, cap_v, iso, now_ms)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let _ = gw_send_json(conn, 200, b"", b"{\"ok\":true}")
         } else if ps == "/api/v1/nodes/cordon" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let ok = CordonNode(&mut t, nid)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"ok\":false}"
             if ok { msg = b"{\"ok\":true,\"status\":\"Cordoned\"}" }
@@ -3080,7 +3134,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/api/v1/nodes/uncordon" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let ok = UncordonNode(&mut t, nid)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"ok\":false}"
             if ok { msg = b"{\"ok\":true,\"status\":\"Ready\"}" }
@@ -3088,7 +3142,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/api/v1/nodes/drain" && req.method == http.Method.Post {
             let nid = j_str(req.body, b"node_id")
             let drained = DrainNode(cluster_dir, &mut t, nid, now_ms)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(256)
             json.ObjBegin(&mut w, g_http_resp[0..256])
@@ -3116,7 +3170,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             }
             var dig: [64]u8
             if PutArtifact(cluster_dir, &mut t, key, rid, ct, req.body, now_ms, dig[0..64]) {
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
                 var w = json.JsonInit(512)
                 json.ObjBegin(&mut w, g_http_resp[0..512])
@@ -3133,7 +3187,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             }
         } else if ps == "/api/v1/apply" && req.method == http.Method.Post {
             let applied = ApplyAnyManifestBytes(&mut t, req.body, now_ms)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3166,7 +3220,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             if bf.err == 0 { fwd_body = j_str(req.body, b"body") }
             var out_st = 200i32
             let rn = EgressForwardHTTPEx(&mut t, gw, method, url, cost, fwd_body, true, g_http_resp[0..g_http_resp.len], &mut out_st)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let _ = gw_send_json(conn, out_st as usize, b"", g_http_resp[0..rn])
         } else if (ps == "/api/v1/jobs/submit" || ps == "/api/v1/runs/submit") && req.method == http.Method.Post {
@@ -3229,7 +3283,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         } else if ps == "/api/v1/jobs/cancel" && req.method == http.Method.Post {
             let rid = j_str(req.body, b"run_id")
             let ok = CancelAsyncJob(cluster_dir, &mut t, rid)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"cancelled\":false}"
             if ok { msg = b"{\"cancelled\":true}" }
@@ -3238,7 +3292,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let rid = j_str(req.body, b"run_id")
             let sid = j_str(req.body, b"step_id")
             let ok = ApproveAsyncJob(cluster_dir, &mut t, rid, sid, now_ms)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var msg = b"{\"approved\":false}"
             if ok { msg = b"{\"approved\":true}" }
@@ -3249,7 +3303,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let node_timeout_ms = env.Int("KUDANETES_NODE_TIMEOUT_MS", 30000i64)
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, node_timeout_ms, &mut stats)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3279,7 +3333,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let _ = CreateClaim(&mut t, cid_b[0..cid_n], tmpl, pool, now_ms)
             var stats: ReconcileStats
             let _ = ReconcileOnce(cluster_dir, &mut t, now_ms, 60000, &mut stats)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             let crow = FindRowByKey(t.Claims, cid_b[0..cid_n])
             var aid_b: [128]u8
@@ -3306,7 +3360,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             }
             var ckpt: [64]u8
             let rc = ForkActor(cluster_dir, &mut t, pid, cid_b[0..cid_n], now_ms, ckpt[0..64])
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3320,7 +3374,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let aid = j_str(req.body, b"actor_id")
             var dig: [64]u8
             let dn = SuspendActor(cluster_dir, &mut t, aid, now_ms, dig[0..64])
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3335,7 +3389,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             let act = j_str(req.body, b"action")
             if c_eq(act, b"start") {
                 let rc = StartActorSession(cluster_dir, &mut t, aid, now_ms)
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
                 var smsg = b"{\"ok\":false}"
                 if rc == 0 { smsg = b"{\"ok\":true}" }
@@ -3352,7 +3406,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
                 sargs[2] = cmd
                 var slen = 0usize
                 let rc = ExecActorSession(cluster_dir, &mut t, aid, sargs[0..3], cost, now_ms, g_gw_out[0..g_gw_out.len], &mut slen)
-                let _ = Save(cluster_dir)
+                let _ = SaveIncremental(cluster_dir, &t)
                 let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
                 var w = json.JsonInit(g_http_resp.len)
                 json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3377,7 +3431,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var woke = false
             var slen = 0usize
             let rc = InvokeActor(cluster_dir, &mut t, aid, sargs[0..3], cost, egress, now_ms, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3405,7 +3459,7 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
             var woke = false
             var slen = 0usize
             let rc = CallService(cluster_dir, &mut t, svc, sargs[0..3], cost, egress, now_ms, aid_b[0..128], &mut aid_n, &mut woke, g_gw_out[0..g_gw_out.len], &mut slen)
-            let _ = Save(cluster_dir)
+            let _ = SaveIncremental(cluster_dir, &t)
             let _ = ReplicateToPeers(cluster_dir, &t, prev_rev, t.Revision)
             var w = json.JsonInit(g_http_resp.len)
             json.ObjBegin(&mut w, g_http_resp[0..g_http_resp.len])
@@ -3427,8 +3481,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
         gw_close_conn(conn)
     }
     ReactorShutdownAll()
-    FlushServerDirty(cluster_dir, true, (clock.wall_ns() / 1000000u64) as i64)
-    let _ = Save(cluster_dir)
+    FlushServerDirty(cluster_dir, &t, true, (clock.wall_ns() / 1000000u64) as i64)
+    let _ = SaveCheckpoint(cluster_dir, &t)
+    WalClose()
     let _ = SaveFunctions(cluster_dir)
     let _ = SaveVolumes(cluster_dir)
     let _ = SaveFedPeers(cluster_dir)
@@ -3439,6 +3494,9 @@ func ServeHTTP(cluster_dir: str, listen_addr: str) -> i32 uses /net:rw, /fs:rw, 
     }
     if fact_enabled {
         FactotumServerStop()
+    }
+    if mesh_enabled {
+        MeshSrvStop()
     }
     net.close(listener.fd)
     if ovl_cleaned > 0 {

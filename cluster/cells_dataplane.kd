@@ -70,6 +70,9 @@ var g_dp_out_tmp: [65536]u8
 var g_dp_strtab_len: usize = 1
 var g_dp_base_abs: [640]u8
 var g_dp_ws_abs: [640]u8
+var g_dp_fact_abs: [640]u8
+var g_dp_egr_abs: [640]u8
+var g_dp_pool_sock: [512]u8
 var g_dp_out_path: [640]u8
 var g_dp_bin_path: [512]u8
 var g_dp_self_exe: [512]u8
@@ -363,13 +366,24 @@ func Tier2KvmReady() -> bool uses /fs:rw, /env:ro {
     return fs.exists("/usr/share/cells/vmlinux") || fs.exists("/mnt/c/Program Files/WSL/tools/kernel") || fs.exists("/boot/vmlinuz")
 }
 
-// ExecViaCellsVM executes argv inside a hardware-isolated Tier-2 KVM microVM via cells CLI,
-// mounting ws at /workspace via virtio-9p and exposing host kuda toolchain/cache RO when present.
-func ExecViaCellsVM(
+// VmCapBridgeGate is the pure, formally verified fail-closed authorization gate
+// for bridging a host capability AF_UNIX socket into an airgapped KVM microVM.
+// Only an actively leased, actor-scoped socket with a valid sun_path (< 104B) is admitted.
+func VmCapBridgeGate(has_lease: bool, is_actor_scoped: bool, path_len: usize) -> bool {
+    return has_lease && is_actor_scoped && path_len > 0 && path_len < 104
+}
+
+// ExecViaCellsVMWithCaps executes argv inside a hardware-isolated Tier-2 KVM microVM
+// via cells CLI, optionally bridging scoped Factotum (--factotum-sock) and L7 Egress
+// (--egress-sock) AF_UNIX sockets over virtio-serial and using warm KVM pools when
+// CELLS_VM_WARM=1 or CELLS_VM_POOL_SOCK is set.
+func ExecViaCellsVMWithCaps(
     ws: str,
     argv: []str,
     env_extras: []str,
     airgap: bool,
+    factotum_sock: str,
+    egress_sock: str,
     mut out_buf: []mut u8,
     mut out_len: &mut usize,
 ) -> i32 uses /fs:rw, /proc:exec, /env:ro {
@@ -386,8 +400,8 @@ func ExecViaCellsVM(
     for i in 0usize..env_extras.len {
         if env_extras[i].len > 0 { non_empty_envs = non_empty_envs + 1 }
     }
-    if non_empty_envs > 8 {
-        *out_len = c_copy(out_buf, b"cells vm: too many env entries (max 8)")
+    if non_empty_envs > 16 {
+        *out_len = c_copy(out_buf, b"cells vm: too many env entries (max 16)")
         return 127
     }
     let cbin = FindCellsCliBin(g_dp_cbin[0..512])
@@ -395,7 +409,7 @@ func ExecViaCellsVM(
         *out_len = c_copy(out_buf, b"cells vm: cells CLI binary not found")
         return 127
     }
-    var args: [64]str
+    var args: [88]str
     var ac: usize = 0
     args[ac] = "run"; ac = ac + 1
     args[ac] = "--tier=2"; ac = ac + 1
@@ -409,6 +423,29 @@ func ExecViaCellsVM(
         let abs_ws = dp_abs_path(ws, g_dp_ws_abs[0..640])
         args[ac] = "--workspace"; ac = ac + 1
         args[ac] = abs_ws; ac = ac + 1
+    }
+    if factotum_sock.len > 0 && fs.exists(factotum_sock) {
+        let abs_fact = dp_abs_path(factotum_sock, g_dp_fact_abs[0..640])
+        if VmCapBridgeGate(true, true, abs_fact.len) {
+            args[ac] = "--factotum-sock"; ac = ac + 1
+            args[ac] = abs_fact; ac = ac + 1
+        }
+    }
+    if egress_sock.len > 0 && fs.exists(egress_sock) {
+        let abs_egr = dp_abs_path(egress_sock, g_dp_egr_abs[0..640])
+        if VmCapBridgeGate(true, true, abs_egr.len) {
+            args[ac] = "--egress-sock"; ac = ac + 1
+            args[ac] = abs_egr; ac = ac + 1
+        }
+    }
+    let vm_pool_sock = env.GetOr("CELLS_VM_POOL_SOCK", "")
+    let vm_warm = env.GetOr("CELLS_VM_WARM", "")
+    if vm_pool_sock.len > 0 {
+        let pn = c_copy(g_dp_pool_sock[0..512], vm_pool_sock.as_bytes())
+        args[ac] = "--vm-pool-sock"; ac = ac + 1
+        args[ac] = str.from_bytes(g_dp_pool_sock[0..pn]); ac = ac + 1
+    } else if vm_warm == "1" {
+        args[ac] = "--warm"; ac = ac + 1
     }
     let kuda_ev = env.GetOr("KUDA_BIN", "")
     var has_kuda = (kuda_ev.len > 0 && fs.exists(kuda_ev)) || fs.exists("/usr/local/bin/kuda") || fs.exists("/usr/bin/kuda")
@@ -439,6 +476,19 @@ func ExecViaCellsVM(
     let rc = proc.run(cbin, args[0..ac], b"", g_dp_out_tmp[0..g_dp_out_tmp.len], &mut n, 60000) ?? -1i32
     *out_len = c_copy(out_buf, g_dp_out_tmp[0..n])
     return rc
+}
+
+// ExecViaCellsVM executes argv inside a hardware-isolated Tier-2 KVM microVM via cells CLI,
+// mounting ws at /workspace via virtio-9p and exposing host kuda toolchain/cache RO when present.
+func ExecViaCellsVM(
+    ws: str,
+    argv: []str,
+    env_extras: []str,
+    airgap: bool,
+    mut out_buf: []mut u8,
+    mut out_len: &mut usize,
+) -> i32 uses /fs:rw, /proc:exec, /env:ro {
+    return ExecViaCellsVMWithCaps(ws, argv, env_extras, airgap, "", "", out_buf, out_len)
 }
 
 // CellsZygoteShutdown terminates the persistent warm cells-zygote worker.

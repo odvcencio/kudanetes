@@ -5,13 +5,17 @@ pkg cluster
 
 import (
     std.fs as stdfs
+    std.hex
     std.json
+    std.mesh
 )
 
 const MAX_MESH_SERVICES: usize = 32
 const MESH_TARGET_HTTP: u8 = 0
 const MESH_TARGET_FN: u8 = 1
 const MESH_TARGET_FED: u8 = 2
+const MESH_TARGET_MESH: u8 = 3
+const MESH_TUNNEL_MAX_PAYLOAD: usize = 7936
 
 struct MeshServiceDef {
     InUse: bool,
@@ -22,6 +26,10 @@ struct MeshServiceDef {
     TargetLen: usize,
     PeerID: [64]u8,
     PeerIDLen: usize,
+    PeerPk: [1952]u8,
+    PeerPkValid: bool,
+    PeerFp: [64]u8,
+    PeerFpLen: usize,
     AllowedCNs: [8][128]u8,
     AllowedCNLens: [8]usize,
     AllowedCount: usize,
@@ -31,8 +39,35 @@ struct MeshServiceDef {
 }
 
 var g_mesh_svcs: [32]MeshServiceDef
-var g_mesh_json_buf: [65536]u8
+var g_mesh_json_buf: [262144]u8
 var g_mesh_path_b: [512]u8
+var g_mesh_pk_hex_tmp: [4096]u8
+
+// SvcMeshPqPeerGate enforces fail-closed peer authorization, ML-DSA-65 public key
+// validity, mutual PQ handshake completion, 64-packet ReplayWindow freshness, and
+// bounded payload size for std.mesh UDP service tunneling.
+// Matches the formal `pq_mesh_peer_auth_gate` proof in tests/verify_ingress.kd.
+func SvcMeshPqPeerGate(
+    acl_ok: bool,
+    pk_len: usize,
+    hs_ok: bool,
+    max_seq: u64,
+    seq: u64,
+    seen: bool,
+    payload_len: usize,
+    max_payload: usize,
+) -> bool {
+    if !acl_ok { return false }
+    if pk_len != MESH_PK_LEN { return false }
+    if !hs_ok { return false }
+    if seq == 0u64 { return false }
+    if seq <= max_seq {
+        let age = max_seq - seq
+        if age >= 64u64 || seen { return false }
+    }
+    if payload_len > max_payload { return false }
+    return true
+}
 
 // SvcMeshAclGate is fail-closed: enforces mTLS requirement and caller CN allowlist.
 // Even admin callers cannot bypass an explicit require_mtls policy over plaintext.
@@ -59,6 +94,8 @@ func SvcMeshResetAll() {
     for i in 0usize..MAX_MESH_SERVICES {
         g_mesh_svcs[i].InUse = false
         g_mesh_svcs[i].NameLen = 0
+        g_mesh_svcs[i].PeerPkValid = false
+        g_mesh_svcs[i].PeerFpLen = 0
         g_mesh_svcs[i].AllowedCount = 0
         g_mesh_svcs[i].CallsOk = 0u64
         g_mesh_svcs[i].CallsDenied = 0u64
@@ -89,13 +126,36 @@ func SvcMeshTotals(mut calls_ok: &mut u64, mut calls_denied: &mut u64) {
 func svc_mesh_kind_bytes(k: u8) -> []u8 {
     if k == MESH_TARGET_FN { return b"function" }
     if k == MESH_TARGET_FED { return b"federated" }
+    if k == MESH_TARGET_MESH { return b"mesh" }
     return b"http"
 }
 
 func svc_mesh_parse_kind(raw: []u8) -> u8 {
     if c_eq(raw, b"function") || c_eq(raw, b"fn") { return MESH_TARGET_FN }
     if c_eq(raw, b"federated") || c_eq(raw, b"fed") { return MESH_TARGET_FED }
+    if c_eq(raw, b"mesh") || c_eq(raw, b"pq") || c_eq(raw, b"udp") { return MESH_TARGET_MESH }
     return MESH_TARGET_HTTP
+}
+
+func svc_mesh_decode_pk(hex_raw: []u8, mut pk_out: []mut u8, mut fp_out: []mut u8, mut fp_len: &mut usize) -> bool {
+    *fp_len = 0
+    if pk_out.len < MESH_PK_LEN || fp_out.len < 64 { return false }
+    let trimmed = mesh_trim(hex_raw)
+    if trimmed.len != MESH_PK_LEN * 2 { return false }
+    let dr = hex.Decode(trimmed, pk_out[0..MESH_PK_LEN])
+    if dr.err != 0 || dr.val != MESH_PK_LEN { return false }
+    let fn_n = mesh.IdentityFingerprint(pk_out[0..MESH_PK_LEN], fp_out[0..64])
+    if fn_n != 64 { return false }
+    *fp_len = 64
+    return true
+}
+
+func svc_mesh_has_colon(addr: []u8) -> bool {
+    if addr.len < 3 { return false }
+    for i in 1usize..addr.len - 1 {
+        if addr[i] == 58u8 { return true }
+    }
+    return false
 }
 
 func SvcMeshWriteListJSON(mut dst: []mut u8) -> usize {
@@ -116,6 +176,17 @@ func SvcMeshWriteListJSON(mut dst: []mut u8) -> usize {
         if s.PeerIDLen > 0 {
             json.Key(&mut w, dst, b"peer_id")
             json.StrVal(&mut w, dst, s.PeerID[0..s.PeerIDLen])
+        }
+        if s.TargetKind == MESH_TARGET_MESH && s.PeerPkValid {
+            if s.PeerFpLen > 0 {
+                json.Key(&mut w, dst, b"peer_fingerprint")
+                json.StrVal(&mut w, dst, s.PeerFp[0..s.PeerFpLen])
+            }
+            let hn = hex.Encode(s.PeerPk[0..MESH_PK_LEN], g_mesh_pk_hex_tmp[0..g_mesh_pk_hex_tmp.len]) ?? 0usize
+            if hn == MESH_PK_LEN * 2 {
+                json.Key(&mut w, dst, b"peer_pk")
+                json.StrVal(&mut w, dst, g_mesh_pk_hex_tmp[0..hn])
+            }
         }
         json.Key(&mut w, dst, b"require_mtls")
         json.BoolVal(&mut w, dst, s.RequireMtls)
@@ -174,6 +245,18 @@ func LoadSvcMesh(cluster_dir: str) -> usize uses /fs:ro {
         g_mesh_svcs[slot].TargetKind = svc_mesh_parse_kind(j_str(obj, b"kind"))
         g_mesh_svcs[slot].TargetLen = json_unescape_copy(j_str(obj, b"target"), g_mesh_svcs[slot].Target[0..192])
         g_mesh_svcs[slot].PeerIDLen = json_unescape_copy(j_str(obj, b"peer_id"), g_mesh_svcs[slot].PeerID[0..64])
+        g_mesh_svcs[slot].PeerPkValid = false
+        g_mesh_svcs[slot].PeerFpLen = 0
+        if g_mesh_svcs[slot].TargetKind == MESH_TARGET_MESH {
+            let pk_raw = j_str(obj, b"peer_pk")
+            var fpl = 0usize
+            if !svc_mesh_decode_pk(pk_raw, g_mesh_svcs[slot].PeerPk[0..MESH_PK_LEN], g_mesh_svcs[slot].PeerFp[0..64], &mut fpl) {
+                g_mesh_svcs[slot].InUse = false
+                continue
+            }
+            g_mesh_svcs[slot].PeerPkValid = true
+            g_mesh_svcs[slot].PeerFpLen = fpl
+        }
         g_mesh_svcs[slot].RequireMtls = c_eq(j_str(obj, b"require_mtls"), b"true")
         g_mesh_svcs[slot].CallsOk = j_i64(obj, b"calls_ok", 0i64) as u64
         g_mesh_svcs[slot].CallsDenied = j_i64(obj, b"calls_denied", 0i64) as u64
@@ -204,8 +287,29 @@ func SvcMeshRegisterJSON(cluster_dir: str, raw_json: []u8) -> bool uses /fs:rw {
     let name_n = json_unescape_copy(j_str(raw_json, b"name"), name_b[0..64])
     if name_n == 0 || !vol_valid_name(name_b[0..name_n]) { return false }
     var tgt_b: [192]u8
-    let tgt_n = json_unescape_copy(j_str(raw_json, b"target"), tgt_b[0..192])
+    var tgt_n = json_unescape_copy(j_str(raw_json, b"target"), tgt_b[0..192])
+    let mp_raw = j_str(raw_json, b"mesh_peer")
+    if tgt_n == 0 && mp_raw.len > 0 {
+        tgt_n = json_unescape_copy(mp_raw, tgt_b[0..192])
+    }
     if tgt_n == 0 { return false }
+    let kind_raw = j_str(raw_json, b"kind")
+    var kind = svc_mesh_parse_kind(kind_raw)
+    if kind_raw.len == 0 && mp_raw.len > 0 {
+        kind = MESH_TARGET_MESH
+    }
+    var tmp_pk: [1952]u8
+    var tmp_fp: [64]u8
+    var tmp_fp_len = 0usize
+    var pk_ok = false
+    if kind == MESH_TARGET_MESH {
+        if !svc_mesh_has_colon(tgt_b[0..tgt_n]) { return false }
+        let pk_raw = j_str(raw_json, b"peer_pk")
+        if !svc_mesh_decode_pk(pk_raw, tmp_pk[0..MESH_PK_LEN], tmp_fp[0..64], &mut tmp_fp_len) {
+            return false
+        }
+        pk_ok = true
+    }
     var slot = SvcMeshFind(name_b[0..name_n])
     if slot < 0 {
         for i in 0usize..MAX_MESH_SERVICES {
@@ -216,9 +320,16 @@ func SvcMeshRegisterJSON(cluster_dir: str, raw_json: []u8) -> bool uses /fs:rw {
     let idx = slot as usize
     g_mesh_svcs[idx].InUse = true
     g_mesh_svcs[idx].NameLen = c_copy(g_mesh_svcs[idx].Name[0..64], name_b[0..name_n])
-    g_mesh_svcs[idx].TargetKind = svc_mesh_parse_kind(j_str(raw_json, b"kind"))
+    g_mesh_svcs[idx].TargetKind = kind
     g_mesh_svcs[idx].TargetLen = c_copy(g_mesh_svcs[idx].Target[0..192], tgt_b[0..tgt_n])
     g_mesh_svcs[idx].PeerIDLen = json_unescape_copy(j_str(raw_json, b"peer_id"), g_mesh_svcs[idx].PeerID[0..64])
+    g_mesh_svcs[idx].PeerPkValid = pk_ok
+    g_mesh_svcs[idx].PeerFpLen = tmp_fp_len
+    if pk_ok {
+        let _ = c_copy(g_mesh_svcs[idx].PeerPk[0..MESH_PK_LEN], tmp_pk[0..MESH_PK_LEN])
+        let _ = c_copy(g_mesh_svcs[idx].PeerFp[0..64], tmp_fp[0..tmp_fp_len])
+        let _ = MeshSrvAddPeerPk(tmp_pk[0..MESH_PK_LEN])
+    }
     g_mesh_svcs[idx].RequireMtls = c_eq(j_str(raw_json, b"require_mtls"), b"true")
     g_mesh_svcs[idx].AllowedCount = 0
     let af = json.Field(raw_json, b"allowed_callers")
